@@ -356,8 +356,13 @@ records.
 Not done yet: stencil, scissors, more than one colour target, dual-source blending, colour
 targets with unusual channel orders, shaders that write integer targets, compute dispatches,
 render targets used as textures by later draws, and copying render targets back to guest memory
-for games that read them on the CPU. Shaders are compiled per set of user data values, which
-games change often, so a real game would recompile far too much.
+for games that read them on the CPU.
+
+Shaders are cached the way KytyPS5's shader cache works: `kyty_web.wasm` extracts a shader's
+resource plan once, re-materializes resources from each draw's user data, and compiles a new
+SPIR-V variant only when the resource specialization (buffer formats and strides, image kinds)
+changes. A draw whose constants moved gets new bindings from the same WebGPU shader module and
+pipeline (`tests/draw_test.mjs` checks this).
 
 ## Status
 

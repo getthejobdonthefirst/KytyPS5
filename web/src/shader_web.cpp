@@ -12,11 +12,13 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <optional>
 #include <utility>
 #include <cstring>
 #include <exception>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -153,6 +155,34 @@ emscripten::val ReadTextureJs(const emscripten::val& words_js) {
 }
 
 // user_data_js: the stage's user SGPRs (up to 64), or undefined.
+// Shaders compiled so far, as KytyPS5's shader cache keeps them: the resource plan is extracted
+// once per shader, then every draw re-materializes resources from its user data, and a new
+// SPIR-V variant is compiled only when the resource specialization (formats, strides, image
+// kinds) differs from the ones seen before. Constant changes then only refresh bindings.
+struct ShaderVariant {
+	IR::ResourceSpecialization specialization;
+	CompileResult              compiled;
+	uint32_t                   id = 0;
+};
+struct CachedShader {
+	IR::ResourcePlan           plan;
+	std::vector<ShaderVariant> variants;
+};
+std::unordered_map<std::string, CachedShader> g_shader_cache;
+uint32_t                                      g_next_variant = 1;
+uint64_t                                      g_variant_hits = 0;
+
+std::string ShaderKey(int stage, const std::vector<uint32_t>& code, const ShaderPixelInputInfo* pixel, uint32_t input_addr) {
+	std::string key(reinterpret_cast<const char*>(&stage), sizeof(stage));
+	key.append(reinterpret_cast<const char*>(code.data()), code.size() * 4);
+	if (pixel != nullptr) {
+		key.append(reinterpret_cast<const char*>(&pixel->input_num), sizeof(pixel->input_num));
+		key.append(reinterpret_cast<const char*>(pixel->interpolator_settings), sizeof(pixel->interpolator_settings));
+		key.append(reinterpret_cast<const char*>(&input_addr), sizeof(input_addr));
+	}
+	return key;
+}
+
 emscripten::val CompileShader(const emscripten::val& code_js, int stage, bool want_ir,
                               const emscripten::val& options_js) {
 	auto result = emscripten::val::object();
@@ -164,8 +194,10 @@ emscripten::val CompileShader(const emscripten::val& code_js, int stage, bool wa
 		emscripten::val user_data_js = options_js;
 		emscripten::val pixel_js     = emscripten::val::undefined();
 		uint64_t        shader_base  = 0;
+		bool            spirv_if_new = false; // leave out SPIR-V the caller has seen (by variant id)
 		if (!options_js.isUndefined() && !options_js.isNull() && options_js["length"].isUndefined()) {
 			user_data_js = options_js["userData"];
+			spirv_if_new = !options_js["spirvIfNew"].isUndefined() && options_js["spirvIfNew"].as<bool>();
 			pixel_js     = options_js["pixel"];
 			if (!options_js["shaderBase"].isUndefined()) shader_base = static_cast<uint64_t>(options_js["shaderBase"].as<double>());
 		}
@@ -174,6 +206,7 @@ emscripten::val CompileShader(const emscripten::val& code_js, int stage, bool wa
 			const auto given = emscripten::convertJSArrayToNumberVector<uint32_t>(user_data_js);
 			std::copy_n(given.begin(), std::min(given.size(), user_data.size()), user_data.begin());
 		}
+		uint32_t             input_addr = 0;
 		ShaderPixelInputInfo pixel {};
 		pixel.input_num            = 1;
 		pixel.ps_system_input_base = 2;
@@ -185,7 +218,7 @@ emscripten::val CompileShader(const emscripten::val& code_js, int stage, bool wa
 			for (uint32_t i = 0; i < settings.size() && i < std::size(pixel.interpolator_settings); i++)
 				pixel.interpolator_settings[i] = settings[i];
 			// shader.cpp ShaderCalcPsSystemInputBase and the VGPR positions after it.
-			const uint32_t in = pixel_js["inputAddr"].as<uint32_t>();
+			const uint32_t in = input_addr = pixel_js["inputAddr"].as<uint32_t>();
 			uint32_t base = 0;
 			for (const auto [bit, regs]: std::array<std::pair<uint32_t, uint32_t>, 8> {{{1u, 2u}, {2u, 2u}, {4u, 2u}, {8u, 3u}, {0x10u, 2u}, {0x20u, 2u}, {0x40u, 2u}, {0x80u, 1u}}})
 				if ((in & bit) != 0) base += regs;
@@ -208,22 +241,55 @@ emscripten::val CompileShader(const emscripten::val& code_js, int stage, bool wa
 		ShaderVertexInputInfo vertex {};
 		if (options.stage == ShaderType::Pixel) options.input_info.pixel = &pixel;
 		if (options.stage == ShaderType::Vertex) options.input_info.vertex = &vertex;
-		auto translated = TranslateProgram(std::span<const uint32_t>(code), options);
 		IR::ResourceSnapshot       resources;
 		IR::ResourceSpecialization specialization;
 		const IR::SrtRuntime       runtime {.user_data = options.user_data,
 		                                    .shader_base = shader_base != 0 ? shader_base : reinterpret_cast<uint64_t>(code.data())};
-		const auto plan = IR::ExtractResourcePlan(translated.program);
-		if (!IR::MaterializeResources(plan, runtime, resources, specialization))
-			throw std::runtime_error("shader resources could not be resolved in the browser yet");
+		const auto translate = [&] { return TranslateProgram(std::span<const uint32_t>(code), options); };
 		// WebGPU has no push constants: an empty push window moves the shader's data (user-data
 		// registers and the like) into its "shader_data" storage buffer.
-		auto compiled = CompileProgram(std::move(translated), options, specialization,
-		                               IR::PushData::Window {.begin = 0, .end = 0});
+		const auto compile = [&](TranslateResult translated) {
+			return CompileProgram(std::move(translated), options, specialization, IR::PushData::Window {.begin = 0, .end = 0});
+		};
+		const auto key = ShaderKey(stage, code, options.stage == ShaderType::Pixel ? &pixel : nullptr, input_addr);
+		auto       it  = want_ir ? g_shader_cache.end() : g_shader_cache.find(key);
+		std::optional<TranslateResult> translated;
+		IR::ResourcePlan               fresh_plan;
+		if (it == g_shader_cache.end()) {
+			translated = translate();
+			fresh_plan = IR::ExtractResourcePlan(translated->program);
+			if (!want_ir) it = g_shader_cache.emplace(key, CachedShader {.plan = std::move(fresh_plan)}).first;
+		}
+		const IR::ResourcePlan& plan = want_ir ? fresh_plan : it->second.plan;
+		if (!IR::MaterializeResources(plan, runtime, resources, specialization))
+			throw std::runtime_error("shader resources could not be resolved in the browser yet");
+		ShaderVariant* variant = nullptr;
+		ShaderVariant  uncached;
+		bool           compiled_now = false;
+		if (!want_ir) {
+			for (auto& v: it->second.variants)
+				if (v.specialization == specialization) variant = &v;
+		}
+		if (variant == nullptr) {
+			if (!translated) translated = translate();
+			auto& slot = want_ir ? uncached : it->second.variants.emplace_back();
+			slot.specialization = specialization;
+			slot.compiled       = compile(std::move(*translated));
+			slot.id             = g_next_variant++;
+			variant             = &slot;
+			compiled_now        = true;
+		} else {
+			g_variant_hits++;
+		}
+		const auto& compiled = variant->compiled;
 		result.set("ok", true);
-		result.set("spirv", emscripten::val(emscripten::typed_memory_view(compiled.spirv.size(),
-		                                                                   compiled.spirv.data()))
-		                        .call<emscripten::val>("slice"));
+		result.set("variant", variant->id);
+		result.set("compiled", compiled_now);
+		if (compiled_now || !spirv_if_new) {
+			result.set("spirv", emscripten::val(emscripten::typed_memory_view(compiled.spirv.size(),
+			                                                                   compiled.spirv.data()))
+			                        .call<emscripten::val>("slice"));
+		}
 		result.set("buffers", static_cast<int>(compiled.program.info.buffers.size()));
 		result.set("images", static_cast<int>(compiled.program.info.images.size()));
 		result.set("samplers", static_cast<int>(compiled.program.info.samplers.size()));
@@ -248,6 +314,11 @@ emscripten::val CompileShader(const emscripten::val& code_js, int stage, bool wa
 
 EMSCRIPTEN_BINDINGS(kyty_shader) {
 	emscripten::function("compileShader", &CompileShader);
+	emscripten::function("shaderCacheStats", +[]() {
+		size_t variants = 0;
+		for (const auto& [key, shader]: g_shader_cache) variants += shader.variants.size();
+		return std::to_string(g_shader_cache.size()) + "/" + std::to_string(variants) + "/" + std::to_string(g_variant_hits);
+	});
 	emscripten::function("setShaderMemory", &SetShaderMemory);
 	emscripten::function("readShaderMemory", &ReadShaderMemoryRange);
 	emscripten::function("readTexture", &ReadTextureJs);

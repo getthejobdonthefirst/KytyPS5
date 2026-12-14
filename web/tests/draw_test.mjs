@@ -60,6 +60,15 @@ for (const [name, addr, stage, options] of [
 		assert.strictEqual(c.bindings.buffers.length, 1);
 		const cb = m.readShaderMemory(c.bindings.buffers[0].address, c.bindings.buffers[0].size);
 		assert.ok(cb.length >= 4, 'constant buffer readable from guest memory');
+		// The same shader with its constant buffer moved: no recompile, only new bindings.
+		const moved = Uint32Array.from(d.psUserData);
+		moved[0] += 0x100;
+		const again = m.compileShader(code, stage, false, { ...options, userData: moved, spirvIfNew: true });
+		assert.ok(again.ok, again.error);
+		assert.strictEqual(again.variant, c.variant, 'same variant when only constants move');
+		assert.strictEqual(again.compiled, false);
+		assert.strictEqual(again.spirv, undefined, 'no SPIR-V for a known variant');
+		assert.strictEqual(again.bindings.buffers[0].address, c.bindings.buffers[0].address + 0x100);
 	}
 }
 console.log('OK: draw recorded and both shaders translated from guest memory');

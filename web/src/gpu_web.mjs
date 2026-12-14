@@ -51,22 +51,27 @@ export class GpuWeb {
 	// shader's in the pipeline's bind group 0.
 	translate(code, stage, userData) {
 		const o = userData && userData.length === undefined ? userData : { userData };
-		const px = o.pixel;
-		const key = [stage, hashWords(code), o.userData ? hashWords(o.userData) : '', o.shaderBase || '',
-			px ? `${px.inputNum}:${px.inputAddr}:${hashWords(px.settings)}` : ''].join(':');
-		const hit = this.cache.get(key);
-		if (hit) return hit;
-		const compiled = this.kyty.compileShader(code, stage, false, userData);
+		// kyty_web.wasm keeps each shader's resource plan and compiled variants, so this call is
+		// cheap when only constants changed: it returns fresh bindings and the variant id, and
+		// SPIR-V only for a variant it has just compiled.
+		let compiled = this.kyty.compileShader(code, stage, false, { ...o, spirvIfNew: true });
 		if (!compiled.ok) { this.stats.failed++; throw new Error('recompiler: ' + compiled.error); }
-		const out = this.spirvToWgsl(compiled.spirv, stage === ShaderStage.Pixel ? 500 : 0);
-		if (!out.ok) { this.stats.failed++; throw new Error('SPIR-V to WGSL: ' + out.error); }
-		let wgsl = out.wgsl;
-		if (!this.clipDistances) wgsl = dropClipDistances(wgsl);
-		const module = this.device.createShaderModule({ code: wgsl });
-		const entry = { id: this.cache.size + 1, wgsl, module, spirvWords: compiled.spirv.length, bindings: out.bindings, resources: compiled.bindings };
-		this.cache.set(key, entry);
-		this.stats.compiled++;
-		return entry;
+		let shader = this.cache.get(compiled.variant);
+		if (!shader) {
+			if (!compiled.spirv) compiled = this.kyty.compileShader(code, stage, false, o);
+			if (!compiled.ok) { this.stats.failed++; throw new Error('recompiler: ' + compiled.error); }
+			const out = this.spirvToWgsl(compiled.spirv, stage === ShaderStage.Pixel ? 500 : 0);
+			if (!out.ok) { this.stats.failed++; throw new Error('SPIR-V to WGSL: ' + out.error); }
+			let wgsl = out.wgsl;
+			if (!this.clipDistances) wgsl = dropClipDistances(wgsl);
+			const module = this.device.createShaderModule({ code: wgsl });
+			shader = { id: compiled.variant, wgsl, module, spirvWords: compiled.spirv.length, bindings: out.bindings };
+			this.cache.set(compiled.variant, shader);
+			this.stats.compiled++;
+		} else {
+			this.stats.reused = (this.stats.reused || 0) + 1;
+		}
+		return { ...shader, resources: compiled.bindings };
 	}
 
 	// Returns { pipeline, bindGroup } for a vertex and pixel shader pair with their user data.
@@ -409,12 +414,6 @@ function dropClipDistances(wgsl) {
 		text = text.replace(new RegExp(`return ${name}\\(([^;]*), [^,;]+\\);`), `return ${name}($1);`);
 	}
 	return text;
-}
-
-function hashWords(words) {
-	let h = 0x811c9dc5 ^ words.length;
-	for (let i = 0; i < words.length; i++) h = Math.imul(h ^ words[i], 0x01000193);
-	return (h >>> 0).toString(16) + ':' + words.length;
 }
 
 // Hand-assembled RDNA2 shaders for self tests (gfx10 encodings).
