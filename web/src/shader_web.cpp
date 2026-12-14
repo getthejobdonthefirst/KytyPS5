@@ -4,6 +4,7 @@
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "guest_cpu.h"
 #include "srt_walker_web.h"
+#include "texture_web.h"
 
 #include <emscripten/bind.h>
 #include <emscripten/val.h>
@@ -88,7 +89,35 @@ emscripten::val PrepareBindings(const IR::Program& program, const IR::ResourceSn
 		entry.set("written", metadata.written);
 		buffers.call<void>("push", entry);
 	}
+	auto images = emscripten::val::array();
+	for (uint32_t index = 0; index < program.info.images.size() && index < resources.images.size(); ++index) {
+		const auto& image = program.info.images[index];
+		const auto  kind  = IR::DescriptorBindingForImage(image);
+		if (!kind || image.descriptor_index == UINT32_MAX) continue;
+		auto entry = emscripten::val::object();
+		entry.set("binding", IR::NativeBinding(stage, *kind));
+		entry.set("element", image.descriptor_index);
+		entry.set("storage", image.resource_class == IR::ImageResourceClass::Storage);
+		const auto& d = resources.images[index];
+		entry.set("tsharp", emscripten::val::array(d.dwords.begin(), d.dwords.begin() + d.dword_count));
+		images.call<void>("push", entry);
+	}
+	auto samplers = emscripten::val::array();
+	for (uint32_t index = 0; index < program.info.samplers.size(); ++index) {
+		const auto& sampler = program.info.samplers[index];
+		const auto  snapshot = sampler.snapshot_index < resources.samplers.size() ? sampler.snapshot_index : index;
+		if (snapshot >= resources.samplers.size()) continue;
+		auto entry = emscripten::val::object();
+		entry.set("binding", IR::NativeBinding(stage, Kind::Samplers));
+		entry.set("element", index);
+		entry.set("pointFiltering", sampler.force_point_filtering);
+		const auto& d = resources.samplers[snapshot];
+		entry.set("ssharp", emscripten::val::array(d.dwords.begin(), d.dwords.begin() + d.dword_count));
+		samplers.call<void>("push", entry);
+	}
 	auto out = emscripten::val::object();
+	out.set("images", images);
+	out.set("samplers", samplers);
 	out.set("buffersBinding", IR::NativeBinding(stage, Kind::Buffers));
 	out.set("shaderDataBinding", IR::NativeBinding(stage, Kind::ShaderData));
 	out.set("flattenedSrtBinding", IR::NativeBinding(stage, Kind::FlattenedSrt));
@@ -98,6 +127,26 @@ emscripten::val PrepareBindings(const IR::Program& program, const IR::ResourceSn
 	                                                                       resources.flattened_srt.data()))
 	                            .call<emscripten::val>("slice"));
 	out.set("buffers", buffers);
+	return out;
+}
+
+emscripten::val ReadTextureJs(const emscripten::val& words_js) {
+	auto words = emscripten::convertJSArrayToNumberVector<uint32_t>(words_js);
+	words.resize(8, 0u);
+	KytyWeb::SetTextureGuestRead(ReadShaderMemory);
+	KytyWeb::TextureData texture;
+	auto out = emscripten::val::object();
+	if (!KytyWeb::ReadTexture(words.data(), texture)) {
+		out.set("ok", false);
+		out.set("error", texture.error);
+		return out;
+	}
+	out.set("ok", true);
+	out.set("width", texture.width);
+	out.set("height", texture.height);
+	out.set("bytesPerRow", texture.bytes_per_row);
+	out.set("format", texture.format);
+	out.set("data", emscripten::val(emscripten::typed_memory_view(texture.data.size(), texture.data.data())).call<emscripten::val>("slice"));
 	return out;
 }
 
@@ -167,4 +216,5 @@ EMSCRIPTEN_BINDINGS(kyty_shader) {
 	emscripten::function("compileShader", &CompileShader);
 	emscripten::function("setShaderMemory", &SetShaderMemory);
 	emscripten::function("readShaderMemory", &ReadShaderMemoryRange);
+	emscripten::function("readTexture", &ReadTextureJs);
 }

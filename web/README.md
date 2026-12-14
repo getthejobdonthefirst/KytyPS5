@@ -317,10 +317,18 @@ devices without the `clip-distances` feature.
 `gpu.html` is the self test. Hand-assembled RDNA2 shaders go through the whole path: a vertex
 shader that places a triangle by vertex index, a pixel shader that writes magenta, and a pixel
 shader that loads a buffer descriptor from a table in PS5 memory and reads a constant through it.
-The page draws both with WebGPU, reads the pixels back and checks them. `tests/shader_test.mjs`
-checks the recompiler, walker and naga steps in Node.
+A third pixel shader samples a Standard4KB-tiled PS5 texture through a T# and S#. The page draws
+them with WebGPU, reads the pixels back and checks them. `tests/shader_test.mjs` checks the
+recompiler, walker and naga steps in Node.
 
-Not done yet: textures and samplers (and PS5 tiling), resource arrays indexed at run time, WebGPU's
+Textures (`src/texture_web.cpp`): a T# is decoded, the texture is read from guest memory and
+detiled on the CPU with KytyPS5's own tiling tables (`graphics/guest_gpu/tile.cpp`), addressed the
+way KytyPS5's `gpu_tiler_*.comp` shaders do, then uploaded with WebGPU. RGBA8 (with DST_SEL
+swizzles), R8, RG8, 16/32-bit float, RGB10A2 and BC1 to BC7 formats; level 0 of 2D textures only.
+S# samplers map to WebGPU samplers (wrap, mirror, clamp; point or linear filtering).
+`tests/texture_test.mjs` checks linear and tiled reads against the tiler's swizzle.
+
+Not done yet: mipmaps, arrays, cube and 3D textures, storage images, resource arrays indexed at run time, WebGPU's
 limit of 8 storage buffers per stage, and turning a game's draw packets and GPU registers into
 WebGPU pipelines and render targets.
 

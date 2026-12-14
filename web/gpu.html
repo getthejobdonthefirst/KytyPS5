@@ -14,9 +14,10 @@ pre { background: #1b1b1b; padding: 10px; overflow: auto; max-height: 320px; fon
 <h1>GPU self test</h1>
 <p>Hand-written PS5 (RDNA2) shaders go through KytyPS5's shader recompiler, then naga to WGSL, then WebGPU.
 Left: a pixel shader that writes magenta. Right: a pixel shader that finds a buffer descriptor in a table in
-PS5 memory, reads a constant from that buffer (0.75) and writes it as red.</p>
-<div style="display:flex;gap:12px"><canvas id="screen" width="320" height="240"></canvas><canvas id="screen2" width="320" height="240"></canvas></div>
+PS5 memory, reads a constant from that buffer (0.75) and writes it as red. Third: a pixel shader that samples a tiled PS5 texture (a checkerboard).</p>
+<div style="display:flex;gap:12px"><canvas id="screen" width="320" height="240"></canvas><canvas id="screen2" width="320" height="240"></canvas><canvas id="screen3" width="320" height="240"></canvas></div>
 <div id="status">Starting...</div>
+<h3>Texture-sampling pixel shader (WGSL)</h3><pre id="tex"></pre>
 <h3>Vertex shader (WGSL)</h3><pre id="vs"></pre>
 <h3>Pixel shader reading the constant buffer (WGSL)</h3><pre id="ps"></pre>
 <script type="module">
@@ -63,18 +64,40 @@ try {
 	kyty.setShaderMemory(base, memory);
 	const table = new Uint32Array([base >>> 0, Math.floor(base / 2 ** 32)]);
 	const fromMemory = gpu.draw(TestShaders.vertex, TestShaders.pixelTable, format, undefined, table);
+	// Third draw: a 64x64 checkerboard texture, Standard4KB-tiled in memory as a PS5 lays it
+	// out, sampled through a T# and S# in user data.
+	const texBase = 0x500000000, TW = 64;
+	const standard4 = (x, y) => (((y << 4) & 0x070) ^ ((y << 5) & 0x100) ^ ((y << 6) & 0x400) ^
+		((x << 2) & 0x00c) ^ ((x << 5) & 0x080) ^ ((x << 6) & 0x200) ^ ((x << 7) & 0x800)) >>> 0;
+	const texMem = new Uint32Array(TW * TW);
+	for (let y = 0; y < TW; y++) for (let x = 0; x < TW; x++) {
+		const color = ((x >> 3) + (y >> 3)) & 1 ? 0xff20c0ff : 0xff402010; // ABGR: orange / dark blue
+		texMem[((((y >> 5) * 2 + (x >> 5)) * 4096) + standard4(x & 31, y & 31)) / 4] = color;
+	}
+	const texUserData = new Uint32Array(12);
+	texUserData[0] = (texBase / 256) >>> 0;
+	texUserData[1] = (Math.floor(texBase / 256 / 2 ** 32) & 0xff) | (56 << 20) | (((TW - 1) & 3) << 30);
+	texUserData[2] = ((TW - 1) >> 2) | ((TW - 1) << 14);
+	texUserData[3] = 4 | (5 << 3) | (6 << 6) | (7 << 9) | (5 << 20) | (9 << 28);
+	texUserData[8] = 2 | (2 << 3); // clamp, point filtering
+	const textured = () => { kyty.setShaderMemory(texBase, texMem); return gpu.draw(TestShaders.vertex, TestShaders.pixelTexture, format, undefined, texUserData); };
 	const ms = (performance.now() - t0).toFixed(1);
 	document.getElementById('vs').textContent = gpu.translate(TestShaders.vertex, 1).wgsl;
 	document.getElementById('ps').textContent = gpu.translate(TestShaders.pixelTable, 2, table).wgsl;
 	const a = await render(gpu, document.getElementById('screen'), solid);
 	const b = await render(gpu, document.getElementById('screen2'), fromMemory);
+	const c = await render(gpu, document.getElementById('screen3'), textured());
+	document.getElementById('tex').textContent = gpu.translate(TestShaders.pixelTexture, 2, texUserData).wgsl;
 	const near = (px, want) => want.every((v, i) => Math.abs(px[i] - v) <= 3);
 	if (!near(a.inside, [255, 0, 255, 255]) || !near(a.outside, [13, 13, 26, 255]))
 		throw new Error(`constant triangle wrong: inside ${a.inside}, outside ${a.outside}`);
 	if (!near(b.inside, [191, 0, 0, 255]))
 		throw new Error(`constant-buffer triangle wrong: inside ${b.inside} (want 191,0,0)`);
-	window.gpuTest = { ok: true, adapter: gpu.adapterName, compileMs: ms, solid: a, fromMemory: b };
-	say(`Both triangles drew correctly on ${gpu.adapterName}. Translating the shaders took ${ms} ms.`, true);
+	// The triangle spans uv 0..1 over 160x120 pixels: 8-texel squares are 20x15 pixels.
+	if (!near(c.inside, [255, 192, 32, 255]) && !near(c.inside, [16, 32, 64, 255]))
+		throw new Error(`textured triangle wrong: inside ${c.inside}`);
+	window.gpuTest = { ok: true, adapter: gpu.adapterName, compileMs: ms, solid: a, fromMemory: b, textured: c };
+	say(`All three triangles drew correctly on ${gpu.adapterName}. Translating the shaders took ${ms} ms.`, true);
 } catch (e) {
 	window.gpuTest = { ok: false, error: String(e) };
 	say('Failed: ' + e.message, false);

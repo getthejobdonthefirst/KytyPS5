@@ -79,6 +79,14 @@ export class GpuWeb {
 			else if (binding === r.buffersBinding) {
 				const b = r.buffers.find((x) => x.element === element);
 				bytes = b && b.size ? this.kyty.readShaderMemory(b.address, b.size) : new Uint8Array(4);
+			} else if (r.images.some((x) => x.binding === binding)) {
+				const image = r.images.find((x) => x.binding === binding && x.element === element);
+				entries.push({ binding: slot, resource: this.texture(image).createView() });
+				continue;
+			} else if (r.samplers.some((x) => x.binding === binding)) {
+				const sampler = r.samplers.find((x) => x.element === element);
+				entries.push({ binding: slot, resource: this.sampler(sampler) });
+				continue;
 			} else {
 				throw new Error(`binding ${binding} is not supported in the browser yet`);
 			}
@@ -86,6 +94,37 @@ export class GpuWeb {
 			entries.push({ binding: slot, resource: { buffer: this.upload(bytes) } });
 		}
 		return entries;
+	}
+
+	// A PS5 texture (T#) read from guest memory and detiled by kyty_web.wasm.
+	texture(image) {
+		const t = image ? this.kyty.readTexture(image.tsharp) : { ok: false, error: 'no descriptor' };
+		if (!t.ok) {
+			this.stats.textureErrors = (this.stats.textureErrors || 0) + 1;
+			this.lastTextureError = t.error;
+			return this.device.createTexture({ size: [1, 1], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING });
+		}
+		const texture = this.device.createTexture({ size: [t.width, t.height], format: t.format,
+			usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+		const block = t.format.startsWith('bc') ? 4 : 1;
+		this.device.queue.writeTexture({ texture }, t.data, { bytesPerRow: t.bytesPerRow, rowsPerImage: Math.ceil(t.height / block) },
+			[Math.ceil(t.width / block) * block, Math.ceil(t.height / block) * block]);
+		return texture;
+	}
+
+	// A PS5 sampler (S#) as a WebGPU sampler.
+	sampler(entry) {
+		const f = entry ? entry.ssharp : [0, 0, 0, 0];
+		const address = (mode) => (mode === 0 ? 'repeat' : mode === 1 ? 'mirror-repeat' : 'clamp-to-edge');
+		const filter = (v) => (v === 1 || v === 3 ? 'linear' : 'nearest');
+		const point = entry && entry.pointFiltering;
+		const mip = (f[2] >>> 26) & 3;
+		return this.device.createSampler({
+			addressModeU: address(f[0] & 7), addressModeV: address((f[0] >>> 3) & 7), addressModeW: address((f[0] >>> 6) & 7),
+			magFilter: point ? 'nearest' : filter((f[2] >>> 20) & 3),
+			minFilter: point ? 'nearest' : filter((f[2] >>> 22) & 3),
+			mipmapFilter: mip === 2 ? 'linear' : 'nearest',
+		});
 	}
 
 	upload(bytes) {
@@ -169,5 +208,19 @@ export const TestShaders = (() => {
 		...smem(S_BUFFER_LOAD_DWORD, 8, 4, 0), WAIT_LGKM0,
 		vop1(V_MOV, 0, 8), vop1(V_MOV, 1, ZERO), vop1(V_MOV, 2, ZERO), vop1(V_MOV, 3, ONE),
 		exp0(0, 0xf), exp1(0, 1, 2, 3), END]);
-	return { vertex, pixel, pixelConstant, pixelTable };
+	// MIMG (gfx10) image_sample, 2D: vdata, vaddr, T# at SGPR srsrc*4, S# at ssamp*4.
+	const mimg = (op, dmask, vdata, vaddr, srsrc, ssamp) => [
+		((0x3c << 26) | ((op >> 7) & 1) | (1 << 3) | (dmask << 8) | ((op & 0x7f) << 18)) >>> 0,
+		((ssamp << 21) | (srsrc << 16) | (vdata << 8) | vaddr) >>> 0];
+	const vintrp = (op, dst, attr, chan, src) => ((0x32 << 26) | (dst << 18) | (op << 16) | (attr << 10) | (chan << 8) | src) >>> 0;
+	const IMAGE_SAMPLE = 0x20;
+	// Pixel: uv = param0.xy + 0.5 (the vertex shader exports positions -0.5..0.5 there), then
+	// image_sample with the T# in s[0:7] and the S# in s[8:11].
+	const pixelTexture = new Uint32Array([
+		vintrp(0, 2, 0, 0, 0), vintrp(1, 2, 0, 0, 1), vintrp(0, 3, 0, 1, 0), vintrp(1, 3, 0, 1, 1),
+		vop2(V_ADD_F32, 2, HALF, 2), vop2(V_ADD_F32, 3, HALF, 3),
+		...mimg(IMAGE_SAMPLE, 0xf, 4, 2, 0, 2),
+		0xbf8c3f70, // s_waitcnt vmcnt(0)
+		exp0(0, 0xf), exp1(4, 5, 6, 7), END]);
+	return { vertex, pixel, pixelConstant, pixelTable, pixelTexture };
 })();

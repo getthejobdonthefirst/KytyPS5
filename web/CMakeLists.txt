@@ -79,6 +79,8 @@ add_executable(kyty_web
 	src/guest_loader.cpp
 	src/hle_kernel.cpp
 	src/shader_web.cpp
+	src/texture_web.cpp
+	${KYTY_ROOT}/src/graphics/guest_gpu/tile.cpp
 	src/guest_cpu.c
 	src/jit/translator.cpp
 	src/jit/sse.cpp
@@ -90,6 +92,7 @@ add_executable(kyty_web
 )
 
 target_include_directories(kyty_web PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/shims
 	${CMAKE_CURRENT_SOURCE_DIR}/include
 	${CMAKE_CURRENT_SOURCE_DIR}
 	${CMAKE_CURRENT_SOURCE_DIR}/src
