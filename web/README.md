@@ -55,14 +55,28 @@ Then open <http://localhost:8000/run.html>. On a Chromebook, any static host suc
 2. Imports are resolved through a table at a fixed guest address (`web/guest/hle_abi.h`). Each
    entry points to a trap stub. This stands in for KytyPS5's runtime linker, which resolves real
    PS5 imports by NID and needs the real system modules.
-3. `web/src/guest_cpu.c` steps Blink one instruction at a time. When the instruction pointer
-   reaches a stub, it stops and the page runs the matching JavaScript function (print, present a
-   framebuffer, time, buttons, exit), then returns to the guest.
+3. `web/src/guest_cpu.c` runs Blink for a budget of instructions. Each stub holds a `hlt`
+   instruction, which faults in user mode; the fault handler recognizes the stub address and stops,
+   and the page runs the matching JavaScript function (print, present a framebuffer, time, buttons,
+   exit), then returns to the guest. The hot loop needs no per-instruction checks.
 4. Blink uses software page tables, so guest addresses never need to match WebAssembly addresses.
    A guest crash stops the run with the faulting address instead of killing the page.
 
-On a desktop browser the interpreter runs about 20 million x86-64 instructions per second, and the
-demo reaches around 50 fps at 320x180.
+## Performance
+
+Measured with Node 24 on the build machine, best of five runs of 300 demo frames:
+
+| Build | Million x86-64 instructions/s |
+| --- | --- |
+| Initial build (`-O3`, JavaScript-based setjmp) | 19 |
+| Native WebAssembly exceptions for setjmp/longjmp | 28.5 |
+| + full LTO (`-flto`) and `hlt` trap stubs | about 34 |
+
+Most of the remaining time is in Blink's instruction dispatch and its software page-table lookups.
+The demo runs at about 80 fps at 320x180. WebAssembly SIMD (`-msimd128`) made no difference.
+
+The build uses WebAssembly exception handling, so it needs a browser from 2022 or later (Chrome 95,
+Firefox 100, Safari 15.2).
 
 ## What is web-specific
 
@@ -83,9 +97,10 @@ No files outside `web/` were changed, apart from `.gitmodules`.
 KytyPS5 is a translation layer. It loads the game's x86-64 code into memory and jumps straight into
 it on the host CPU. Running that in a browser needs:
 
-1. **A much faster CPU emulator.** The Blink interpreter runs about 20 million instructions per
-   second here. A PS5 game's CPU work is in the tens of billions per second, so it is roughly a
-   thousand times too slow. A JIT that writes WebAssembly would close only part of that gap.
+1. **A much faster CPU emulator.** The Blink interpreter runs about 34 million instructions per
+   second here. A PS5 game's CPU work is in the tens of billions per second, so it is still
+   hundreds of times too slow. A JIT that compiles x86-64 blocks to WebAssembly would be the next
+   big step, and it would close only part of that gap.
 2. **A new memory model.** The desktop build reserves fixed host address ranges up to about 1 TB
    and relies on `mmap`, `mprotect` and fault signals to track GPU memory. WebAssembly has a flat
    heap of at most 4 to 16 GB and no page protection.

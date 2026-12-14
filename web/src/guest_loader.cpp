@@ -92,15 +92,15 @@ std::string LoadGuestImpl(const std::string& path) {
 		}
 	}
 
-	// Trap stubs: each slot holds `ud2`, but the run loop stops before executing it.
+	// Trap stubs: each slot starts with `hlt`, which faults in user mode and is caught by the run
+	// loop (see guest_cpu.c).
 	const uint64_t stubs_size = AlignUp(uint64_t{KYTY_WEB_HLE_COUNT} * KYTY_WEB_STUB_STRIDE);
 	Check(kyty_cpu_map(KYTY_WEB_STUB_BASE, stubs_size, KYTY_CPU_PROT_READ | KYTY_CPU_PROT_EXEC) == 0,
 	      "failed to map HLE stubs");
-	std::vector<uint8_t> stubs(stubs_size, 0xcc);
+	std::vector<uint8_t> stubs(stubs_size, 0xf4);
 	std::vector<uint64_t> table(KYTY_WEB_HLE_COUNT);
 	for (uint32_t i = 0; i < KYTY_WEB_HLE_COUNT; i++) {
-		stubs[i * KYTY_WEB_STUB_STRIDE]     = 0x0f;
-		stubs[i * KYTY_WEB_STUB_STRIDE + 1] = 0x0b;
+		stubs[i * KYTY_WEB_STUB_STRIDE] = 0xf4;
 		table[i] = KYTY_WEB_STUB_BASE + uint64_t{i} * KYTY_WEB_STUB_STRIDE;
 	}
 	Check(kyty_cpu_write(KYTY_WEB_STUB_BASE, stubs.data(), stubs.size()) == 0, "stub write");

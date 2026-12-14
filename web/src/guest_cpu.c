@@ -2,8 +2,10 @@
 //
 // Blink is normally a Linux user-mode emulator with its own loader and system calls. Here only its
 // CPU and software page tables are used: the KytyPS5 web loader maps memory, copies segments and
-// handles imports itself. Imported functions resolve to "trap stubs": addresses that the run loop
-// checks before every instruction, so the host can service the call (HLE) and return.
+// handles imports itself. Imported functions resolve to "trap stubs" holding a `hlt` instruction.
+// In user mode `hlt` raises a fault, which arrives in TerminateSignal() below; if the faulting
+// address is a stub, the run loop reports an HLE call so the host can service it and return.
+// This keeps the hot loop free of per-instruction checks.
 
 #include "guest_cpu.h"
 
@@ -19,8 +21,9 @@
 #include <setjmp.h>
 #include <string.h>
 
-// Status passed through m->onhalt when the guest takes a fatal signal.
+// Statuses passed through m->onhalt.
 #define KYTY_HALT_FAULT 0x4b59
+#define KYTY_HALT_HLE   0x4b5a
 
 static struct Machine* g_cpu;
 static uint64_t        g_stub_base;
@@ -32,8 +35,15 @@ static uint64_t        g_fault_addr;
 
 // Blink calls this when a guest signal would kill the process. The desktop Blink binary defines it
 // in blink.c, which the web build leaves out; here it stops the run loop instead.
+static int IsStub(uint64_t ip, uint32_t* index);
+
 void TerminateSignal(struct Machine* m, int sig, int code) {
 	(void)code;
+	uint32_t index;
+	if (IsStub(m->ip, &index)) {
+		g_hle_index = index;
+		siglongjmp(m->onhalt, KYTY_HALT_HLE);
+	}
 	g_fault_signal = sig;
 	g_fault_addr   = (uint64_t)m->faultaddr;
 	siglongjmp(m->onhalt, KYTY_HALT_FAULT);
@@ -142,25 +152,16 @@ int kyty_cpu_run(uint64_t max_instructions, uint64_t* executed) {
 		m->nofault  = false;
 		m->insyscall = false;
 		CollectPageLocks(m);
-		if (rc == KYTY_HALT_FAULT) {
+		if (rc == KYTY_HALT_HLE || rc == KYTY_HALT_FAULT) {
 			if (executed != NULL) {
 				*executed = count;
 			}
-			return KYTY_CPU_FAULT;
+			return rc == KYTY_HALT_HLE ? KYTY_CPU_HLE_CALL : KYTY_CPU_FAULT;
 		}
 		// Any other halt (e.g. a signal delivered to a guest handler) just resumes.
 	}
 	m->canhalt = true;
 	while (count < max_instructions) {
-		uint32_t index;
-		if (IsStub(m->ip, &index)) {
-			g_hle_index = index;
-			m->canhalt  = false;
-			if (executed != NULL) {
-				*executed = count;
-			}
-			return KYTY_CPU_HLE_CALL;
-		}
 		ExecuteInstruction(m);
 		count = count + 1;
 	}

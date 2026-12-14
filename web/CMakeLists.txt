@@ -16,6 +16,11 @@ endif()
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# Full link-time optimization lets the interpreter's dispatch inline across Blink's files. It is
+# measurably faster than ThinLTO here, which CMAKE_INTERPROCEDURAL_OPTIMIZATION would pick.
+add_compile_options(-flto)
+add_link_options(-flto)
+
 set(KYTY_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/..)
 
 # Blink x86-64 interpreter (web/third_party/blink), built without its own configure script.
@@ -36,7 +41,11 @@ target_include_directories(blink_cpu PUBLIC
 	${BLINK_ROOT}
 )
 target_compile_definitions(blink_cpu PUBLIC _GNU_SOURCE)
-target_compile_options(blink_cpu PRIVATE -Wno-everything)
+# Native WebAssembly exceptions for setjmp/longjmp and C++ exceptions. Emscripten's default
+# JavaScript-based setjmp routes every call made from a function that calls setjmp through a
+# JavaScript trampoline, which cost about a third of the interpreter's time.
+set(KYTY_WEB_EH_FLAGS -fwasm-exceptions -sSUPPORT_LONGJMP=wasm)
+target_compile_options(blink_cpu PRIVATE -Wno-everything ${KYTY_WEB_EH_FLAGS})
 
 add_executable(kyty_web
 	src/web_main.cpp
@@ -58,11 +67,11 @@ target_include_directories(kyty_web PRIVATE
 )
 
 target_compile_definitions(kyty_web PRIVATE FMT_HEADER_ONLY)
-target_compile_options(kyty_web PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fexceptions>)
+target_compile_options(kyty_web PRIVATE ${KYTY_WEB_EH_FLAGS})
 target_link_libraries(kyty_web PRIVATE blink_cpu)
 
 target_link_options(kyty_web PRIVATE
-	-fexceptions
+	${KYTY_WEB_EH_FLAGS}
 	-lembind
 	-sALLOW_MEMORY_GROWTH=1
 	-sMODULARIZE=1
