@@ -30,6 +30,9 @@ struct Context {
 	uint64_t exit_stub   = 0; // address of the web EXIT stub
 	uint64_t thread_exit_stub = 0; // where a thread's entry function returns to
 	uint64_t tls_image = 0, tls_init_size = 0, tls_size = 0; // main program's PT_TLS
+	// Loads and links a module at run time; returns 0 or an SCE error, and the module's
+	// initializer (0 if none or already loaded) and handle.
+	uint64_t (*load_module)(const std::string& path, uint64_t* init, uint64_t* handle) = nullptr;
 };
 
 // Guest threads (see hle_kernel.cpp). Thread 0 is the main thread.

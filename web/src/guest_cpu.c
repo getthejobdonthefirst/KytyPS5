@@ -217,6 +217,10 @@ void kyty_cpu_set_args(uint64_t a0, uint64_t a1, uint64_t a2) {
 	Put64(g_cpu->dx, a2);
 }
 
+void kyty_cpu_set_reg(int index, uint64_t value) {
+	Put64(g_cpu->weg[index & 15], value);
+}
+
 void kyty_cpu_set_fs_base(uint64_t base) {
 	g_cpu->fs.base = base;
 }

@@ -255,6 +255,9 @@ struct Thread {
 	uint64_t cond = 0, cond_mutex = 0, cond_count = 0;
 	bool     cond_signaled = false;
 	double   cond_deadline = 0;
+	// Semaphore/event flag wait in progress (see WaitTimedOut).
+	uint64_t wait_key      = 0;
+	double   wait_deadline = 0;
 	std::string name;
 };
 std::vector<Thread> g_threads;
@@ -563,6 +566,202 @@ Action Nanosleep(const uint64_t* a, uint64_t* r) { // (const timespec*, timespec
 Action TlsGetAddr(const uint64_t* a, uint64_t* r) { // __tls_get_addr({module, offset})
 	*r = Cur().tls_block + Read64(a[0] + 8);
 	return Action::Return;
+}
+
+// --- Semaphores and event flags (src/kernel/semaphore.cpp, eventFlag.cpp) ---
+
+std::string HostPath(const std::string& guest); // with the file functions below
+
+// Starts or continues a wait on `key`; true once the timeout (KernelUseconds*, may be 0) passed.
+bool WaitTimedOut(uint64_t key, uint64_t timeout_ptr) {
+	Thread& t = Cur();
+	if (t.wait_key != key) {
+		t.wait_key      = key;
+		t.wait_deadline = timeout_ptr != 0 ? NowMs() + Read32(timeout_ptr) / 1000.0 : 0;
+	}
+	return t.wait_deadline != 0 && NowMs() >= t.wait_deadline;
+}
+void WaitDone() {
+	Cur().wait_key = 0;
+}
+
+// Semaphore object: +0 count, +8 max.
+Action CreateSema(const uint64_t* a, uint64_t* r) { // (sem*, name, attr, init, max, opt)
+	const uint64_t h = NewObject();
+	*r = h != 0 && Write64(h, static_cast<uint32_t>(a[3])) && Write64(h + 8, static_cast<uint32_t>(a[4])) &&
+	             Write64(a[0], h)
+	         ? kOk
+	         : kErrNomem;
+	return Action::Return;
+}
+Action WaitSema(const uint64_t* a, uint64_t* r) { // (sem, need, timeout*)
+	const uint64_t h = a[0], need = static_cast<uint32_t>(a[1]);
+	const uint64_t count = Read64(h);
+	if (count >= need) {
+		Write64(h, count - need);
+		WaitDone();
+		*r = kOk;
+		return Action::Return;
+	}
+	if (WaitTimedOut(h, a[2])) {
+		WaitDone();
+		Write32(a[2], 0);
+		*r = kErrTimedout;
+		return Action::Return;
+	}
+	return Action::Block;
+}
+Action PollSema(const uint64_t* a, uint64_t* r) {
+	const uint64_t count = Read64(a[0]), need = static_cast<uint32_t>(a[1]);
+	if (count >= need) {
+		Write64(a[0], count - need);
+		*r = kOk;
+	} else {
+		*r = kErrBusy;
+	}
+	return Action::Return;
+}
+Action SignalSema(const uint64_t* a, uint64_t* r) {
+	const uint64_t max = Read64(a[0] + 8), count = Read64(a[0]) + static_cast<uint32_t>(a[1]);
+	Write64(a[0], max != 0 && count > max ? max : count);
+	*r = kOk;
+	return Action::Return;
+}
+// POSIX semaphores keep a handle in the guest's sem_t.
+Action SemInit(const uint64_t* a, uint64_t* r) { // (sem_t*, pshared, value)
+	const uint64_t h = NewObject();
+	*r = h != 0 && Write64(h, static_cast<uint32_t>(a[2])) && Write64(a[0], h) ? 0 : static_cast<uint64_t>(-1);
+	return Action::Return;
+}
+Action SemWait(const uint64_t* a, uint64_t* r) {
+	const uint64_t h = ObjectAt(a[0]);
+	if (Read64(h) == 0) {
+		return Action::Block;
+	}
+	Write64(h, Read64(h) - 1);
+	*r = 0;
+	return Action::Return;
+}
+Action SemTrywait(const uint64_t* a, uint64_t* r) {
+	const uint64_t h = ObjectAt(a[0]);
+	if (Read64(h) == 0) {
+		SetErrno(35); // EAGAIN
+		*r = static_cast<uint64_t>(-1);
+	} else {
+		Write64(h, Read64(h) - 1);
+		*r = 0;
+	}
+	return Action::Return;
+}
+Action SemPost(const uint64_t* a, uint64_t* r) {
+	const uint64_t h = ObjectAt(a[0]);
+	Write64(h, Read64(h) + 1);
+	*r = 0;
+	return Action::Return;
+}
+Action SemGetvalue(const uint64_t* a, uint64_t* r) {
+	*r = Write32(a[1], static_cast<uint32_t>(Read64(ObjectAt(a[0])))) ? 0 : static_cast<uint64_t>(-1);
+	return Action::Return;
+}
+
+// Event flag object: +0 bit pattern.
+constexpr uint32_t kEfWaitAnd = 0x01, kEfClearAll = 0x10, kEfClearPat = 0x20;
+bool EfMatch(uint64_t pattern, uint64_t bits, uint64_t mode) {
+	return (mode & kEfWaitAnd) != 0 ? (pattern & bits) == bits : (pattern & bits) != 0;
+}
+void EfConsume(uint64_t h, uint64_t bits, uint64_t mode) {
+	const uint64_t p = Read64(h);
+	if ((mode & kEfClearAll) != 0) {
+		Write64(h, 0);
+	} else if ((mode & kEfClearPat) != 0) {
+		Write64(h, p & ~bits);
+	}
+}
+Action CreateEventFlag(const uint64_t* a, uint64_t* r) { // (ef*, name, attr, init, param)
+	const uint64_t h = NewObject();
+	*r = h != 0 && Write64(h, a[3]) && Write64(a[0], h) ? kOk : kErrNomem;
+	return Action::Return;
+}
+Action WaitEventFlag(const uint64_t* a, uint64_t* r) { // (ef, bits, mode, result*, timeout*)
+	const uint64_t h = a[0], p = Read64(h);
+	if (EfMatch(p, a[1], a[2])) {
+		if (a[3] != 0) {
+			Write64(a[3], p);
+		}
+		EfConsume(h, a[1], a[2]);
+		WaitDone();
+		*r = kOk;
+		return Action::Return;
+	}
+	if (WaitTimedOut(h, a[4])) {
+		WaitDone();
+		if (a[3] != 0) {
+			Write64(a[3], p);
+		}
+		Write32(a[4], 0);
+		*r = kErrTimedout;
+		return Action::Return;
+	}
+	return Action::Block;
+}
+Action PollEventFlag(const uint64_t* a, uint64_t* r) { // (ef, bits, mode, result*)
+	const uint64_t h = a[0], p = Read64(h);
+	if (a[3] != 0) {
+		Write64(a[3], p);
+	}
+	if (!EfMatch(p, a[1], a[2])) {
+		*r = kErrBusy;
+		return Action::Return;
+	}
+	EfConsume(h, a[1], a[2]);
+	*r = kOk;
+	return Action::Return;
+}
+Action SetEventFlag(const uint64_t* a, uint64_t* r) {
+	Write64(a[0], Read64(a[0]) | a[1]);
+	*r = kOk;
+	return Action::Return;
+}
+Action ClearEventFlag(const uint64_t* a, uint64_t* r) {
+	Write64(a[0], Read64(a[0]) & a[1]);
+	*r = kOk;
+	return Action::Return;
+}
+Action CancelEventFlag(const uint64_t* a, uint64_t* r) { // (ef, set_pattern, int* waiters)
+	Write64(a[0], a[1]);
+	if (a[2] != 0) {
+		Write32(a[2], 0);
+	}
+	*r = kOk;
+	return Action::Return;
+}
+
+// --- Modules (KernelLoadStartModule in src/libs/libKernel.cpp) ---
+
+constexpr uint64_t kCallInitReturnHandle = kCode + 0x20;
+
+// sceKernelLoadStartModule(path, args, argp, flags, opt, int* res): loads and links the module
+// through the loader, then runs its initializer through a trampoline that stores the result in
+// *res and returns the module handle.
+Action LoadStartModule(const uint64_t* a, uint64_t* r) {
+	uint64_t init = 0, handle = 0;
+	const uint64_t err = g_ctx.load_module != nullptr
+	                         ? g_ctx.load_module(HostPath(ReadString(a[0])), &init, &handle)
+	                         : kErrNoent;
+	if (err != 0 || init == 0) {
+		if (a[5] != 0) {
+			Write32(a[5], static_cast<uint32_t>(err));
+		}
+		*r = err != 0 ? err : handle;
+		return Action::Return;
+	}
+	// rdi = args, rsi = argp, rdx = 0 for init(args, argp, nullptr); rcx = handle, r8 = init;
+	// r9 still holds res.
+	kyty_cpu_set_args(a[1], a[2], 0);
+	kyty_cpu_set_reg(1, handle);
+	kyty_cpu_set_reg(8, init);
+	kyty_cpu_set_ip(kCallInitReturnHandle);
+	return Action::Jumped;
 }
 
 // --- Memory (src/kernel/memory.cpp) ---
@@ -931,6 +1130,27 @@ const std::map<std::string, Handler>& Table() {
 	    {"eXbUSpEaTsA", ReturnZero},               // scePthreadAttrSetinheritsched
 	    {"4+h9EzwKF4I", ReturnZero},               // scePthreadAttrSetschedpolicy
 	    {"El+cQ20DynU", ReturnZero},               // scePthreadAttrSetguardsize
+	    // semaphores, event flags, modules
+	    {"188x57JYp0g", CreateSema},               // sceKernelCreateSema
+	    {"R1Jvn8bSCW8", ReturnZero},               // sceKernelDeleteSema
+	    {"Zxa0VhQVTsk", WaitSema},                 // sceKernelWaitSema
+	    {"12wOHk8ywb0", PollSema},                 // sceKernelPollSema
+	    {"4czppHBiriw", SignalSema},               // sceKernelSignalSema
+	    {"pDuPEf3m4fI", SemInit},                  // sem_init
+	    {"cDW233RAwWo", ReturnZero},               // sem_destroy
+	    {"YCV5dGGBcCo", SemWait},                  // sem_wait
+	    {"w5IHyvahg-o", SemWait},                  // sem_timedwait (waits without a timeout)
+	    {"WBWzsRifCEA", SemTrywait},               // sem_trywait
+	    {"IKP8typ0QUk", SemPost},                  // sem_post
+	    {"Bq+LRV-N6Hk", SemGetvalue},              // sem_getvalue
+	    {"BpFoboUJoZU", CreateEventFlag},          // sceKernelCreateEventFlag
+	    {"8mql9OcQnd4", ReturnZero},               // sceKernelDeleteEventFlag
+	    {"JTvBflhYazQ", WaitEventFlag},            // sceKernelWaitEventFlag
+	    {"9lvj5DjHZiA", PollEventFlag},            // sceKernelPollEventFlag
+	    {"IOnSvHzqu6A", SetEventFlag},             // sceKernelSetEventFlag
+	    {"7uhBFWRAS60", ClearEventFlag},           // sceKernelClearEventFlag
+	    {"PZku4ZrXJqg", CancelEventFlag},          // sceKernelCancelEventFlag
+	    {"wzvqT4UqKX8", LoadStartModule},          // sceKernelLoadStartModule
 	    // memory
 	    {"pO96TwzOm5E", GetDirectMemorySize},      // sceKernelGetDirectMemorySize
 	    {"rTXw65xmLIA", AllocateDirectMemory},     // sceKernelAllocateDirectMemory
@@ -1003,8 +1223,27 @@ void Reset(const Context& ctx) {
 	    0x31, 0xc0,             // xor eax, eax
 	    0xc3,                   // ret
 	};
+	// Calls init(args, argp, 0) at r8, stores its result in *(int*)r9 if r9 isn't 0, and returns
+	// rcx (the module handle).
+	static const uint8_t kInitTrampoline[] = {
+	    0x53,                   // push rbx
+	    0x48, 0x89, 0xcb,       // mov rbx, rcx
+	    0x4c, 0x89, 0xc0,       // mov rax, r8
+	    0x41, 0x51,             // push r9
+	    0x48, 0x83, 0xec, 0x08, // sub rsp, 8
+	    0xff, 0xd0,             // call rax
+	    0x48, 0x83, 0xc4, 0x08, // add rsp, 8
+	    0x59,                   // pop rcx
+	    0x48, 0x85, 0xc9,       // test rcx, rcx
+	    0x74, 0x02,             // jz +2
+	    0x89, 0x01,             // mov [rcx], eax
+	    0x48, 0x89, 0xd8,       // mov rax, rbx
+	    0x5b,                   // pop rbx
+	    0xc3,                   // ret
+	};
 	kyty_cpu_map(kCode, 0x1000, KYTY_CPU_PROT_READ | KYTY_CPU_PROT_EXEC);
 	kyty_cpu_write(kCallVoidAndReturn0, kTrampoline, sizeof(kTrampoline));
+	kyty_cpu_write(kCallInitReturnHandle, kInitTrampoline, sizeof(kInitTrampoline));
 }
 
 bool EnsureRunnable() {

@@ -56,6 +56,8 @@ void kyty_cpu_load(const KytyCpuContext* ctx);
 
 // Sets the first three System V integer arguments (rdi, rsi, rdx).
 void kyty_cpu_set_args(uint64_t a0, uint64_t a1, uint64_t a2);
+// Sets general register `index` (0 = rax, 1 = rcx, ... 8 = r8).
+void kyty_cpu_set_reg(int index, uint64_t value);
 // Sets the fs segment base, which guest code uses to reach its thread control block.
 void kyty_cpu_set_fs_base(uint64_t base);
 uint64_t kyty_cpu_arg(int index);

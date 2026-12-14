@@ -334,21 +334,54 @@ struct Linker {
 		}
 	}
 
+	void RelocateOne(const Module& m) {
+		if (m.strtab == nullptr) {
+			return;
+		}
+		Relocate(m, m.Data<const Loader::Elf64_Rela*>(Loader::DT_OS_RELA), m.Value(Loader::DT_OS_RELASZ));
+		Relocate(m, m.Data<const Loader::Elf64_Rela*>(Loader::DT_OS_JMPREL),
+		         m.Value(Loader::DT_OS_PLTRELSZ));
+	}
+
 	void RelocateAll() {
 		Check(kyty_cpu_map(kUnresolvedData, kUnresolvedSize,
 		                   KYTY_CPU_PROT_READ | KYTY_CPU_PROT_WRITE) == 0,
 		      "failed to map the unresolved-data page");
 		for (const auto& m: modules) {
-			if (m->strtab == nullptr) {
-				continue;
-			}
-			Relocate(*m, m->Data<const Loader::Elf64_Rela*>(Loader::DT_OS_RELA),
-			         m->Value(Loader::DT_OS_RELASZ));
-			Relocate(*m, m->Data<const Loader::Elf64_Rela*>(Loader::DT_OS_JMPREL),
-			         m->Value(Loader::DT_OS_PLTRELSZ));
+			RelocateOne(*m);
 		}
 	}
 };
+
+std::unique_ptr<Linker> g_linker;
+
+// Room for this many trap stubs, so modules loaded at run time can add imports.
+constexpr uint32_t kMaxStubs = 0x10000;
+
+// sceKernelLoadStartModule: load, link against everything loaded so far, report the initializer.
+uint64_t LoadModuleAtRuntime(const std::string& path, uint64_t* init, uint64_t* handle) {
+	if (!std::filesystem::exists(path)) {
+		return 0x80020002u; // ENOENT
+	}
+	for (size_t i = 0; i < g_linker->modules.size(); i++) {
+		if (g_linker->modules[i]->path == path) {
+			*init   = 0;
+			*handle = i + 1;
+			return 0;
+		}
+	}
+	try {
+		Module* m = g_linker->Load(path);
+		g_linker->RelocateOne(*m);
+		Check(kFirstImportStub + g_imports.size() <= kMaxStubs, "too many imports");
+		*init   = m->init;
+		*handle = g_linker->modules.size();
+		return 0;
+	} catch (const std::exception& e) {
+		std::printf("sceKernelLoadStartModule(%s): %s\n", path.c_str(), e.what());
+		return 0x80020016u; // EINVAL
+	}
+}
 
 // Calls still to make before the program's entry point: module initializers (libc's DT_INIT),
 // then the entry point itself. Each returns to the "next" stub, which starts the following one.
@@ -407,7 +440,8 @@ std::string LoadGuestImpl(const std::string& path) {
 	g_import_handlers.clear();
 	g_start_queue.clear();
 
-	Linker linker;
+	g_linker = std::make_unique<Linker>();
+	Linker& linker = *g_linker;
 	Module* main = linker.Load(path);
 
 	// Like RuntimeLinker::Execute, also load the game's own libc.prx, which serves most of
@@ -422,7 +456,8 @@ std::string LoadGuestImpl(const std::string& path) {
 	// Trap stubs: each slot starts with `hlt`, which faults in user mode and is caught by the run
 	// loop (see guest_cpu.c). The first KYTY_WEB_HLE_COUNT slots are the web HLE calls, then the
 	// internal "next" stub, then one per unresolved import.
-	const uint32_t stub_count = kFirstImportStub + static_cast<uint32_t>(g_imports.size());
+	Check(kFirstImportStub + g_imports.size() <= kMaxStubs, "too many imports");
+	const uint32_t stub_count = kMaxStubs;
 	const uint64_t stubs_size = AlignUp(uint64_t{stub_count} * KYTY_WEB_STUB_STRIDE);
 	Check(kyty_cpu_map(KYTY_WEB_STUB_BASE, stubs_size, KYTY_CPU_PROT_READ | KYTY_CPU_PROT_EXEC) == 0,
 	      "failed to map HLE stubs");
@@ -459,6 +494,7 @@ std::string LoadGuestImpl(const std::string& path) {
 	hle.tls_image        = main->tls_image;
 	hle.tls_init_size    = main->tls_init_size;
 	hle.tls_size         = main->tls_size;
+	hle.load_module      = &LoadModuleAtRuntime;
 	WebHle::Reset(hle);
 
 	if (libc != nullptr && libc->init != 0) {

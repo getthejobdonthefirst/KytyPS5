@@ -215,6 +215,12 @@ Sleeping threads wake on the clock. When every thread is waiting or asleep, `run
 the page tries again on the next frame. There is no parallelism: one browser core runs every
 thread.
 
+Semaphores (`sceKernel*Sema` and POSIX `sem_*`) and event flags wait the same way, with timeouts.
+`sceKernelLoadStartModule` loads a module from the game folder at run time, links it against
+everything loaded so far (new imports get trap stubs from a pre-mapped area of 65,536), and runs
+its initializer through a small guest trampoline that stores the result in `*res` and returns the
+module handle.
+
 At build time `tools/gen_nid_table.py` scans KytyPS5's `src/libs` for `LIB_NAME`/`LIB_FUNC` and
 writes `kyty_nids.json`, which maps the 1,765 NIDs KytyPS5 implements to their library and C++
 function. When a program loads, `run.html` lists its unresolved imports per library with how many
@@ -237,6 +243,7 @@ node web/tests/import_test.mjs
 python3 web/guest/make_link_test.py /tmp/linktest && node web/tests/link_test.mjs /tmp/linktest
 python3 web/guest/make_hle_test.py /tmp/hletest && node web/tests/hle_test.mjs /tmp/hletest
 python3 web/guest/make_thread_test.py /tmp/threadtest && node web/tests/thread_test.mjs /tmp/threadtest
+python3 web/guest/make_module_test.py /tmp/moduletest && node web/tests/module_test.mjs /tmp/moduletest
 ```
 
 `guest/make_thread_test.py` starts two threads that increment a shared counter under a mutex,
@@ -265,8 +272,7 @@ it on the host CPU. Running that in a browser needs:
    yet. It dereferences guest pointers directly, because on the desktop
    guest and host addresses are the same, and here guest memory lives in Blink's page table. Each
    library function needs a version that copies its arguments in and out of guest memory, the
-   way `src/hle_kernel.cpp` does. Directory listing (`getdents`) isn't implemented yet. Games also load
-   more modules from `sce_module` at run time through `sceKernelLoadStartModule`, and their threads
+   way `src/hle_kernel.cpp` does. Directory listing (`getdents`) isn't implemented yet. Games' threads
    all share one core here.
 
 Possible next steps, in rough order of effort: chain translated blocks directly instead of
