@@ -4,10 +4,11 @@
 // then "N checks, F failed" and "done". Runs once with the translator and once with the
 // interpreter alone.
 //
-// Usage: node web/tests/kernel_test.mjs [system_test.elf | ampr_test.elf]
+// Usage: node web/tests/kernel_test.mjs [system_test.elf | ampr_test.elf | audio2_test.elf]
 //
 // With an argument it runs that program from web/guest instead: system_test.elf checks the system
-// libraries the same way, ampr_test.elf the Ampr command buffers. Every program gets two game
+// libraries the same way, ampr_test.elf the Ampr command buffers, audio2_test.elf AudioOut2 and
+// Ajm (and the audio its ports played). Every program gets two game
 // files, as the page would: /app0/mem.bin in the file system and /app0/lazy.bin, which stays
 // "in the picked folder" and is read on demand. Reads the guest waits for are served right away;
 // background reads (Ampr's) a slice later, so the guest runs on meanwhile.
@@ -82,5 +83,14 @@ for (const jit of [true, false]) {
   const mode = jit ? 'translator' : 'interpreter';
   assert.ok(out.endsWith('done\n'), `no "done" (${mode}):\n${out}`);
   assert.strictEqual(code, 0, `failures (${mode}):\n${out}`);
+  if (process.argv[2] === 'audio2_test.elf') {
+    // The grains it played: (0.25, -0.5) from the channel port, (0, 0.5) from an object on the right.
+    const chunks = m.takeAudio();
+    const near = (a, b) => Math.abs(a - b) < 1e-3;
+    const played = (left, right) => chunks.some((c) => c.rate === 48000 && c.samples.length >= 2 * 4800 &&
+      near(c.samples[0], left) && near(c.samples[1], right) && near(c.samples[2 * 4799 + 1], right));
+    assert.ok(played(0.25, -0.5), `no grain from the channel port (${mode})`);
+    assert.ok(played(0, 0.5), `no grain from the object port (${mode})`);
+  }
   console.log(`OK: ${out.trim().split('\n').slice(-2, -1)[0]} (${mode}, ${Date.now() - start} ms)`);
 }

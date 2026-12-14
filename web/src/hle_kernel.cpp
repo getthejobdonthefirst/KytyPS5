@@ -4555,6 +4555,7 @@ void Reset(const Context& ctx) {
 	}
 	ResetSystem();
 	ResetAmpr();
+	ResetAudio();
 }
 
 void TakeDraws(std::vector<DrawRecord>* out) {
@@ -4729,7 +4730,7 @@ Handler Find(const std::string& nid) {
 	if (auto it = t.find(nid); it != t.end()) {
 		return it->second;
 	}
-	for (const HandlerTable* table: {&SystemTable(), &AmprTable()}) {
+	for (const HandlerTable* table: {&SystemTable(), &AmprTable(), &AudioTable()}) {
 		if (auto it = table->find(nid); it != table->end()) {
 			return it->second;
 		}
@@ -4816,6 +4817,39 @@ uint64_t TriggerAmprEvent(uint64_t eq, uint64_t ident, uint64_t data) {
 		}
 	}
 	return kErrNoent;
+}
+
+void SleepUntilUs(uint64_t elapsed_us) {
+	Cur().wake_ms = g_start_ms + static_cast<double>(elapsed_us) / 1000.0;
+}
+uint64_t OpenStereoAudioPort(int type, uint32_t frames, uint32_t freq) {
+	const uint64_t args[6] = {0, static_cast<uint64_t>(type), 0, frames, freq, 4 /* float stereo */};
+	uint64_t       handle  = 0;
+	AudioOutOpen(args, &handle);
+	return IsKernelError(handle) || (handle >> 31) != 0 ? 0 : handle;
+}
+void QueueStereoAudio(uint64_t handle, const float* samples, uint32_t frames) {
+	AudioPort* p = AudioPortAt(handle);
+	if (p == nullptr || frames == 0 || p->type == kAudioPortTypeVibration) {
+		return;
+	}
+	const size_t port  = static_cast<size_t>(p - g_audio.data());
+	auto&        queue = g_audio_queue[port];
+	if (g_audio_rate[port] != p->freq) {
+		queue.clear();
+		g_audio_rate[port] = p->freq;
+	}
+	queue.insert(queue.end(), samples, samples + 2 * static_cast<size_t>(frames));
+	if (queue.size() > kAudioQueueMax) {
+		queue.erase(queue.begin(), queue.begin() + static_cast<ptrdiff_t>(queue.size() - kAudioQueueMax));
+	}
+	g_audio_stats.frames += frames;
+	g_audio_stats.outputs++;
+}
+void CloseAudioPort(uint64_t handle) {
+	if (AudioPort* p = AudioPortAt(handle); p != nullptr) {
+		*p = {};
+	}
 }
 
 // --- AMM mappings (src/kernel/memory.cpp) ---

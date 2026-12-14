@@ -121,6 +121,11 @@ target_include_directories(kyty_recompiler PUBLIC
 target_compile_definitions(kyty_recompiler PUBLIC FMT_HEADER_ONLY)
 target_compile_options(kyty_recompiler PRIVATE ${KYTY_WEB_EH_FLAGS} -Wno-everything)
 
+# ATRAC9 decoding for Ajm: KytyPS5's AjmAt9Decoder (src/libs/ajm/atrac9_decoder.h) over LibAtrac9.
+file(GLOB KYTY_ATRAC9_SOURCES ${KYTY_ROOT}/3rdparty/LibAtrac9/C/src/*.c)
+add_library(atrac9 STATIC ${KYTY_ATRAC9_SOURCES})
+target_compile_options(atrac9 PRIVATE -Wno-everything)
+
 add_executable(kyty_web
 	src/web_main.cpp
 	src/web_platform.cpp
@@ -128,6 +133,7 @@ add_executable(kyty_web
 	src/hle_kernel.cpp
 	src/hle_system.cpp
 	src/hle_ampr.cpp
+	src/hle_audio.cpp
 	src/shader_web.cpp
 	src/texture_web.cpp
 	${KYTY_ROOT}/src/graphics/guest_gpu/tile.cpp
@@ -153,7 +159,9 @@ target_include_directories(kyty_web PRIVATE
 
 target_compile_definitions(kyty_web PRIVATE FMT_HEADER_ONLY)
 target_compile_options(kyty_web PRIVATE ${KYTY_WEB_EH_FLAGS})
-target_link_libraries(kyty_web PRIVATE blink_cpu kyty_recompiler)
+target_link_libraries(kyty_web PRIVATE blink_cpu kyty_recompiler atrac9)
+# Only the Ajm port sees LibAtrac9's headers: their names (decoder.h, utility.h) are too common.
+set_source_files_properties(src/hle_audio.cpp PROPERTIES INCLUDE_DIRECTORIES ${KYTY_ROOT}/3rdparty/LibAtrac9/C/src)
 set_target_properties(kyty_web PROPERTIES CXX_STANDARD 23)
 
 target_link_options(kyty_web PRIVATE

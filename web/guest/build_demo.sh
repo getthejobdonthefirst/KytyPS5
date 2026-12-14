@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds demo.elf, sse_demo.elf, cpu_ext_test.elf, avx_test.elf, isa_sweep.elf, kernel_test.elf, system_test.elf and ampr_test.elf: static x86-64 executables marked with the PS5 ELF type (ET_DYNEXEC) and the
+# Builds demo.elf, sse_demo.elf, cpu_ext_test.elf, avx_test.elf, isa_sweep.elf, kernel_test.elf, system_test.elf, ampr_test.elf and audio2_test.elf: static x86-64 executables marked with the PS5 ELF type (ET_DYNEXEC) and the
 # FreeBSD OS ABI, so KytyPS5's ELF parser accepts them. Needs clang and ld.lld.
 set -e
 cd "$(dirname "$0")"
@@ -44,3 +44,8 @@ clang --target=x86_64-unknown-freebsd -O1 -ffreestanding -fno-builtin -fno-stack
 	-Wl,-e,_start -Wl,--image-base=0x400000 -Wl,-z,norelro -Wl,--build-id=none \
 	-o ampr_test.elf ampr_test.c
 python3 mark_ps5_elf.py ampr_test.elf
+clang --target=x86_64-unknown-freebsd -O1 -ffreestanding -fno-builtin -fno-stack-protector \
+	-fno-pic -mno-red-zone -nostdlib -static -fuse-ld=lld \
+	-Wl,-e,_start -Wl,--image-base=0x400000 -Wl,-z,norelro -Wl,--build-id=none \
+	-o audio2_test.elf audio2_test.c
+python3 mark_ps5_elf.py audio2_test.elf

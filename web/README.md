@@ -33,7 +33,7 @@ You need the [Emscripten SDK](https://emscripten.org/docs/getting_started/downlo
 3.22.1 or newer and Ninja.
 
 ```bash
-git submodule update --init 3rdparty/fmt 3rdparty/magic_enum 3rdparty/SPIRV-Headers 3rdparty/xxHash web/third_party/blink
+git submodule update --init 3rdparty/fmt 3rdparty/magic_enum 3rdparty/SPIRV-Headers 3rdparty/xxHash 3rdparty/LibAtrac9 web/third_party/blink
 rustup target add wasm32-unknown-unknown   # for spirv_to_wgsl.wasm (naga)
 source /path/to/emsdk/emsdk_env.sh
 
@@ -328,6 +328,28 @@ each following the KytyPS5 function of the same name and registered under the sa
 - **Dialogs:** message, save data, error and text input dialogs finish as if the player pressed
   OK; what they would show goes to the log.
 
+`src/hle_ampr.cpp` ports Ampr and the libkernel `sceKernelApr*` functions (`src/libs/libAmpr.cpp`),
+which games use to load data in the background: file ids, command buffers, and the I/O (APR) and
+memory (AMM) engines with their queues and priorities. Both engines run between guest
+instructions, each command as soon as what it waits for (an address, a counter) is there. A read
+from a file that stays in the picked folder goes to JavaScript, which reads it in 4 MB pieces in
+the background while the game runs on; finished buffers write their result, fire AMPR events on
+the game's event queues and wake threads waiting on them.
+
+`src/hle_audio.cpp` ports AudioOut2 and Ajm (`src/libs/libAudio2.cpp`, `audioSpeakerArray.cpp`
+and `ajm.cpp`):
+
+- **AudioOut2:** users, contexts with their grain queue (which drains in real time, as on
+  KytyPS5), channel and object ports, PCM, gain, position, spread and ambisonic attributes, port,
+  system and speaker state, mastering states and speaker arrays (KytyPS5's VBAP panning and
+  ambisonic decoding). Each channel port plays through an `sceAudioOut` port as stereo; object
+  ports are panned into one stereo port per context (KytyPS5 renders them with OpenAL). A blocking
+  push on a full queue sleeps the thread until a grain has played.
+- **Ajm:** instances, batches and every job type, run as they are appended, as on KytyPS5.
+  ATRAC9 is decoded by LibAtrac9 through KytyPS5's own `AjmAt9Decoder`. MP3, AAC and Opus need
+  FFmpeg on the desktop, so here their frames are found as KytyPS5 finds them and decoded to
+  silence of the right length: the game's streams keep their pace, without sound.
+
 At build time `tools/gen_nid_table.py` scans KytyPS5's `src/libs` for `LIB_NAME`/`LIB_FUNC` and
 writes `kyty_nids.json`, which maps the 1,833 NIDs KytyPS5 implements (`LIB_FUNC_POSIX_KERNEL`
 ones included) to their library and C++ function. When a program loads, `run.html` lists its unresolved imports per library with how many
@@ -357,7 +379,13 @@ runs it with the translator and the interpreter and names any function it reache
 implemented. `guest/system_test.c` does the same for the other system libraries (162 checks:
 the services, PlayGo, Sysmodule, Rtc, NetCtl and NpManager callbacks into the program, sockets,
 Http, save data with files, parameters, search and memory, and the dialogs);
-`tests/kernel_test.mjs system_test.elf` runs it. `tests/module_test.mjs` also checks that a
+`tests/kernel_test.mjs system_test.elf` runs it. `guest/ampr_test.c` (146 checks) reads files
+through APR command buffers, from the file system and from a lazy file in several background
+pieces, and checks waits, counters, AMPR events, AMM mappings and thread-exit destructors.
+`guest/audio2_test.c` (162 checks) drives AudioOut2 contexts, ports and the grain queue, speaker
+arrays (with float arguments), and Ajm: a real ATRAC9 superframe whose decoded samples must match
+LibAtrac9's on the desktop, MP3 and Opus frames, gapless decoding and sideband results;
+`tests/kernel_test.mjs` then checks the grains the ports played. `tests/module_test.mjs` also checks that a
 program can call a function in a module it loads at run time, and that the function's
 `__tls_get_addr` gets the module's own TLS rather than the program's.
 
@@ -370,6 +398,8 @@ python3 web/guest/make_thread_test.py /tmp/threadtest && node web/tests/thread_t
 python3 web/guest/make_module_test.py /tmp/moduletest && node web/tests/module_test.mjs /tmp/moduletest
 node web/tests/kernel_test.mjs
 node web/tests/kernel_test.mjs system_test.elf
+node web/tests/kernel_test.mjs ampr_test.elf
+node web/tests/kernel_test.mjs audio2_test.elf
 python3 web/guest/make_video_test.py /tmp/videotest && node web/tests/video_test.mjs /tmp/videotest
 python3 web/guest/make_gpu_test.py /tmp/gputest && node web/tests/gpu_test.mjs /tmp/gputest
 python3 web/guest/make_audio_test.py /tmp/audiotest && node web/tests/audio_test.mjs /tmp/audiotest
@@ -397,7 +427,8 @@ the controller run in the browser too:
   the current time. Like KytyPS5 with a port that has no device, an output returns when its buffer
   is due by the port's sample clock, so the game produces sound at the speed it plays. Browsers
   start audio only after a click or key press, and the run page's "Sound" box mutes it.
-  `AudioOut2`, the newer PS5 interface, isn't done yet.
+  `AudioOut2`, the newer PS5 interface, plays through these ports (see "The other system
+  libraries").
 
 `guest/make_audio_test.py` (the "Sound test" program) plays a one-second 750 Hz tone through
 `sceAudioOutOutput`, halving the left channel with `SetVolume` part way, and closes the port right
@@ -539,16 +570,16 @@ pipeline (`tests/draw_test.mjs` checks this).
 ## Status
 
 What runs in the browser today: loading decrypted PS5 executables and the game's own modules,
-linking (including modules loaded at run time), TLS, about 720 system functions (all of
-KytyPS5's libkernel and POSIX ones except asynchronous file I/O, VideoOut, AGC, Pad, AudioOut,
-and the services, PlayGo, Rtc, offline network and PSN, save data and dialog libraries), threads
+linking (including modules loaded at run time), TLS, about 890 system functions (all of
+KytyPS5's libkernel and POSIX ones except `sceKernelAio*`, VideoOut, AGC, Pad, AudioOut, AudioOut2,
+Ajm, Ampr, and the services, PlayGo, Rtc, offline network and PSN, save data and dialog libraries), threads
 taking turns on one core, game files read on demand, CPU-drawn frames on the canvas, GPU draws and
 compute dispatches through WebGPU, sound through WebAudio and controller input, with x86-64 code
 translated to WebAssembly at roughly 400 million instructions per second.
 
-What doesn't: much of what the PS5 GPU draws (see "Not done yet" above), AudioOut2 and the other
-audio libraries, video decoding, a real network, the remaining system libraries (AGC command
-builders, Json2, NpWebApi2, voice, IME and others), translating AVX code (it runs in
+What doesn't: much of what the PS5 GPU draws (see "Not done yet" above), MP3, AAC and Opus sound
+(decoded as silence), video decoding, a real network, the remaining system libraries (AGC command
+builders, Json2, NpWebApi2, Audiodec, voice, IME and others), translating AVX code (it runs in
 the interpreter), and real parallelism. In practice a commercial game soon calls functions the browser build doesn't have. By default those
 return 0 and the game runs on, which gets it further but often into a crash or a wait that never
 ends; the log lists every function it skipped.

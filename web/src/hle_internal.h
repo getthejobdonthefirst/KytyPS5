@@ -99,6 +99,16 @@ uint64_t AmmUnmap(uint64_t va, uint64_t size);
 uint64_t AllocateDirect(uint64_t search_start, uint64_t search_end, uint64_t len, uint64_t align,
                         int type, uint64_t out);
 
+// Puts the current thread to sleep until `elapsed_us` (ElapsedUs time); the handler then
+// returns Action::Yield with its result.
+void SleepUntilUs(uint64_t elapsed_us);
+// sceAudioOut ports for the other audio libraries: one taking stereo float samples at `freq`,
+// `frames` per buffer (a handle, or 0 when all ports are in use), samples queued for the page,
+// and closing it.
+uint64_t OpenStereoAudioPort(int type, uint32_t frames, uint32_t freq);
+void     QueueStereoAudio(uint64_t handle, const float* samples, uint32_t frames);
+void     CloseAudioPort(uint64_t handle);
+
 // --- The system libraries (hle_system.cpp) ---
 
 using HandlerTable = std::unordered_map<std::string, Handler>;
@@ -109,6 +119,11 @@ void                ResetSystem();
 
 const HandlerTable& AmprTable();
 void                ResetAmpr();
+
+// --- AudioOut2 and Ajm (hle_audio.cpp) ---
+
+const HandlerTable& AudioTable();
+void                ResetAudio();
 
 } // namespace WebHle
 
