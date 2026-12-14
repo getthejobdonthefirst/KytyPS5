@@ -52,7 +52,7 @@
 	Run your own: <input type="file" id="elf-file">
 </p>
 <pre id="log"></pre>
-<p><button id="copy-log">Copy log</button> <span id="copy-status" class="note">The copy also lists the system functions the game needs that the browser build lacks.</span></p>
+<p><button id="copy-log">Copy log</button> <span id="copy-status" class="note">The copy also lists the system functions the game needs that the browser build lacks, and what each of its threads is doing.</span></p>
 
 <section id="game">
 	<h2>Your game files</h2>
@@ -463,8 +463,28 @@ function reportCrash() {
 	log(`\n${lines.join('\n')}\n`);
 }
 
+// What the program is doing: the functions it calls most, and where each thread is, what it waits
+// for and the last function it called. "Copy log" adds it, so a program that runs but never draws
+// can be looked into.
+function describeActivity() {
+	let a = null;
+	try { a = kyty?.activityReport(); } catch { return ''; }
+	if (!a || !a.threads.length) return '';
+	const call = (i, args) => `${describeImport(i).name}(${args.join(', ')})`;
+	const lines = [`What the program is doing (${$('stats').textContent}):`];
+	if (a.calls.length) lines.push(`  Most called: ${a.calls.map(([i, n]) => `${describeImport(i).name} ${n}`).join(', ')}`);
+	for (const t of a.threads) {
+		const where = t.import >= 0 ? ` in ${call(t.import, t.args)}, called from ${t.where}` : ` at ${t.where}`;
+		const last = t.last ? `, last ${call(t.last.import, t.last.args)} = ${t.last.result}` : '';
+		lines.push(`  Thread ${t.number}${t.name ? ` (${t.name})` : ''}${t.current ? ' [current]' : ''}: ${t.state}${where}` +
+			`${t.detail ? ` ${t.detail}` : ''}; ${t.calls} calls${last}`);
+		if (t.stack.length) lines.push(`    return addresses: ${t.stack.join(', ')}`);
+	}
+	return lines.join('\n');
+}
+
 $('copy-log').addEventListener('click', async () => {
-	const extra = missingImportsSummary();
+	const extra = [missingImportsSummary(), describeActivity()].filter((x) => x).join('\n');
 	const text = $('log').textContent + (extra ? `\n${extra}\n` : '');
 	let ok = false;
 	try {

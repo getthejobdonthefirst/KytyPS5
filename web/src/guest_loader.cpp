@@ -720,6 +720,16 @@ constexpr size_t        kCallHistory = 24;
 std::vector<CallRecord> g_calls; // ring buffer
 size_t                  g_calls_next = 0;
 
+// How often each import was called (a call that blocked counts once, when it finishes), and each
+// thread's call count and last call, for the report of what the program is doing.
+std::vector<uint64_t> g_call_counts;
+struct ThreadCalls {
+	uint64_t   count = 0;
+	CallRecord last;
+	bool       has_last = false;
+};
+std::vector<ThreadCalls> g_thread_calls;
+
 void RecordCall(uint32_t import, const uint64_t* args, uint64_t result, bool handled, bool pending = false) {
 	CallRecord c;
 	c.import = import;
@@ -733,6 +743,17 @@ void RecordCall(uint32_t import, const uint64_t* args, uint64_t result, bool han
 		g_calls[g_calls_next] = c;
 	}
 	g_calls_next = (g_calls_next + 1) % kCallHistory;
+	if (import >= g_call_counts.size()) {
+		g_call_counts.resize(import + 1);
+	}
+	g_call_counts[import]++;
+	const size_t thread = WebHle::CurrentThreadIndex();
+	if (thread >= g_thread_calls.size()) {
+		g_thread_calls.resize(thread + 1);
+	}
+	g_thread_calls[thread].count++;
+	g_thread_calls[thread].last     = c;
+	g_thread_calls[thread].has_last = true;
 }
 
 // Calls still to make before the program's entry point: module initializers (libc's DT_INIT),
@@ -793,6 +814,8 @@ std::string LoadGuestImpl(const std::string& path) {
 	g_start_queue.clear();
 	g_calls.clear();
 	g_calls_next = 0;
+	g_call_counts.clear();
+	g_thread_calls.clear();
 
 	g_linker = std::make_unique<Linker>();
 	Linker& linker = *g_linker;
@@ -1059,6 +1082,114 @@ std::string FaultInfo() {
 	       (where.empty() ? "" : " (" + where + ")") + ", fault address " + Hex(kyty_cpu_fault_addr());
 }
 
+// Qwords on the stack that point into a module's executable segment: likely return addresses,
+// as "[rsp+0x68] 0x80fc3a6b4 libc.prx+0x3a6b4" (long) or "libc.prx+0x3a6b4".
+std::vector<std::string> LikelyReturns(uint64_t sp, int max, bool long_form) {
+	std::vector<std::string> out;
+	for (uint64_t off = 0; off < 0x2000 && static_cast<int>(out.size()) < max; off += 8) {
+		uint64_t v = 0;
+		if (kyty_cpu_read(sp + off, &v, 8) != 0) {
+			break;
+		}
+		const Module* m = g_linker != nullptr ? ModuleAt(v) : nullptr;
+		if (m == nullptr) {
+			continue;
+		}
+		for (const auto& seg: m->segments) {
+			if ((seg.prot & KYTY_CPU_PROT_EXEC) != 0 && v >= seg.addr && v < seg.addr + seg.size) {
+				out.push_back(long_form ? "[rsp+" + Hex(off) + "] " + Hex(v) + " " + Where(v) : Where(v));
+				break;
+			}
+		}
+	}
+	return out;
+}
+
+// What the program is doing, for the page's log: the functions it calls most, and where each
+// thread is, what it waits for and the last function it called.
+emscripten::val ActivityReport() {
+	auto o = emscripten::val::object();
+	std::vector<std::pair<uint64_t, uint32_t>> top;
+	for (uint32_t i = 0; i < g_call_counts.size(); i++) {
+		if (g_call_counts[i] != 0) {
+			top.emplace_back(g_call_counts[i], i);
+		}
+	}
+	std::sort(top.rbegin(), top.rend());
+	auto calls = emscripten::val::array();
+	for (size_t k = 0; k < top.size() && k < 12; k++) {
+		auto e = emscripten::val::array();
+		e.call<void>("push", top[k].second);
+		e.call<void>("push", static_cast<double>(top[k].first));
+		calls.call<void>("push", e);
+	}
+	o.set("calls", calls);
+
+	auto       threads = emscripten::val::array();
+	const auto info    = WebHle::GetThreadInfo();
+	for (size_t i = 0; i < info.size(); i++) {
+		const auto& t = info[i];
+		auto        e = emscripten::val::object();
+		e.set("number", static_cast<int>(i + 1));
+		e.set("name", t.name);
+		e.set("current", t.current);
+		static const char* kStates[] = {"running", "waiting", "sleeping", "done"};
+		e.set("state", std::string(kStates[t.state & 3]));
+		// A thread waiting in a call sits on the call's trap stub, with its caller's address on
+		// top of the stack.
+		int import = -1;
+		if (t.ip >= KYTY_WEB_STUB_BASE && (t.ip - KYTY_WEB_STUB_BASE) % KYTY_WEB_STUB_STRIDE == 0) {
+			const uint64_t stub = (t.ip - KYTY_WEB_STUB_BASE) / KYTY_WEB_STUB_STRIDE;
+			if (stub >= kFirstImportStub && stub - kFirstImportStub < g_imports.size()) {
+				import = static_cast<int>(stub - kFirstImportStub);
+			}
+		}
+		e.set("import", import);
+		uint64_t ret = 0;
+		kyty_cpu_read(t.sp, &ret, 8);
+		const uint64_t at    = import >= 0 ? ret : t.ip;
+		const auto     where = Where(at);
+		e.set("where", where.empty() ? Hex(at) : where);
+		auto args = emscripten::val::array();
+		for (uint64_t a: t.args) {
+			args.call<void>("push", Hex(a));
+		}
+		e.set("args", args);
+		std::string detail;
+		if (t.state == 2) {
+			detail = "for " + std::to_string(static_cast<int64_t>(t.sleep_ms)) + " ms more";
+		} else if (t.cond != 0) {
+			detail = "on condition variable " + Hex(t.cond) + " (mutex " + Hex(t.cond_mutex) + ")";
+		} else if (t.wait_key != 0) {
+			detail = "on object " + Hex(t.wait_key);
+		} else if (t.sync_addr != 0) {
+			detail = "on address " + Hex(t.sync_addr);
+		}
+		e.set("detail", detail);
+		auto stack = emscripten::val::array();
+		for (const auto& line: LikelyReturns(t.sp + (import >= 0 ? 8 : 0), 4, false)) {
+			stack.call<void>("push", line);
+		}
+		e.set("stack", stack);
+		const ThreadCalls* tc = i < g_thread_calls.size() ? &g_thread_calls[i] : nullptr;
+		e.set("calls", static_cast<double>(tc != nullptr ? tc->count : 0));
+		if (tc != nullptr && tc->has_last) {
+			auto last = emscripten::val::object();
+			last.set("import", tc->last.import);
+			auto last_args = emscripten::val::array();
+			for (uint64_t a: tc->last.args) {
+				last_args.call<void>("push", Hex(a));
+			}
+			last.set("args", last_args);
+			last.set("result", Hex(tc->last.result));
+			e.set("last", last);
+		}
+		threads.call<void>("push", e);
+	}
+	o.set("threads", threads);
+	return o;
+}
+
 // What the page shows after a crash: where it happened, the instruction, the registers, likely
 // return addresses on the stack and the last system calls (as import indices for the page to
 // name).
@@ -1109,26 +1240,9 @@ emscripten::val CrashReport() {
 	}
 	o.set("xmm", xmm);
 
-	// Qwords on the stack that point into a module's executable segment: likely return addresses.
-	auto           stack = emscripten::val::array();
-	const uint64_t sp    = kyty_cpu_get_sp();
-	int            found = 0;
-	for (uint64_t off = 0; off < 0x2000 && found < 12; off += 8) {
-		uint64_t v = 0;
-		if (kyty_cpu_read(sp + off, &v, 8) != 0) {
-			break;
-		}
-		const Module* m = g_linker != nullptr ? ModuleAt(v) : nullptr;
-		if (m == nullptr) {
-			continue;
-		}
-		for (const auto& seg: m->segments) {
-			if ((seg.prot & KYTY_CPU_PROT_EXEC) != 0 && v >= seg.addr && v < seg.addr + seg.size) {
-				stack.call<void>("push", "[rsp+" + Hex(off) + "] " + Hex(v) + " " + Where(v));
-				found++;
-				break;
-			}
-		}
+	auto stack = emscripten::val::array();
+	for (const auto& line: LikelyReturns(kyty_cpu_get_sp(), 12, true)) {
+		stack.call<void>("push", line);
 	}
 	o.set("stack", stack);
 
@@ -1485,6 +1599,7 @@ EMSCRIPTEN_BINDINGS(kyty_web_guest) {
 	emscripten::function("guestIp", &GuestIp);
 	emscripten::function("faultInfo", &FaultInfo);
 	emscripten::function("crashReport", &CrashReport);
+	emscripten::function("activityReport", &ActivityReport);
 	emscripten::function("readGuest", &ReadGuest);
 	emscripten::function("writeGuest", &WriteGuest);
 	emscripten::function("readGuestString", &ReadGuestString);

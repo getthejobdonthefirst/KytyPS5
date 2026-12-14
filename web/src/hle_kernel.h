@@ -73,6 +73,21 @@ struct ThreadStats {
 	int running = 0, blocked = 0, sleeping = 0, finished = 0;
 };
 ThreadStats GetThreadStats();
+// The current thread's index (0 is the main thread).
+size_t CurrentThreadIndex();
+// Each thread's state, for the page's report of what the program is doing.
+struct ThreadInfo {
+	std::string name;
+	int         state = 0; // 0 running, 1 waiting, 2 sleeping, 3 done
+	bool        current = false;
+	uint64_t    ip = 0, sp = 0;
+	uint64_t    args[3] {};   // rdi, rsi, rdx
+	double      sleep_ms = 0; // time left to sleep
+	uint64_t    cond = 0, cond_mutex = 0; // condition variable wait
+	uint64_t    wait_key = 0;             // semaphore, event flag or event queue wait
+	uint64_t    sync_addr = 0;            // wait on an address
+};
+std::vector<ThreadInfo> GetThreadInfo();
 
 // Sets up the guest pages the handlers use. Call after the loader has mapped the program.
 void Reset(const Context& ctx);

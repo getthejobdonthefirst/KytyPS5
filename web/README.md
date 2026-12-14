@@ -86,9 +86,12 @@ page no storage, a picked game folder's files are kept only for the visit.
 4. Blink uses software page tables, so guest addresses never need to match WebAssembly addresses.
    A guest crash stops the run instead of killing the page. `crashReport()` describes it: the
    module and offset, the instruction's bytes and disassembly (Blink's disassembler), registers,
-   likely return addresses found on the stack, and the last 24 system calls with their arguments
-   and results. `run.html` prints it with the names of the functions skipped so far, and its "Copy
-   log" button copies the whole log for a bug report.
+   the module, segment and page protection at the fault address, likely return addresses found on
+   the stack, and the last 24 system calls with their arguments and results. `run.html` prints it
+   with the names of the functions skipped so far, and its "Copy log" button copies the whole log
+   for a bug report. For a program that runs but never draws, the copy adds `activityReport()`:
+   the functions called most, and for each thread whether it runs, waits (in which call, on what
+   object, called from where) or sleeps, its likely return addresses and its last call.
 5. Hot code is translated to WebAssembly (see below).
 
 ## x86-64 to WebAssembly translator

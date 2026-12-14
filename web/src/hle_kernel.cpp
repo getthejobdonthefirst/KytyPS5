@@ -4983,6 +4983,40 @@ void MarkBlocked(bool blocked) {
 	Cur().blocked = blocked;
 }
 
+size_t CurrentThreadIndex() {
+	return g_cur;
+}
+
+std::vector<ThreadInfo> GetThreadInfo() {
+	std::vector<ThreadInfo> out;
+	const double            now = NowMs();
+	for (size_t i = 0; i < g_threads.size(); i++) {
+		const Thread&  t = g_threads[i];
+		KytyCpuContext live {};
+		const auto*    ctx = &t.ctx;
+		if (i == g_cur) { // the CPU holds the current thread's registers
+			kyty_cpu_save(&live);
+			ctx = &live;
+		}
+		ThreadInfo info;
+		info.name       = t.name;
+		info.current    = i == g_cur;
+		info.state      = t.finished ? 3 : t.wake_ms > now ? 2 : t.blocked || t.cond != 0 ? 1 : 0;
+		info.ip         = ctx->ip;
+		info.sp         = ctx->gpr[4];
+		info.args[0]    = ctx->gpr[7];
+		info.args[1]    = ctx->gpr[6];
+		info.args[2]    = ctx->gpr[2];
+		info.sleep_ms   = t.wake_ms > now ? t.wake_ms - now : 0;
+		info.cond       = t.cond;
+		info.cond_mutex = t.cond_mutex;
+		info.wait_key   = t.wait_key;
+		info.sync_addr  = t.sync_addr;
+		out.push_back(std::move(info));
+	}
+	return out;
+}
+
 ThreadStats GetThreadStats() {
 	ThreadStats st;
 	const double now = NowMs();
