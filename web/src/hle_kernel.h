@@ -54,6 +54,7 @@ struct Context {
 	// Address of `symbol` (a plain name like "sceFooBar") exported by module `handle`, or 0.
 	uint64_t (*dlsym)(uint64_t handle, const std::string& symbol) = nullptr;
 	uint64_t main_stack = 0, main_stack_size = 0; // the main thread's stack
+	uint64_t argc = 0, argv = 0;                    // the program's arguments (argv is a char*[])
 };
 
 // Guest threads (see hle_kernel.cpp). Thread 0 is the main thread.

@@ -19,6 +19,8 @@ enum KytyWebHle {
 	KYTY_WEB_HLE_GET_TIME_US,  // uint64_t get_time_us(void)
 	KYTY_WEB_HLE_GET_BUTTONS,  // uint32_t get_buttons(void)
 	KYTY_WEB_HLE_EXIT,         // void exit(int code)
+	KYTY_WEB_HLE_RESOLVE,      // void* resolve(const char* nid): the PS5 function with that NID,
+	                           // served by the web build like a libkernel import (for tests)
 	KYTY_WEB_HLE_COUNT
 };
 

@@ -1,7 +1,7 @@
 """Lists the PS5 functions KytyPS5 implements, for the web build's import report.
 
-Scans src/libs/*.cpp for LIB_NAME("library", "module") and LIB_FUNC/LIB_OBJECT/LIB_FUNC_IN entries
-and writes a JSON object mapping each NID to [library, module, C++ function name].
+Scans src/libs/*.cpp for LIB_NAME("library", "module") and LIB_FUNC/LIB_OBJECT/LIB_FUNC_IN/
+LIB_FUNC_POSIX_KERNEL entries and writes a JSON object mapping each NID to [library, module, C++ function name].
 
 Usage: python3 gen_nid_table.py <kyty src/libs dir> <output.json>
 """
@@ -16,6 +16,8 @@ LIB_ENTRY = re.compile(r'\bLIB_(?:FUNC|OBJECT)\(\s*"([^"]+)"\s*,\s*([A-Za-z0-9_:
 NS_OPEN = re.compile(r'^\s*namespace(?:\s+([A-Za-z0-9_:]+))?\s*\{')
 NS_CLOSE = re.compile(r'^\s*\}\s*//\s*namespace\b')
 LIB_FUNC_IN = re.compile(r'\bLIB_FUNC_IN\(\s*([A-Za-z0-9_:]+|"[^"]*")\s*,\s*"([^"]+)"\s*,\s*([A-Za-z0-9_:<>]+)')
+# libKernel.cpp's LIB_FUNC_POSIX_KERNEL(nid, f) registers f in both Posix and libkernel.
+LIB_FUNC_POSIX_KERNEL = re.compile(r'\bLIB_FUNC_POSIX_KERNEL\(\s*"([^"]+)"\s*,\s*([A-Za-z0-9_:<>]+)')
 
 
 def main():
@@ -43,6 +45,10 @@ def main():
                 if key in by_ns:
                     library, module = by_ns[key]
                     break
+            m = LIB_FUNC_POSIX_KERNEL.search(line)
+            if m:
+                table.setdefault(m.group(1), ["Posix", "libkernel", m.group(2)])
+                continue
             m = LIB_FUNC_IN.search(line)
             if m:
                 lib = m.group(1).strip('"')

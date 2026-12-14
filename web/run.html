@@ -52,7 +52,7 @@
 	Run your own: <input type="file" id="elf-file">
 </p>
 <pre id="log"></pre>
-<p><button id="copy-log">Copy log</button> <span id="copy-status" class="note"></span></p>
+<p><button id="copy-log">Copy log</button> <span id="copy-status" class="note">The copy also lists the system functions the game needs that the browser build lacks.</span></p>
 
 <section id="game">
 	<h2>Your game files</h2>
@@ -81,8 +81,8 @@ import { GpuWeb } from './gpu_web.mjs';
 import { AudioWeb } from './audio_web.mjs';
 
 const $ = (id) => document.getElementById(id);
-const HLE = { PRINT: 0, PRESENT: 1, GET_TIME_US: 2, GET_BUTTONS: 3, EXIT: 4 };
-let firstImport = 6; // from loadGuest's result
+const HLE = { PRINT: 0, PRESENT: 1, GET_TIME_US: 2, GET_BUTTONS: 3, EXIT: 4 }; // 5, RESOLVE, is served in C++
+let firstImport = 8; // from loadGuest's result
 const STATUS = { BUDGET_USED: 0, HLE_CALL: 1, FAULT: 2, IO_WAIT: 3, PRESENT: 4 };
 const BUTTON = { UP: 1, DOWN: 2, LEFT: 4, RIGHT: 8, CROSS: 16 };
 // The guest runs in slices of this many instructions until it presents a frame or this tick has
@@ -375,6 +375,7 @@ function describeImport(i) {
 
 // Lists a program's imports per library, with how many of them KytyPS5 implements.
 function reportImports(count) {
+	importCount = count;
 	if (count === 0) return;
 	const libs = new Map();
 	for (let i = 0; i < count; i++) {
@@ -393,6 +394,29 @@ function reportImports(count) {
 	for (const [lib, e] of [...libs].sort((a, b) => b[1].total - a[1].total)) {
 		log(`  ${lib.padEnd(28)} ${String(e.web).padStart(7)} ${String(e.known).padStart(7)} ${String(e.total).padStart(6)}\n`);
 	}
+}
+
+// The imports KytyPS5 implements that the browser build doesn't have yet, by library, and how many
+// neither has. "Copy log" adds this list so a bug report shows what to port next.
+let importCount = 0;
+function missingImportsSummary() {
+	if (!importCount || !nidTable) return '';
+	const libs = new Map();
+	let unknown = 0;
+	for (let i = 0; i < importCount; i++) {
+		const d = describeImport(i);
+		if (d.web) continue;
+		if (!d.known) { unknown++; continue; }
+		const names = libs.get(d.library) ?? [];
+		names.push(d.name.replace(/^.*::/, ''));
+		libs.set(d.library, names);
+	}
+	const lines = ['Functions KytyPS5 has that the browser build lacks, by library:'];
+	for (const [lib, names] of [...libs].sort((a, b) => b[1].length - a[1].length)) {
+		lines.push(`  ${lib} (${names.length}): ${[...new Set(names)].sort().join(', ')}`);
+	}
+	lines.push(`Imports neither implements: ${unknown}`);
+	return lines.join('\n');
 }
 
 // With "Skip missing system functions" on, a function the browser build doesn't have returns 0 and
@@ -439,7 +463,8 @@ function reportCrash() {
 }
 
 $('copy-log').addEventListener('click', async () => {
-	const text = $('log').textContent;
+	const extra = missingImportsSummary();
+	const text = $('log').textContent + (extra ? `\n${extra}\n` : '');
 	let ok = false;
 	try {
 		await navigator.clipboard.writeText(text);

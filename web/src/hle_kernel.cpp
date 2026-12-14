@@ -13,6 +13,7 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <filesystem>
 #include <map>
@@ -34,8 +35,14 @@ constexpr uint64_t kErrAcces = 0x8002000Du;
 constexpr uint64_t kErrFault = 0x8002000Eu;
 
 // Guest pages owned by the handlers.
-constexpr uint64_t kObjects     = 0x0000000010400000ull; // errno, thread and mutex objects (RW)
+constexpr uint64_t kObjects     = 0x0000000010400000ull; // errno and the main thread's handle (RW)
 constexpr uint64_t kObjectsSize = 0x100000;
+// Mutexes, condition variables, attributes and the other objects the guest holds a handle to.
+// Mapped 1 MiB at a time as it fills; destroyed 64-byte objects are reused.
+constexpr uint64_t kObjectHeap     = 0x0000000b00000000ull;
+constexpr uint64_t kObjectHeapSize = 0x0000000040000000ull; // 1 GiB, about 16 million objects
+constexpr uint64_t kObjectChunk    = 0x100000;
+constexpr uint64_t kFreedObject    = 0x6465657246797479ull; // marks a destroyed object
 constexpr uint64_t kErrnoAddr   = kObjects;
 constexpr uint64_t kSelfAddr    = kObjects + 0x100;
 constexpr uint64_t kCode        = 0x0000000010500000ull; // trampolines (RX)
@@ -53,7 +60,7 @@ uint64_t g_next_object = 0;
 uint64_t g_next_phys   = 0;
 double   g_start_ms    = 0;
 
-std::unordered_map<uint64_t, uint64_t> g_specific; // pthread key -> value
+std::unordered_map<uint64_t, uint64_t> g_specific; // thread index << 32 | pthread key -> value
 uint64_t                               g_next_key = 1;
 std::unordered_map<int, int>           g_fds; // guest fd -> host fd
 int                                    g_next_fd = 3;
@@ -109,13 +116,42 @@ std::string ReadString(uint64_t addr, size_t max = 1024) {
 	return s;
 }
 
+uint64_t              g_object_mapped = 0; // end of the mapped part of the object heap
+std::vector<uint64_t> g_free_objects;      // destroyed 64-byte objects
+
+bool IsObject(uint64_t h) {
+	return h >= kObjectHeap && h < g_next_object;
+}
+// A zeroed object of at least `size` bytes, or 0 when the heap is full.
 uint64_t NewObject(uint64_t size = 64) {
+	size = size <= 64 ? 64 : (size + 63) & ~63ull;
+	if (size == 64 && !g_free_objects.empty()) {
+		const uint64_t       addr = g_free_objects.back();
+		static const uint8_t kZero[64] = {};
+		g_free_objects.pop_back();
+		kyty_cpu_write(addr, kZero, sizeof(kZero));
+		return addr;
+	}
 	const uint64_t addr = g_next_object;
-	if (addr + size > kObjects + kObjectsSize) {
+	if (addr + size > kObjectHeap + kObjectHeapSize) {
 		return 0;
 	}
-	g_next_object += (size + 15) & ~15ull;
+	while (addr + size > g_object_mapped) {
+		kyty_cpu_map(g_object_mapped, kObjectChunk, KYTY_CPU_PROT_READ | KYTY_CPU_PROT_WRITE);
+		g_object_mapped += kObjectChunk;
+	}
+	g_next_object = addr + size;
 	return addr;
+}
+// Gives back a 64-byte object a destroy function was handed. Destroying twice is harmless.
+void FreeObject(uint64_t h) {
+	uint64_t mark = 0;
+	if (!IsObject(h) || (h & 63) != 0 || kyty_cpu_read(h + 56, &mark, 8) != 0 || mark == kFreedObject) {
+		return;
+	}
+	mark = kFreedObject;
+	kyty_cpu_write(h + 56, &mark, 8);
+	g_free_objects.push_back(h);
 }
 
 uint64_t Align(uint64_t v, uint64_t a) {
@@ -195,6 +231,26 @@ Action ReturnZero(const uint64_t* /*a*/, uint64_t* r) {
 	*r = 0;
 	return Action::Return;
 }
+// scePthreadMutexDestroy and the other destroy functions: (handle*). The guest's handle is cleared
+// so a later use makes a fresh object instead of touching a reused one.
+Action DestroyHandle(const uint64_t* a, uint64_t* r) {
+	uint64_t h = 0;
+	if (a[0] != 0 && kyty_cpu_read(a[0], &h, 8) == 0 && IsObject(h)) {
+		FreeObject(h);
+		Write64(a[0], 0);
+	}
+	*r = 0;
+	return Action::Return;
+}
+// pthread functions return an errno value where the sce ones return an SCE error.
+template <Action (*F)(const uint64_t*, uint64_t*)>
+Action PosixRet(const uint64_t* a, uint64_t* r) {
+	const Action act = F(a, r);
+	if (act == Action::Return && (*r & 0xffffffff80000000ull) == 0x80000000ull) {
+		*r &= 0xffu;
+	}
+	return act;
+}
 
 // --- Threads, one guest thread only (src/kernel/pthread.cpp) ---
 
@@ -216,17 +272,28 @@ Action PthreadOnce(const uint64_t* a, uint64_t* r) {
 	kyty_cpu_set_ip(kCallVoidAndReturn0);
 	return Action::Jumped;
 }
+size_t CurIndex(); // the running thread, with the threads below
+
 Action PthreadKeyCreate(const uint64_t* a, uint64_t* r) {
 	*r = Write32(a[0], static_cast<uint32_t>(g_next_key++)) ? kOk : kErrInval;
 	return Action::Return;
 }
+Action PthreadKeyDelete(const uint64_t* a, uint64_t* r) {
+	const uint64_t key = a[0] & 0xffffffffu;
+	for (auto it = g_specific.begin(); it != g_specific.end();) {
+		it = (it->first & 0xffffffffu) == key ? g_specific.erase(it) : std::next(it);
+	}
+	*r = kOk;
+	return Action::Return;
+}
+// Values are per thread.
 Action PthreadGetspecific(const uint64_t* a, uint64_t* r) {
-	auto it = g_specific.find(a[0] & 0xffffffffu);
+	auto it = g_specific.find(static_cast<uint64_t>(CurIndex()) << 32u | (a[0] & 0xffffffffu));
 	*r      = it == g_specific.end() ? 0 : it->second;
 	return Action::Return;
 }
 Action PthreadSetspecific(const uint64_t* a, uint64_t* r) {
-	g_specific[a[0] & 0xffffffffu] = a[1];
+	g_specific[static_cast<uint64_t>(CurIndex()) << 32u | (a[0] & 0xffffffffu)] = a[1];
 	*r = kOk;
 	return Action::Return;
 }
@@ -261,7 +328,13 @@ struct Thread {
 	// Semaphore/event flag wait in progress (see WaitTimedOut).
 	uint64_t wait_key      = 0;
 	double   wait_deadline = 0;
+	// Wait on an address in progress (sceKernelSyncOnAddressWait, _umtx_op).
+	uint64_t sync_addr  = 0;
+	bool     sync_woken = false;
 	std::string name;
+	// What scePthreadAttrGet reports.
+	uint64_t stack_addr = 0, stack_size = 0, guard_size = 0x1000, affinity = 0;
+	uint32_t prio = 700, policy = 1, detached = 0;
 };
 std::vector<Thread> g_threads;
 size_t              g_cur        = 0;
@@ -275,6 +348,9 @@ void RecordStack(uint64_t start, uint64_t size); // with the memory functions be
 
 Thread& Cur() {
 	return g_threads[g_cur];
+}
+size_t CurIndex() {
+	return g_cur;
 }
 
 bool Runnable(const Thread& t, double now) {
@@ -309,7 +385,7 @@ uint64_t ObjectAt(uint64_t ptr) {
 		return 0;
 	}
 	uint64_t h = Read64(ptr);
-	if (h < kObjects || h >= kObjects + kObjectsSize) {
+	if (!IsObject(h)) {
 		h = NewObject();
 		Write64(ptr, h);
 	}
@@ -411,6 +487,11 @@ Action CondWait(const uint64_t* a, uint64_t* r) {
 Action CondTimedwait(const uint64_t* a, uint64_t* r) {
 	return CondWaitImpl(a, static_cast<double>(a[2]) / 1000.0, r);
 }
+double MsUntil(uint64_t abstime); // with the semaphores below
+// pthread_cond_timedwait(cond, mutex, const timespec* abstime)
+Action CondTimedwaitAbs(const uint64_t* a, uint64_t* r) {
+	return CondWaitImpl(a, MsUntil(a[2]), r);
+}
 Action CondSignalImpl(const uint64_t* a, bool all, uint64_t* r) {
 	const uint64_t c = ObjectAt(a[0]);
 	for (auto& t: g_threads) {
@@ -431,21 +512,110 @@ Action CondBroadcast(const uint64_t* a, uint64_t* r) {
 	return CondSignalImpl(a, true, r);
 }
 
-// Thread attributes: +0 stack size.
+// Thread attributes: a 64-byte object, laid out as below.
+constexpr uint64_t kAttrStackSize = 0, kAttrStackAddr = 8, kAttrGuard = 16, kAttrAffinity = 24,
+                   kAttrDetach = 32, kAttrInherit = 36, kAttrPolicy = 40, kAttrPrio = 44, kAttrSolo = 48;
+constexpr uint32_t kDefaultPrio = 700, kInheritSched = 4, kSchedFifo = 1; // as PthreadAttrInit
 Action AttrInit(const uint64_t* a, uint64_t* r) {
 	const uint64_t h = NewObject();
-	*r = h != 0 && Write64(a[0], h) && Write64(h, kStackSize) ? kOk : kErrNomem;
+	*r = h != 0 && Write64(a[0], h) && Write64(h + kAttrStackSize, kStackSize) &&
+	             Write64(h + kAttrGuard, 0x1000) && Write32(h + kAttrInherit, kInheritSched) &&
+	             Write32(h + kAttrPolicy, kSchedFifo) && Write32(h + kAttrPrio, kDefaultPrio)
+	         ? kOk
+	         : kErrNomem;
+	return Action::Return;
+}
+// The attribute object behind a ScePthreadAttr*, or 0 if it wasn't initialized.
+uint64_t AttrAt(uint64_t ptr) {
+	const uint64_t h = ptr != 0 ? Read64(ptr) : 0;
+	return IsObject(h) ? h : 0;
+}
+Action AttrGetField(const uint64_t* a, uint64_t field, bool wide, uint64_t* r) { // (attr*, T* out)
+	const uint64_t h = AttrAt(a[0]);
+	*r = h != 0 && (wide ? Write64(a[1], Read64(h + field)) : Write32(a[1], Read32(h + field))) ? kOk : kErrInval;
+	return Action::Return;
+}
+Action AttrSetField(const uint64_t* a, uint64_t field, bool wide, uint64_t* r) { // (attr*, T value)
+	const uint64_t h = AttrAt(a[0]);
+	*r = h != 0 && (wide ? Write64(h + field, a[1]) : Write32(h + field, static_cast<uint32_t>(a[1]))) ? kOk
+	                                                                                                   : kErrInval;
+	return Action::Return;
+}
+Action AttrSetdetachstate(const uint64_t* a, uint64_t* r) {
+	return a[1] > 1 ? (*r = kErrInval, Action::Return) : AttrSetField(a, kAttrDetach, false, r);
+}
+Action AttrGetdetachstate(const uint64_t* a, uint64_t* r) {
+	return AttrGetField(a, kAttrDetach, false, r);
+}
+Action AttrSetinheritsched(const uint64_t* a, uint64_t* r) {
+	return AttrSetField(a, kAttrInherit, false, r);
+}
+Action AttrGetinheritsched(const uint64_t* a, uint64_t* r) {
+	return AttrGetField(a, kAttrInherit, false, r);
+}
+Action AttrSetschedpolicy(const uint64_t* a, uint64_t* r) {
+	return AttrSetField(a, kAttrPolicy, false, r);
+}
+Action AttrGetschedpolicy(const uint64_t* a, uint64_t* r) {
+	return AttrGetField(a, kAttrPolicy, false, r);
+}
+Action AttrSetguardsize(const uint64_t* a, uint64_t* r) {
+	return AttrSetField(a, kAttrGuard, true, r);
+}
+Action AttrGetguardsize(const uint64_t* a, uint64_t* r) {
+	return AttrGetField(a, kAttrGuard, true, r);
+}
+Action AttrSetsolosched(const uint64_t* a, uint64_t* r) {
+	return AttrSetField(a, kAttrSolo, false, r);
+}
+Action AttrGetsolosched(const uint64_t* a, uint64_t* r) {
+	return AttrGetField(a, kAttrSolo, false, r);
+}
+Action AttrSetaffinity(const uint64_t* a, uint64_t* r) {
+	return AttrSetField(a, kAttrAffinity, true, r);
+}
+Action AttrGetaffinity(const uint64_t* a, uint64_t* r) { // an attribute without a CPU set reads as all
+	const uint64_t h = AttrAt(a[0]);
+	const uint64_t m = h != 0 ? Read64(h + kAttrAffinity) : 0;
+	*r = h != 0 && Write64(a[1], m != 0 ? m : ~0ull) ? kOk : kErrInval;
+	return Action::Return;
+}
+Action AttrSetschedparam(const uint64_t* a, uint64_t* r) { // (attr*, const SceKernelSchedParam*)
+	const uint64_t h = AttrAt(a[0]);
+	*r = h != 0 && a[1] != 0 && Write32(h + kAttrPrio, Read32(a[1])) ? kOk : kErrInval;
+	return Action::Return;
+}
+Action AttrGetschedparam(const uint64_t* a, uint64_t* r) {
+	return AttrGetField(a, kAttrPrio, false, r);
+}
+Action AttrSetstackaddr(const uint64_t* a, uint64_t* r) {
+	return AttrSetField(a, kAttrStackAddr, true, r);
+}
+Action AttrGetstackaddr(const uint64_t* a, uint64_t* r) {
+	return AttrGetField(a, kAttrStackAddr, true, r);
+}
+Action AttrSetstack(const uint64_t* a, uint64_t* r) { // (attr*, void* addr, size_t size)
+	const uint64_t h = AttrAt(a[0]);
+	*r = h != 0 && a[1] != 0 && a[2] != 0 && Write64(h + kAttrStackAddr, a[1]) &&
+	             Write64(h + kAttrStackSize, a[2])
+	         ? kOk
+	         : kErrInval;
+	return Action::Return;
+}
+Action AttrGetstack(const uint64_t* a, uint64_t* r) { // (attr*, void** addr, size_t* size)
+	const uint64_t h = AttrAt(a[0]);
+	*r = h != 0 && Write64(a[1], Read64(h + kAttrStackAddr)) && Write64(a[2], Read64(h + kAttrStackSize))
+	         ? kOk
+	         : kErrInval;
 	return Action::Return;
 }
 Action AttrSetstacksize(const uint64_t* a, uint64_t* r) {
-	const uint64_t h = ObjectAt(a[0]);
-	*r = h != 0 && Write64(h, a[1]) ? kOk : kErrInval;
+	const uint64_t h = AttrAt(a[0]);
+	*r = h != 0 && a[1] != 0 && Write64(h + kAttrStackSize, a[1]) ? kOk : kErrInval;
 	return Action::Return;
 }
 Action AttrGetstacksize(const uint64_t* a, uint64_t* r) {
-	const uint64_t h = ObjectAt(a[0]);
-	*r = h != 0 && Write64(a[1], Read64(h)) ? kOk : kErrInval;
-	return Action::Return;
+	return AttrGetField(a, kAttrStackSize, true, r);
 }
 
 // A static TLS block plus TCB for a new thread, initialized from the main program's TLS image
@@ -471,33 +641,44 @@ uint64_t NewTls(uint64_t* tcb_out) {
 // scePthreadCreate(ScePthread* out, const attr*, entry, arg, name)
 Action PthreadCreateImpl(uint64_t out, uint64_t attr, uint64_t entry, uint64_t arg, uint64_t name,
                          uint64_t* r) {
-	uint64_t stack = kStackSize;
-	if (attr != 0) {
-		const uint64_t h = Read64(attr);
-		if (h >= kObjects && h < kObjects + kObjectsSize && Read64(h) > stack) {
-			stack = Align(Read64(h), 0x10000);
-		}
-	}
 	Thread t;
+	uint64_t stack = kStackSize, user_stack = 0;
+	if (const uint64_t h = AttrAt(attr); h != 0) {
+		// A stack the program allocated itself is used as it is. Otherwise the thread gets at
+		// least kStackSize: games size stacks for native code, and ours runs deeper.
+		user_stack = Read64(h + kAttrStackAddr);
+		stack      = user_stack != 0 ? Read64(h + kAttrStackSize)
+		                             : Align(std::max(Read64(h + kAttrStackSize), kStackSize), 0x10000);
+		t.guard_size = Read64(h + kAttrGuard);
+		t.affinity   = Read64(h + kAttrAffinity);
+		t.detached   = Read32(h + kAttrDetach);
+		t.policy     = Read32(h + kAttrPolicy);
+		t.prio       = Read32(h + kAttrPrio);
+	}
 	t.handle = NewObject();
 	if (t.handle == 0) {
 		*r = kErrNomem;
 		return Action::Return;
 	}
 	Write64(t.handle, t.handle);
-	t.name = ReadString(name, 64);
+	t.name = ReadString(name, 32);
 
-	const uint64_t stack_base = g_next_stack;
-	g_next_stack += stack + 0x10000; // guard gap
-	kyty_cpu_map(stack_base, stack, KYTY_CPU_PROT_READ | KYTY_CPU_PROT_WRITE);
-	RecordStack(stack_base, stack);
+	uint64_t stack_base = user_stack;
+	if (stack_base == 0) {
+		stack_base = g_next_stack;
+		g_next_stack += stack + 0x10000; // guard gap
+		kyty_cpu_map(stack_base, stack, KYTY_CPU_PROT_READ | KYTY_CPU_PROT_WRITE);
+		RecordStack(stack_base, stack);
+	}
+	t.stack_addr = stack_base;
+	t.stack_size = stack;
 	uint64_t tcb = 0;
 	t.tls_block  = NewTls(&tcb);
 
 	kyty_cpu_save(&t.ctx); // flags and mxcsr from the creating thread
 	std::memset(t.ctx.gpr, 0, sizeof(t.ctx.gpr));
 	std::memset(t.ctx.xmm, 0, sizeof(t.ctx.xmm));
-	const uint64_t sp = stack_base + stack - 64 - 8; // rsp + 8 aligned, as after a call
+	const uint64_t sp = ((stack_base + stack) & ~15ull) - 64 - 8; // rsp + 8 aligned, as after a call
 	Write64(sp, g_ctx.thread_exit_stub);
 	t.ctx.gpr[4]  = sp;  // rsp
 	t.ctx.gpr[7]  = arg; // rdi
@@ -514,6 +695,9 @@ Action PthreadCreate(const uint64_t* a, uint64_t* r) {
 }
 Action PosixPthreadCreateName(const uint64_t* a, uint64_t* r) { // pthread_create_name_np
 	return PthreadCreateImpl(a[0], a[1], a[2], a[3], a[4], r);
+}
+Action PosixPthreadCreate(const uint64_t* a, uint64_t* r) { // pthread_create(thread*, attr*, entry, arg)
+	return PthreadCreateImpl(a[0], a[1], a[2], a[3], 0, r);
 }
 Thread* FindThread(uint64_t handle) {
 	for (auto& t: g_threads) {
@@ -549,6 +733,130 @@ Action PthreadSelf(const uint64_t* /*a*/, uint64_t* r) {
 }
 Action PthreadGetthreadid(const uint64_t* /*a*/, uint64_t* r) {
 	*r = g_cur + 1;
+	return Action::Return;
+}
+// scePthreadAttrGet(thread, attr*), pthread_attr_get_np: the thread's stack and scheduling.
+Action PthreadAttrGet(const uint64_t* a, uint64_t* r) {
+	const Thread* t = FindThread(a[0]);
+	const uint64_t h = t != nullptr && a[1] != 0 ? ObjectAt(a[1]) : 0;
+	if (h == 0) {
+		*r = t == nullptr ? kErrSrch : kErrInval;
+		return Action::Return;
+	}
+	Write64(h + kAttrStackSize, t->stack_size);
+	Write64(h + kAttrStackAddr, t->stack_addr);
+	Write64(h + kAttrGuard, t->guard_size);
+	Write64(h + kAttrAffinity, t->affinity);
+	Write32(h + kAttrDetach, t->detached);
+	Write32(h + kAttrInherit, kInheritSched);
+	Write32(h + kAttrPolicy, t->policy);
+	Write32(h + kAttrPrio, t->prio);
+	*r = kOk;
+	return Action::Return;
+}
+// scePthreadCondSignalto(cond, thread): wakes that thread if it waits on the condition.
+Action CondSignalto(const uint64_t* a, uint64_t* r) {
+	const uint64_t c = ObjectAt(a[0]);
+	Thread*        t = FindThread(a[1]);
+	if (t != nullptr && c != 0 && t->cond == c) {
+		t->cond_signaled = true;
+	}
+	*r = t != nullptr ? kOk : kErrSrch;
+	return Action::Return;
+}
+Action PthreadEqual(const uint64_t* a, uint64_t* r) {
+	*r = a[0] == a[1] ? 1 : 0;
+	return Action::Return;
+}
+Action PthreadGetname(const uint64_t* a, uint64_t* r) { // (thread, char name[32])
+	const Thread* t = FindThread(a[0]);
+	if (t == nullptr || a[1] == 0) {
+		*r = t == nullptr ? kErrSrch : kErrFault;
+		return Action::Return;
+	}
+	char name[32] = {};
+	std::strncpy(name, t->name.c_str(), sizeof(name) - 1);
+	*r = kyty_cpu_write(a[1], name, std::strlen(name) + 1) == 0 ? kOk : kErrFault;
+	return Action::Return;
+}
+Action PthreadRename(const uint64_t* a, uint64_t* r) { // (thread, const char* name)
+	Thread* t = FindThread(a[0]);
+	if (t != nullptr && a[1] != 0) {
+		t->name = ReadString(a[1], 31);
+	}
+	*r = t != nullptr ? kOk : kErrSrch;
+	return Action::Return;
+}
+Action PthreadGetprio(const uint64_t* a, uint64_t* r) { // (thread, int* prio)
+	const Thread* t = FindThread(a[0]);
+	*r = t == nullptr ? kErrSrch : Write32(a[1], t->prio) ? kOk : kErrInval;
+	return Action::Return;
+}
+Action PthreadSetprio(const uint64_t* a, uint64_t* r) { // (thread, int prio)
+	Thread* t = FindThread(a[0]);
+	if (t != nullptr) {
+		t->prio = static_cast<uint32_t>(a[1]);
+	}
+	*r = t != nullptr ? kOk : kErrSrch;
+	return Action::Return;
+}
+Action PthreadGetschedparam(const uint64_t* a, uint64_t* r) { // (thread, int* policy, param*)
+	const Thread* t = FindThread(a[0]);
+	if (t == nullptr) {
+		*r = kErrSrch;
+		return Action::Return;
+	}
+	if (a[1] != 0) {
+		Write32(a[1], t->policy);
+	}
+	*r = Write32(a[2], t->prio) ? kOk : kErrInval;
+	return Action::Return;
+}
+Action PthreadSetschedparam(const uint64_t* a, uint64_t* r) { // (thread, int policy, const param*)
+	Thread* t = FindThread(a[0]);
+	if (t == nullptr || a[2] == 0) {
+		*r = t == nullptr ? kErrSrch : kErrInval;
+		return Action::Return;
+	}
+	t->policy = static_cast<uint32_t>(a[1]);
+	t->prio   = Read32(a[2]);
+	*r        = kOk;
+	return Action::Return;
+}
+Action PthreadGetaffinity(const uint64_t* a, uint64_t* r) { // (thread, SceKernelCpumask*)
+	const Thread* t = FindThread(a[0]);
+	*r = t == nullptr ? kErrSrch : Write64(a[1], t->affinity != 0 ? t->affinity : 0x1fff) ? kOk : kErrInval;
+	return Action::Return;
+}
+Action PthreadSetaffinity(const uint64_t* a, uint64_t* r) { // (thread, mask)
+	Thread* t = FindThread(a[0]);
+	if (t != nullptr) {
+		t->affinity = a[1];
+	}
+	*r = t != nullptr ? kOk : kErrSrch;
+	return Action::Return;
+}
+// Cancellation is immediate here: a cancelled thread stops where it is, with PTHREAD_CANCELED.
+Action PthreadCancel(const uint64_t* a, uint64_t* r) {
+	Thread* t = FindThread(a[0]);
+	if (t == nullptr) {
+		*r = kErrSrch;
+		return Action::Return;
+	}
+	if (t == &Cur()) {
+		ExitCurrentThread(static_cast<uint64_t>(-1));
+		return Action::Jumped;
+	}
+	t->finished = true;
+	t->retval   = static_cast<uint64_t>(-1);
+	*r          = kOk;
+	return Action::Return;
+}
+Action PthreadSetcancelstate(const uint64_t* a, uint64_t* r) { // (state, int* old)
+	if (a[1] != 0) {
+		Write32(a[1], 0);
+	}
+	*r = kOk;
 	return Action::Return;
 }
 Action Yield(const uint64_t* /*a*/, uint64_t* r) {
@@ -587,8 +895,94 @@ bool WaitTimedOut(uint64_t key, uint64_t timeout_ptr) {
 	}
 	return t.wait_deadline != 0 && NowMs() >= t.wait_deadline;
 }
+// The same with the timeout as a value in milliseconds; a negative timeout never passes.
+bool WaitTimedOutMs(uint64_t key, double timeout_ms) {
+	Thread& t = Cur();
+	if (t.wait_key != key) {
+		t.wait_key      = key;
+		t.wait_deadline = timeout_ms >= 0 ? NowMs() + timeout_ms : 0;
+	}
+	return t.wait_deadline != 0 && NowMs() >= t.wait_deadline;
+}
 void WaitDone() {
 	Cur().wait_key = 0;
+}
+// Milliseconds from now until an absolute CLOCK_REALTIME timespec, at least 0.
+double MsUntil(uint64_t abstime) {
+	const double at = static_cast<double>(Read64(abstime)) * 1000.0 + static_cast<double>(Read64(abstime + 8)) / 1e6;
+	return std::max(0.0, at - emscripten_date_now());
+}
+
+constexpr uint64_t kErrDeadlk = 0x8002000Bu;
+constexpr uint64_t kErrAgain  = 0x80020023u;
+
+// --- Read/write locks (src/kernel/pthread.cpp) ---
+//
+// Object: +0 the writer (thread index + 1), +8 the number of readers.
+Action RwLock(const uint64_t* a, bool write, bool try_only, double timeout_ms, uint64_t* r) {
+	const uint64_t h = ObjectAt(a[0]);
+	if (h == 0) {
+		*r = kErrInval;
+		return Action::Return;
+	}
+	const uint64_t writer = Read64(h), readers = Read64(h + 8);
+	if (writer == g_cur + 1) {
+		WaitDone();
+		*r = kErrDeadlk;
+		return Action::Return;
+	}
+	if (writer == 0 && (!write || readers == 0)) {
+		if (write) {
+			Write64(h, g_cur + 1);
+		} else {
+			Write64(h + 8, readers + 1);
+		}
+		WaitDone();
+		*r = kOk;
+		return Action::Return;
+	}
+	if (try_only) {
+		*r = kErrBusy;
+		return Action::Return;
+	}
+	if (WaitTimedOutMs(h, timeout_ms)) {
+		WaitDone();
+		*r = kErrTimedout;
+		return Action::Return;
+	}
+	return Action::Block;
+}
+Action RwRdlock(const uint64_t* a, uint64_t* r) {
+	return RwLock(a, false, false, -1, r);
+}
+Action RwWrlock(const uint64_t* a, uint64_t* r) {
+	return RwLock(a, true, false, -1, r);
+}
+Action RwTryrdlock(const uint64_t* a, uint64_t* r) {
+	return RwLock(a, false, true, -1, r);
+}
+Action RwTrywrlock(const uint64_t* a, uint64_t* r) {
+	return RwLock(a, true, true, -1, r);
+}
+Action RwTimedrdlock(const uint64_t* a, uint64_t* r) { // (rwlock*, KernelUseconds)
+	return RwLock(a, false, false, static_cast<double>(static_cast<uint32_t>(a[1])) / 1000.0, r);
+}
+Action RwTimedwrlock(const uint64_t* a, uint64_t* r) {
+	return RwLock(a, true, false, static_cast<double>(static_cast<uint32_t>(a[1])) / 1000.0, r);
+}
+Action RwUnlock(const uint64_t* a, uint64_t* r) {
+	const uint64_t h = ObjectAt(a[0]);
+	if (h == 0) {
+		*r = kErrInval;
+		return Action::Return;
+	}
+	if (Read64(h) == g_cur + 1) {
+		Write64(h, 0);
+	} else if (const uint64_t readers = Read64(h + 8); readers != 0) {
+		Write64(h + 8, readers - 1);
+	}
+	*r = kOk;
+	return Action::Return;
 }
 
 // Semaphore object: +0 count, +8 max.
@@ -668,6 +1062,200 @@ Action SemPost(const uint64_t* a, uint64_t* r) {
 Action SemGetvalue(const uint64_t* a, uint64_t* r) {
 	*r = Write32(a[1], static_cast<uint32_t>(Read64(ObjectAt(a[0])))) ? 0 : static_cast<uint64_t>(-1);
 	return Action::Return;
+}
+// sem_timedwait(sem, const timespec* abstime), sem_reltimedwait_np(sem, usec): -1 with ETIMEDOUT.
+Action SemWaitFor(uint64_t sem, double timeout_ms, uint64_t* r) {
+	const uint64_t h = ObjectAt(sem);
+	if (h == 0) {
+		SetErrno(22);
+		*r = static_cast<uint64_t>(-1);
+		return Action::Return;
+	}
+	if (const uint64_t count = Read64(h); count != 0) {
+		Write64(h, count - 1);
+		WaitDone();
+		*r = 0;
+		return Action::Return;
+	}
+	if (WaitTimedOutMs(h, timeout_ms)) {
+		WaitDone();
+		SetErrno(60); // ETIMEDOUT
+		*r = static_cast<uint64_t>(-1);
+		return Action::Return;
+	}
+	return Action::Block;
+}
+Action SemTimedwait(const uint64_t* a, uint64_t* r) {
+	return SemWaitFor(a[0], MsUntil(a[1]), r); // the deadline is fixed when the wait starts
+}
+Action SemReltimedwait(const uint64_t* a, uint64_t* r) {
+	return SemWaitFor(a[0], static_cast<double>(static_cast<uint32_t>(a[1])) / 1000.0, r);
+}
+// scePthreadSem*: the same objects as sem_t, with SCE errors.
+Action PthreadSemInit(const uint64_t* a, uint64_t* r) { // (sem*, flag, value, name)
+	if (a[1] != 0) {
+		*r = kErrInval;
+		return Action::Return;
+	}
+	const uint64_t h = NewObject();
+	*r = h != 0 && Write64(h, static_cast<uint32_t>(a[2])) && Write64(a[0], h) ? kOk : kErrNomem;
+	return Action::Return;
+}
+Action PthreadSemWaitFor(uint64_t sem, double timeout_ms, bool try_only, uint64_t* r) {
+	const uint64_t h = ObjectAt(sem);
+	if (h == 0) {
+		*r = kErrInval;
+		return Action::Return;
+	}
+	if (const uint64_t count = Read64(h); count != 0) {
+		Write64(h, count - 1);
+		WaitDone();
+		*r = kOk;
+		return Action::Return;
+	}
+	if (try_only) {
+		*r = kErrAgain;
+		return Action::Return;
+	}
+	if (WaitTimedOutMs(h, timeout_ms)) {
+		WaitDone();
+		*r = kErrTimedout;
+		return Action::Return;
+	}
+	return Action::Block;
+}
+Action PthreadSemWait(const uint64_t* a, uint64_t* r) {
+	return PthreadSemWaitFor(a[0], -1, false, r);
+}
+Action PthreadSemTrywait(const uint64_t* a, uint64_t* r) {
+	return PthreadSemWaitFor(a[0], -1, true, r);
+}
+Action PthreadSemTimedwait(const uint64_t* a, uint64_t* r) { // (sem*, KernelUseconds)
+	return PthreadSemWaitFor(a[0], static_cast<double>(static_cast<uint32_t>(a[1])) / 1000.0, false, r);
+}
+Action PthreadSemPost(const uint64_t* a, uint64_t* r) {
+	const uint64_t h = ObjectAt(a[0]);
+	*r = h != 0 && Write64(h, Read64(h) + 1) ? kOk : kErrInval;
+	return Action::Return;
+}
+Action PthreadSemGetvalue(const uint64_t* a, uint64_t* r) {
+	const uint64_t h = ObjectAt(a[0]);
+	*r = h != 0 && Write32(a[1], static_cast<uint32_t>(Read64(h))) ? kOk : kErrInval;
+	return Action::Return;
+}
+// sceKernelCancelSema(sem, count, int* waiters): sets the count. Waiters aren't woken with an
+// error here; they see the new count.
+Action CancelSema(const uint64_t* a, uint64_t* r) {
+	if (a[0] == 0) {
+		*r = kErrSrch;
+		return Action::Return;
+	}
+	if (static_cast<int32_t>(a[1]) >= 0) {
+		Write64(a[0], static_cast<uint32_t>(a[1]));
+	}
+	if (a[2] != 0) {
+		Write32(a[2], 0);
+	}
+	*r = kOk;
+	return Action::Return;
+}
+
+// --- Waiting on an address (src/kernel/syncOnAddress.cpp, UmtxOp in src/libs/libKernel.cpp) ---
+//
+// A thread waits while the 32- or 64-bit word at `addr` holds `expected`, until a wake for that
+// address or the timeout. Returns 0, ETIMEDOUT or EINVAL as an SCE error.
+Action SyncWait(uint64_t addr, uint64_t expected, bool wide, double timeout_ms, uint64_t* r) {
+	Thread& t = Cur();
+	if (addr == 0 || (addr & (wide ? 7u : 3u)) != 0) {
+		*r = kErrInval;
+		return Action::Return;
+	}
+	const uint64_t value = wide ? Read64(addr) : Read32(addr);
+	const uint64_t want  = wide ? expected : (expected & 0xffffffffu);
+	if (t.sync_addr != addr) {
+		if (value != want) {
+			*r = kOk;
+			return Action::Return;
+		}
+		t.sync_addr  = addr;
+		t.sync_woken = false;
+		WaitDone();
+		WaitTimedOutMs(addr ^ 0x5359, timeout_ms);
+		return Action::Block;
+	}
+	if (t.sync_woken || value != want) {
+		t.sync_addr = 0;
+		WaitDone();
+		*r = kOk;
+		return Action::Return;
+	}
+	if (WaitTimedOutMs(addr ^ 0x5359, timeout_ms)) {
+		t.sync_addr = 0;
+		WaitDone();
+		*r = kErrTimedout;
+		return Action::Return;
+	}
+	return Action::Block;
+}
+double TimeoutUs(uint64_t ptr) { // const uint32_t* microseconds, or none
+	return ptr != 0 ? static_cast<double>(Read32(ptr)) / 1000.0 : -1;
+}
+Action SyncOnAddressWait32(const uint64_t* a, uint64_t* r) { // (u32* addr, expected, u32* timeout)
+	return SyncWait(a[0], a[1], false, TimeoutUs(a[2]), r);
+}
+Action SyncOnAddressWait64(const uint64_t* a, uint64_t* r) { // (u64* addr, expected, u32* timeout)
+	return SyncWait(a[0], a[1], true, TimeoutUs(a[2]), r);
+}
+uint64_t SyncWake(uint64_t addr, int64_t count) {
+	if (addr == 0 || (addr & 3u) != 0 || count < 0) {
+		return kErrInval;
+	}
+	for (auto& t: g_threads) {
+		if (count == 0) {
+			break;
+		}
+		if (t.sync_addr == addr && !t.sync_woken && !t.finished) {
+			t.sync_woken = true;
+			count--;
+		}
+	}
+	return kOk;
+}
+Action SyncOnAddressWake(const uint64_t* a, uint64_t* r) { // (addr, int count)
+	*r = SyncWake(a[0], static_cast<int32_t>(a[1]));
+	return Action::Return;
+}
+// _umtx_op(addr, op, value, uaddr, const timespec* timeout): the wait and wake operations.
+Action UmtxOp(const uint64_t* a, uint64_t* r) {
+	constexpr uint64_t kWait = 2, kWake = 3, kWaitUint = 11, kWaitUintPrivate = 15, kWakePrivate = 16;
+	uint64_t v = kErrInval;
+	Action   act = Action::Return;
+	const uint64_t op = a[1] & 0xffffffffu;
+	if (op == kWait || op == kWaitUint || op == kWaitUintPrivate) {
+		double timeout_ms = -1;
+		if (a[4] != 0) {
+			const int64_t sec = static_cast<int64_t>(Read64(a[4])), nsec = static_cast<int64_t>(Read64(a[4] + 8));
+			if (sec < 0 || nsec < 0 || nsec >= 1000000000) {
+				SetErrno(22);
+				*r = static_cast<uint64_t>(-1);
+				return Action::Return;
+			}
+			timeout_ms = static_cast<double>(sec) * 1000.0 + static_cast<double>(nsec) / 1e6;
+		}
+		act = SyncWait(a[0], a[2], op == kWait, timeout_ms, &v);
+		if (act != Action::Return) {
+			return act;
+		}
+	} else if (op == kWake || op == kWakePrivate) {
+		v = SyncWake(a[0], static_cast<int64_t>(std::min<uint64_t>(a[2], INT32_MAX)));
+	}
+	if (v != kOk) {
+		SetErrno(static_cast<int>(v & 0xffu));
+		*r = static_cast<uint64_t>(-1);
+	} else {
+		*r = 0;
+	}
+	return act;
 }
 
 // Event flag object: +0 bit pattern.
@@ -919,8 +1507,10 @@ Action Dlsym(const uint64_t* a, uint64_t* r) {
 
 // --- Event queues (src/kernel/eventQueue.cpp) ---
 
+constexpr int16_t kEvfiltTimer    = -7;
 constexpr int16_t kEvfiltUser     = -11;
 constexpr int16_t kEvfiltVideoOut = -13;
+constexpr int16_t kEvfiltHrTimer  = -15;
 constexpr uint64_t kVideoOutEventFlip   = 0;
 constexpr uint64_t kVideoOutEventVblank = 1;
 
@@ -930,6 +1520,8 @@ struct QueuedEvent {
 	uint64_t data   = 0;
 	uint64_t udata  = 0;
 	bool     triggered = false;
+	// Timers: when it next fires, and the period (0 for a one-shot HR timer).
+	double deadline_ms = 0, interval_ms = 0;
 };
 std::map<uint64_t, std::vector<QueuedEvent>> g_equeues; // handle -> events
 double g_last_vblank_ms = 0;
@@ -949,6 +1541,27 @@ void TriggerEvents(int16_t filter, uint64_t ident, uint64_t data) {
 // Video out event data, as MakeVideoOutEventData builds it: time, a 4-bit counter and the payload.
 uint64_t VideoOutEventData(uint64_t counter, uint64_t payload) {
 	return (NowNs() / 1000 & 0xfffu) | ((counter & 0xfu) << 12u) | ((payload & 0x0000ffffffffffffull) << 16u);
+}
+
+// Timer events whose time has come (KernelEqueuePrivate::TriggerExpiredTimers). A periodic timer
+// counts its expirations in data.
+void TriggerTimers() {
+	const double now = NowMs();
+	for (auto& [h, events]: g_equeues) {
+		for (auto& e: events) {
+			if (e.deadline_ms == 0 || now < e.deadline_ms) {
+				continue;
+			}
+			if (e.interval_ms > 0) {
+				const auto n = static_cast<uint64_t>((now - e.deadline_ms) / e.interval_ms) + 1;
+				e.data += n;
+				e.deadline_ms += static_cast<double>(n) * e.interval_ms;
+			} else {
+				e.deadline_ms = 0;
+			}
+			e.triggered = true;
+		}
+	}
 }
 
 void TickVblank() {
@@ -1006,9 +1619,80 @@ Action DeleteUserEvent(const uint64_t* a, uint64_t* r) {
 	*r = kOk;
 	return Action::Return;
 }
+// sceKernelAddTimerEvent(eq, id, usec, udata): fires every `usec`.
+// sceKernelAddHRTimerEvent(eq, id, const timespec*, udata): fires once.
+Action AddTimer(uint64_t eq, uint64_t id, double ms, bool periodic, uint64_t udata, uint64_t* r) {
+	auto it = g_equeues.find(eq);
+	if (it == g_equeues.end()) {
+		*r = kErrBadf;
+		return Action::Return;
+	}
+	const int16_t filter = periodic ? kEvfiltTimer : kEvfiltHrTimer;
+	auto&         events = it->second;
+	events.erase(std::remove_if(events.begin(), events.end(),
+	                            [&](const QueuedEvent& e) { return e.filter == filter && e.ident == id; }),
+	             events.end());
+	QueuedEvent e;
+	e.ident       = id;
+	e.filter      = filter;
+	e.udata       = udata;
+	e.deadline_ms = NowMs() + ms;
+	e.interval_ms = periodic ? std::max(ms, 0.001) : 0;
+	events.push_back(e);
+	*r = kOk;
+	return Action::Return;
+}
+Action AddTimerEvent(const uint64_t* a, uint64_t* r) {
+	return AddTimer(a[0], static_cast<uint32_t>(a[1]), static_cast<double>(static_cast<uint32_t>(a[2])) / 1000.0,
+	                true, a[3], r);
+}
+Action AddHrTimerEvent(const uint64_t* a, uint64_t* r) {
+	if (a[2] == 0) {
+		*r = kErrFault;
+		return Action::Return;
+	}
+	const int64_t sec = static_cast<int64_t>(Read64(a[2])), nsec = static_cast<int64_t>(Read64(a[2] + 8));
+	if (sec < 0 || nsec < 0 || nsec >= 1000000000) {
+		*r = kErrInval;
+		return Action::Return;
+	}
+	return AddTimer(a[0], static_cast<uint32_t>(a[1]),
+	                static_cast<double>(sec) * 1000.0 + static_cast<double>(nsec) / 1e6, false, a[3], r);
+}
+Action DeleteTimerImpl(uint64_t eq, uint64_t id, int16_t filter, uint64_t* r) {
+	auto it = g_equeues.find(eq);
+	if (it == g_equeues.end()) {
+		*r = kErrBadf;
+		return Action::Return;
+	}
+	auto&       events = it->second;
+	const auto  before = events.size();
+	events.erase(std::remove_if(events.begin(), events.end(),
+	                            [&](const QueuedEvent& e) { return e.filter == filter && e.ident == id; }),
+	             events.end());
+	*r = events.size() != before ? kOk : kErrNoent;
+	return Action::Return;
+}
+Action DeleteTimerEvent(const uint64_t* a, uint64_t* r) {
+	return DeleteTimerImpl(a[0], static_cast<uint32_t>(a[1]), kEvfiltTimer, r);
+}
+Action DeleteHrTimerEvent(const uint64_t* a, uint64_t* r) {
+	return DeleteTimerImpl(a[0], static_cast<uint32_t>(a[1]), kEvfiltHrTimer, r);
+}
+// KernelEvent: ident at 0, filter (i16) at 8, flags (u16) at 10, fflags (u32) at 12, data at 16.
+Action GetEventFflags(const uint64_t* a, uint64_t* r) {
+	*r = a[0] != 0 ? Read32(a[0] + 12) : 0;
+	return Action::Return;
+}
+Action GetEventError(const uint64_t* a, uint64_t* r) { // data, if EV_ERROR is set
+	*r = a[0] != 0 && (Read32(a[0] + 8) >> 16 & 0x4000u) != 0 ? static_cast<uint32_t>(Read64(a[0] + 16)) : 0;
+	return Action::Return;
+}
+
 // sceKernelWaitEqueue(eq, KernelEvent* out, int num, int* count, KernelUseconds* timeout)
 Action WaitEqueue(const uint64_t* a, uint64_t* r) {
 	TickVblank();
+	TriggerTimers();
 	auto it = g_equeues.find(a[0]);
 	if (it == g_equeues.end()) {
 		*r = kErrBadf;
@@ -1026,8 +1710,17 @@ Action WaitEqueue(const uint64_t* a, uint64_t* r) {
 		std::memcpy(ev + 24, &e.udata, 8);
 		kyty_cpu_write(a[1] + 32ull * n, ev, sizeof(ev));
 		e.triggered = false; // all events here are edge/clear events
+		if (e.filter == kEvfiltTimer) {
+			e.data = 0; // EV_CLEAR: counts start again
+		}
 		n++;
 	}
+	// One-shot HR timers go away once delivered.
+	it->second.erase(std::remove_if(it->second.begin(), it->second.end(),
+	                                [](const QueuedEvent& e) {
+		                                return e.filter == kEvfiltHrTimer && e.deadline_ms == 0 && !e.triggered;
+	                                }),
+	                 it->second.end());
 	if (n != 0 || (a[4] != 0 && Read32(a[4]) == 0)) {
 		WaitDone();
 		Write32(a[3], n);
@@ -2508,6 +3201,269 @@ Action LibcHeapGetTraceInfo(const uint64_t* a, uint64_t* r) {
 	return Action::Return;
 }
 
+// --- Other libkernel functions (src/libs/libKernel.cpp, src/kernel/pthread.cpp) ---
+
+Action ClockGetres(const uint64_t* a, uint64_t* r) { // (clock, timespec*): microsecond timers
+	*r = a[1] == 0 ? kErrFault : Write64(a[1], 0) && Write64(a[1] + 8, 1000) ? kOk : kErrFault;
+	return Action::Return;
+}
+// The browser's time zone, as KernelGettimezone works it out.
+struct ZoneInfo {
+	int32_t minutes_west = 0;
+	int32_t dst_seconds  = 0;
+};
+ZoneInfo LocalZone() {
+	const time_t now = time(nullptr);
+	struct tm    local {}, utc {};
+	localtime_r(&now, &local);
+	gmtime_r(&now, &utc);
+	utc.tm_isdst = local.tm_isdst;
+	ZoneInfo z;
+	z.dst_seconds  = local.tm_isdst > 0 ? 3600 : 0;
+	z.minutes_west = static_cast<int32_t>((mktime(&utc) - mktime(&local)) / 60) + z.dst_seconds / 60;
+	return z;
+}
+Action Gettimezone(const uint64_t* a, uint64_t* r) { // (struct timezone* {minuteswest, dsttime})
+	const ZoneInfo z = LocalZone();
+	*r = a[0] != 0 && Write32(a[0], static_cast<uint32_t>(z.minutes_west)) && Write32(a[0] + 4, z.dst_seconds != 0)
+	         ? kOk
+	         : kErrFault;
+	return Action::Return;
+}
+// sceKernelConvertLocaltimeToUtc(local, reserved, time_t* utc, timezone*, int* dst_seconds)
+Action ConvertLocaltimeToUtc(const uint64_t* a, uint64_t* r) {
+	if (a[3] == 0) {
+		*r = kErrInval;
+		return Action::Return;
+	}
+	const ZoneInfo z = LocalZone();
+	Write32(a[3], static_cast<uint32_t>(z.minutes_west));
+	Write32(a[3] + 4, z.dst_seconds != 0);
+	if (a[2] != 0) {
+		Write64(a[2], a[0] + static_cast<int64_t>(z.minutes_west) * 60 - z.dst_seconds);
+	}
+	if (a[4] != 0) {
+		Write32(a[4], static_cast<uint32_t>(z.dst_seconds));
+	}
+	*r = kOk;
+	return Action::Return;
+}
+// sceKernelConvertUtcToLocaltime(utc, time_t* local, SceKernelTimesec* {t, west_sec, dst_sec}, u64* dst)
+Action ConvertUtcToLocaltime(const uint64_t* a, uint64_t* r) {
+	const ZoneInfo z    = LocalZone();
+	const int64_t  west = static_cast<int64_t>(z.minutes_west) * 60;
+	if (a[1] != 0) {
+		Write64(a[1], a[0] - west + z.dst_seconds);
+	}
+	if (a[2] != 0) {
+		Write64(a[2], a[0]);
+		Write32(a[2] + 8, static_cast<uint32_t>(-west));
+		Write32(a[2] + 12, static_cast<uint32_t>(z.dst_seconds));
+	}
+	if (a[3] != 0) {
+		Write64(a[3], static_cast<uint64_t>(z.dst_seconds));
+	}
+	*r = kOk;
+	return Action::Return;
+}
+Action DebugRaiseException(const uint64_t* a, uint64_t* r) { // (code, code2): a failed assert
+	std::printf("sceKernelDebugRaiseException(0x%x, 0x%x) in %s\n", static_cast<uint32_t>(a[0]),
+	            static_cast<uint32_t>(a[1]), CurrentThreadName().c_str());
+	std::fflush(stdout);
+	*r = 0;
+	return Action::Return;
+}
+Action GetAvailableCpumask(const uint64_t* /*a*/, uint64_t* r) {
+	*r = 0x1fff; // 13 cores, as KytyPS5 reports
+	return Action::Return;
+}
+uint64_t g_gpo_bits = 0;
+Action SetGpo(const uint64_t* a, uint64_t* r) {
+	g_gpo_bits = static_cast<uint32_t>(a[0]);
+	*r         = 0;
+	return Action::Return;
+}
+Action GetGpi(const uint64_t* /*a*/, uint64_t* r) {
+	*r = g_gpo_bits;
+	return Action::Return;
+}
+Action GetOperationMode(const uint64_t* a, uint64_t* r) { // (int* mode, int* submode): not Pro mode
+	*r = Write32(a[0], 2) && Write32(a[1], 0) ? kOk : kErrInval;
+	return Action::Return;
+}
+// sceKernelGetSanitizerMallocReplaceExternal and ...NewReplaceExternal: a table of replacement
+// functions, all empty.
+Action GetSanitizerReplace(const uint64_t* /*a*/, uint64_t* r) {
+	static uint64_t table = 0;
+	if (table == 0 || !IsObject(table)) {
+		table = NewObject(256);
+	}
+	*r = table;
+	return Action::Return;
+}
+// Exception handlers are recorded but never called: the signals they are for (SIGUSR1 from
+// sceKernelRaiseException, SIGSEGV for guard pages) don't reach guest code here.
+std::map<int, uint64_t> g_exception_handlers;
+Action InstallExceptionHandler(const uint64_t* a, uint64_t* r) { // (signum, handler)
+	const int sig = static_cast<int>(a[0]);
+	if (sig <= 0 || sig >= 32) {
+		*r = kErrInval;
+	} else if (g_exception_handlers.count(sig) != 0 && g_exception_handlers[sig] != 0) {
+		*r = kErrAgain;
+	} else {
+		g_exception_handlers[sig] = a[1];
+		*r                        = kOk;
+	}
+	return Action::Return;
+}
+Action RemoveExceptionHandler(const uint64_t* a, uint64_t* r) {
+	g_exception_handlers.erase(static_cast<int>(a[0]));
+	*r = kOk;
+	return Action::Return;
+}
+Action RaiseException(const uint64_t* a, uint64_t* r) { // (thread, signum)
+	*r = a[0] == 0 || static_cast<int>(a[1]) != 30 ? kErrInval : kOk;
+	return Action::Return;
+}
+Action UuidCreate(const uint64_t* a, uint64_t* r) { // (SceKernelUuid*): random
+	if (a[0] == 0) {
+		*r = kErrInval;
+		return Action::Return;
+	}
+	uint32_t uuid[4];
+	for (auto& w: uuid) {
+		w = static_cast<uint32_t>(emscripten_random() * 4294967296.0);
+	}
+	*r = kyty_cpu_write(a[0], uuid, sizeof(uuid)) == 0 ? kOk : kErrInval;
+	return Action::Return;
+}
+// elf_phdr_match_addr(ModuleInfo*, addr): 1 if `addr` is in the module the info describes.
+Action ElfPhdrMatchAddr(const uint64_t* a, uint64_t* r) {
+	ModuleView m;
+	*r = a[0] != 0 && g_ctx.find_module != nullptr && g_ctx.find_module(a[1], 0, &m) &&
+	             m.handle == Read32(a[0] + 264)
+	         ? 1
+	         : 0;
+	return Action::Return;
+}
+Action Getargc(const uint64_t* /*a*/, uint64_t* r) {
+	*r = g_ctx.argc;
+	return Action::Return;
+}
+Action Getargv(const uint64_t* /*a*/, uint64_t* r) {
+	*r = g_ctx.argv;
+	return Action::Return;
+}
+// __stack_chk_fail: the program found its stack overwritten. Report where and stop.
+Action StackChkFail(const uint64_t* /*a*/, uint64_t* r) {
+	const uint64_t caller = Read64(kyty_cpu_get_sp());
+	ModuleView     m;
+	std::string    where;
+	if (g_ctx.find_module != nullptr && g_ctx.find_module(caller, 0, &m)) {
+		char buf[64];
+		std::snprintf(buf, sizeof(buf), " (%s+0x%llx)", m.name.c_str(),
+		              static_cast<unsigned long long>(caller - m.start));
+		where = buf;
+	}
+	std::printf("Stack smashing detected: __stack_chk_fail called from 0x%llx%s in %s\n",
+	            static_cast<unsigned long long>(caller), where.c_str(), CurrentThreadName().c_str());
+	std::fflush(stdout);
+	const uint64_t code[6] = {134};
+	*r = 0;
+	return Exit(code, r);
+}
+Action Getpid(const uint64_t* /*a*/, uint64_t* r) {
+	*r = 100; // as KytyPS5
+	return Action::Return;
+}
+Action SchedGetPriorityMax(const uint64_t* /*a*/, uint64_t* r) {
+	*r = 767;
+	return Action::Return;
+}
+Action SchedGetPriorityMin(const uint64_t* /*a*/, uint64_t* r) {
+	*r = 256;
+	return Action::Return;
+}
+// sceKernelDeleteSema and sceKernelDeleteEventFlag take the handle itself.
+Action DeleteHandleValue(const uint64_t* a, uint64_t* r) {
+	FreeObject(a[0]);
+	*r = kOk;
+	return Action::Return;
+}
+Action Getpagesize(const uint64_t* /*a*/, uint64_t* r) {
+	*r = kPage16k;
+	return Action::Return;
+}
+// sceKernelGetCurrentCpu: everything runs on one core.
+Action GetCurrentCpu(const uint64_t* /*a*/, uint64_t* r) {
+	*r = 0;
+	return Action::Return;
+}
+// inet_pton(af, const char* src, void* dst) for IPv4: 1, 0 if not an address, -1 for another family.
+Action InetPton(const uint64_t* a, uint64_t* r) {
+	if (a[0] != 2) {
+		SetErrno(47); // EAFNOSUPPORT
+		*r = static_cast<uint64_t>(-1);
+		return Action::Return;
+	}
+	const std::string src = ReadString(a[1], 64);
+	unsigned          b[4] = {};
+	char              tail = 0;
+	if (std::sscanf(src.c_str(), "%u.%u.%u.%u%c", &b[0], &b[1], &b[2], &b[3], &tail) != 4 || b[0] > 255 ||
+	    b[1] > 255 || b[2] > 255 || b[3] > 255) {
+		*r = 0;
+		return Action::Return;
+	}
+	const uint8_t out[4] = {static_cast<uint8_t>(b[0]), static_cast<uint8_t>(b[1]), static_cast<uint8_t>(b[2]),
+	                        static_cast<uint8_t>(b[3])};
+	*r = kyty_cpu_write(a[2], out, 4) == 0 ? 1 : 0;
+	return Action::Return;
+}
+// inet_ntop(af, const void* src, char* dst, socklen_t size) for IPv4: dst, or null.
+Action InetNtop(const uint64_t* a, uint64_t* r) {
+	uint8_t b[4] = {};
+	char    text[16];
+	if (a[0] != 2 || kyty_cpu_read(a[1], b, 4) != 0) {
+		SetErrno(47);
+		*r = 0;
+		return Action::Return;
+	}
+	const int n = std::snprintf(text, sizeof(text), "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+	if (static_cast<uint64_t>(n) + 1 > (a[3] & 0xffffffffu)) {
+		SetErrno(28); // ENOSPC
+		*r = 0;
+		return Action::Return;
+	}
+	*r = kyty_cpu_write(a[2], text, static_cast<uint64_t>(n) + 1) == 0 ? a[2] : 0;
+	return Action::Return;
+}
+// socket(): there is no network in the browser build.
+Action PosixSocket(const uint64_t* /*a*/, uint64_t* r) {
+	SetErrno(50); // ENETDOWN
+	*r = static_cast<uint64_t>(-1);
+	return Action::Return;
+}
+// mmap(addr, len, prot, flags, fd, offset): anonymous memory is flexible memory (Posix::mmap).
+constexpr uint64_t kScratch = kObjects + 0x200; // a word the handlers use to pass an address
+Action PosixMmap(const uint64_t* a, uint64_t* r) {
+	constexpr uint64_t kMapSharing = 0x3, kMapAnon = 0x1000;
+	if ((a[3] & kMapAnon) == 0 || static_cast<int32_t>(a[4]) != -1) {
+		SetErrno(19); // ENODEV: file mappings aren't supported
+		*r = static_cast<uint64_t>(-1);
+		return Action::Return;
+	}
+	Write64(kScratch, a[0]);
+	const uint64_t v = MapMemory(kScratch, Align(a[1], kPage16k), static_cast<int>(a[2]),
+	                             a[3] & ~(kMapSharing | kMapAnon), 0, VmaKind::Flexible, 0, 0, "anon");
+	if (v != kOk) {
+		SetErrno(static_cast<int>(v & 0xffu));
+		*r = static_cast<uint64_t>(-1);
+	} else {
+		*r = Read64(kScratch);
+	}
+	return Action::Return;
+}
+
 // --- Files, on the in-browser file system where the game folder is mounted at /app0 ---
 
 std::string HostPath(const std::string& guest) {
@@ -2526,10 +3482,92 @@ int OpenFlags(uint64_t f) {
 	out |= (f & 0x20000u) != 0 ? O_DIRECTORY : 0;
 	return out;
 }
+// A host (Linux numbering) errno as an SCE error, which uses FreeBSD's numbers.
 uint64_t KernelErrno(int e) {
-	return 0x80020000u | static_cast<uint32_t>(e == ENOENT ? 2 : e == EBADF ? 9 : e == EACCES ? 13
-	                                          : e == EEXIST ? 17 : e == ENOTDIR ? 20
-	                                          : e == EISDIR ? 21 : 22);
+	int bsd = 22; // EINVAL
+	switch (e) {
+		case EPERM: bsd = 1; break;
+		case ENOENT: bsd = 2; break;
+		case EIO: bsd = 5; break;
+		case EBADF: bsd = 9; break;
+		case ENOMEM: bsd = 12; break;
+		case EACCES: bsd = 13; break;
+		case EBUSY: bsd = 16; break;
+		case EEXIST: bsd = 17; break;
+		case EXDEV: bsd = 18; break;
+		case ENOTDIR: bsd = 20; break;
+		case EISDIR: bsd = 21; break;
+		case ENOSPC: bsd = 28; break;
+		case EROFS: bsd = 30; break;
+		case EAGAIN: bsd = 35; break;
+		case ENAMETOOLONG: bsd = 63; break;
+		case ENOTEMPTY: bsd = 66; break;
+		default: break;
+	}
+	return 0x80020000u | static_cast<uint32_t>(bsd);
+}
+constexpr uint64_t kErrRofs = 0x8002001Eu;
+
+// Open directories: their entries as FreeBSD dirents in 512-byte blocks (PackDirents in
+// src/kernel/fileSystem.cpp), read with getdents or read.
+struct DirFd {
+	std::vector<uint8_t> dirents;
+	uint64_t             pos = 0;
+};
+std::unordered_map<int, DirFd> g_dir_fds;
+constexpr uint64_t             kDirBlock = 512;
+
+uint16_t Read16From(const std::vector<uint8_t>& v, uint64_t off) {
+	uint16_t x = 0;
+	std::memcpy(&x, v.data() + off, 2);
+	return x;
+}
+bool IsDir(const std::string& path) {
+	struct stat st {};
+	return IsLazyDir(path) || (::stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode));
+}
+std::vector<uint8_t> ListDir(const std::string& path) {
+	std::map<std::string, bool> entries; // name -> is a file
+	const std::string           prefix = path.back() == '/' ? path : path + "/";
+	for (auto it = g_lazy.lower_bound(prefix); it != g_lazy.end() && it->first.rfind(prefix, 0) == 0; ++it) {
+		const std::string rest  = it->first.substr(prefix.size());
+		const size_t      slash = rest.find('/');
+		entries.emplace(rest.substr(0, slash), slash == std::string::npos);
+	}
+	std::error_code ec;
+	for (const auto& e: std::filesystem::directory_iterator(path, ec)) {
+		entries.emplace(e.path().filename().string(), !e.is_directory());
+	}
+	std::vector<uint8_t> out;
+	uint64_t             offset = 0, last = 0;
+	for (const auto& [name, is_file]: entries) {
+		if (name.empty() || name.size() > 255) {
+			continue;
+		}
+		const uint64_t reclen = Align(8 + name.size() + 1, 4);
+		if (offset + reclen > out.size()) {
+			if (!out.empty()) { // the last entry of a block takes up its rest
+				const uint16_t len = static_cast<uint16_t>(Read16From(out, last) + (out.size() - offset));
+				std::memcpy(out.data() + last, &len, 2);
+			}
+			offset = out.size();
+			out.resize(offset + kDirBlock);
+		}
+		const uint32_t fileno = static_cast<uint32_t>(std::hash<std::string> {}(name)) | 1u;
+		const uint16_t len    = static_cast<uint16_t>(reclen);
+		std::memcpy(out.data() + offset, &fileno, 4);
+		std::memcpy(out.data() + offset + 4, &len, 2);
+		out[offset + 6] = is_file ? 8 : 4; // DT_REG, DT_DIR
+		out[offset + 7] = static_cast<uint8_t>(name.size());
+		std::memcpy(out.data() + offset + 8, name.c_str(), name.size() + 1);
+		last = offset + 4;
+		offset += reclen;
+	}
+	if (!out.empty()) {
+		const uint16_t len = static_cast<uint16_t>(Read16From(out, last) + (out.size() - offset));
+		std::memcpy(out.data() + last, &len, 2);
+	}
+	return out;
 }
 uint64_t OpenImpl(const uint64_t* a) {
 	const std::string path  = HostPath(ReadString(a[0]));
@@ -2537,6 +3575,16 @@ uint64_t OpenImpl(const uint64_t* a) {
 	if (auto it = g_lazy.find(path); it != g_lazy.end() && (flags & 3) == O_RDONLY) {
 		g_lazy_fds[g_next_fd] = {path, it->second, 0};
 		return static_cast<uint64_t>(g_next_fd++);
+	}
+	if (IsDir(path)) {
+		if ((flags & 3) != O_RDONLY) {
+			return KernelErrno(EISDIR);
+		}
+		g_dir_fds[g_next_fd] = {ListDir(path), 0};
+		return static_cast<uint64_t>(g_next_fd++);
+	}
+	if ((flags & O_DIRECTORY) != 0) {
+		return g_lazy.count(path) != 0 ? KernelErrno(ENOTDIR) : kErrNoent;
 	}
 	if ((flags & O_CREAT) != 0) {
 		std::error_code ec;
@@ -2573,7 +3621,7 @@ int HostFd(uint64_t guest_fd) {
 	return it == g_fds.end() ? -1 : it->second;
 }
 Action KernelClose(const uint64_t* a, uint64_t* r) {
-	if (g_lazy_fds.erase(static_cast<int>(a[0])) != 0) {
+	if (g_lazy_fds.erase(static_cast<int>(a[0])) != 0 || g_dir_fds.erase(static_cast<int>(a[0])) != 0) {
 		*r = kOk;
 		return Action::Return;
 	}
@@ -2588,8 +3636,21 @@ Action KernelClose(const uint64_t* a, uint64_t* r) {
 	return Action::Return;
 }
 // read/pread. For a lazy file this asks JavaScript for the data and waits.
+uint64_t ReadDir(DirFd& d, uint64_t buffer, uint64_t length) {
+	const uint64_t n = d.pos < d.dirents.size() ? std::min(length, d.dirents.size() - d.pos) : 0;
+	if (n != 0 && kyty_cpu_write(buffer, d.dirents.data() + d.pos, n) != 0) {
+		return kErrFault;
+	}
+	d.pos += n;
+	return n;
+}
 Action ReadImpl(uint64_t guest_fd, uint64_t buffer, uint64_t length, bool pread, uint64_t offset,
                 bool posix, uint64_t* r) {
+	if (auto it = g_dir_fds.find(static_cast<int>(guest_fd)); it != g_dir_fds.end()) {
+		const uint64_t v = ReadDir(it->second, buffer, length);
+		*r               = posix ? ToPosix(v) : v;
+		return Action::Return;
+	}
 	if (auto it = g_lazy_fds.find(static_cast<int>(guest_fd)); it != g_lazy_fds.end()) {
 		const uint64_t pos = pread ? offset : it->second.pos;
 		const uint64_t n   = pos >= it->second.size ? 0 : std::min(length, it->second.size - pos);
@@ -2668,6 +3729,16 @@ Action PosixWrite(const uint64_t* a, uint64_t* r) {
 	return Action::Return;
 }
 Action KernelLseek(const uint64_t* a, uint64_t* r) {
+	if (auto it = g_dir_fds.find(static_cast<int>(a[0])); it != g_dir_fds.end()) {
+		const int64_t pos = (a[2] == 1 ? static_cast<int64_t>(it->second.pos) : 0) + static_cast<int64_t>(a[1]);
+		if (pos < 0 || a[2] > 1) {
+			*r = kErrInval;
+		} else {
+			it->second.pos = static_cast<uint64_t>(pos);
+			*r             = it->second.pos;
+		}
+		return Action::Return;
+	}
 	if (auto it = g_lazy_fds.find(static_cast<int>(a[0])); it != g_lazy_fds.end()) {
 		auto&         f    = it->second;
 		const int64_t base = a[2] == 0 ? 0 : a[2] == 1 ? static_cast<int64_t>(f.pos)
@@ -2718,6 +3789,10 @@ Action KernelStat(const uint64_t* a, uint64_t* r) {
 	return Action::Return;
 }
 Action KernelFstat(const uint64_t* a, uint64_t* r) {
+	if (g_dir_fds.count(static_cast<int>(a[0])) != 0) {
+		*r = WriteStat(true, 0, a[1]);
+		return Action::Return;
+	}
 	if (auto it = g_lazy_fds.find(static_cast<int>(a[0])); it != g_lazy_fds.end()) {
 		*r = WriteStat(false, static_cast<int64_t>(it->second.size), a[1]);
 		return Action::Return;
@@ -2726,6 +3801,170 @@ Action KernelFstat(const uint64_t* a, uint64_t* r) {
 	const int fd = HostFd(a[0]);
 	*r = fd < 0 || ::fstat(fd, &st) != 0 ? kErrBadf : WriteStat(S_ISDIR(st.st_mode), st.st_size, a[1]);
 	return Action::Return;
+}
+
+// sceKernelGetdirentries(fd, buf, nbytes, int64_t* basep), sceKernelGetdents(fd, buf, nbytes):
+// whole 512-byte blocks of entries; 0 at the end.
+Action Getdirentries(const uint64_t* a, uint64_t* r) {
+	auto it = g_dir_fds.find(static_cast<int>(a[0]));
+	if (it == g_dir_fds.end()) {
+		*r = g_lazy_fds.count(static_cast<int>(a[0])) != 0 || HostFd(a[0]) >= 0 ? kErrInval : kErrBadf;
+		return Action::Return;
+	}
+	const uint64_t nbytes = a[2] & 0xffffffffu;
+	if (a[1] == 0 || nbytes < kDirBlock || it->second.pos % kDirBlock != 0) {
+		*r = a[1] == 0 ? kErrFault : kErrInval;
+		return Action::Return;
+	}
+	if (a[3] != 0) {
+		Write64(a[3], it->second.pos);
+	}
+	*r = ReadDir(it->second, a[1], nbytes & ~(kDirBlock - 1));
+	return Action::Return;
+}
+Action Getdents(const uint64_t* a, uint64_t* r) {
+	const uint64_t args[6] = {a[0], a[1], a[2], 0, 0, 0};
+	return Getdirentries(args, r);
+}
+// Paths under /app0 are the game's own files: read-only, as on the console.
+bool ReadOnly(const std::string& host_path) {
+	return host_path.rfind("/app0", 0) == 0;
+}
+uint64_t PathCall(uint64_t guest_path, int (*fn)(const char*)) {
+	const std::string path = HostPath(ReadString(guest_path));
+	if (ReadOnly(path)) {
+		return kErrRofs;
+	}
+	return fn(path.c_str()) == 0 ? kOk : KernelErrno(errno);
+}
+Action KernelUnlink(const uint64_t* a, uint64_t* r) {
+	*r = PathCall(a[0], [](const char* p) { return ::unlink(p); });
+	return Action::Return;
+}
+Action KernelRmdir(const uint64_t* a, uint64_t* r) {
+	*r = PathCall(a[0], [](const char* p) { return ::rmdir(p); });
+	return Action::Return;
+}
+Action KernelRename(const uint64_t* a, uint64_t* r) {
+	const std::string from = HostPath(ReadString(a[0])), to = HostPath(ReadString(a[1]));
+	*r = ReadOnly(from) || ReadOnly(to) ? kErrRofs : ::rename(from.c_str(), to.c_str()) == 0 ? kOk : KernelErrno(errno);
+	return Action::Return;
+}
+Action KernelTruncate(const uint64_t* a, uint64_t* r) { // (path, length)
+	const std::string path = HostPath(ReadString(a[0]));
+	*r = ReadOnly(path) ? kErrRofs : ::truncate(path.c_str(), static_cast<off_t>(a[1])) == 0 ? kOk : KernelErrno(errno);
+	return Action::Return;
+}
+Action KernelFtruncate(const uint64_t* a, uint64_t* r) { // (fd, length)
+	const int fd = HostFd(a[0]);
+	*r = fd < 0 ? (g_lazy_fds.count(static_cast<int>(a[0])) != 0 ? kErrInval : kErrBadf)
+	     : ::ftruncate(fd, static_cast<off_t>(a[1])) == 0 ? kOk
+	                                                       : KernelErrno(errno);
+	return Action::Return;
+}
+Action KernelFsync(const uint64_t* a, uint64_t* r) {
+	const int fd = static_cast<int>(a[0]);
+	*r = HostFd(a[0]) >= 0 || g_lazy_fds.count(fd) != 0 || g_dir_fds.count(fd) != 0 ? kOk : kErrBadf;
+	return Action::Return;
+}
+Action KernelCheckReachability(const uint64_t* a, uint64_t* r) { // (path)
+	const std::string path = HostPath(ReadString(a[0]));
+	struct stat       st {};
+	*r = g_lazy.count(path) != 0 || IsLazyDir(path) || ::stat(path.c_str(), &st) == 0 ? kOk : kErrNoent;
+	return Action::Return;
+}
+// Writes at an offset or from several buffers. `offset` < 0 writes at the file position.
+uint64_t WriteBuffers(uint64_t guest_fd, const std::vector<std::pair<uint64_t, uint64_t>>& bufs, int64_t offset) {
+	std::vector<uint8_t> data;
+	for (const auto& [addr, len]: bufs) {
+		const size_t at = data.size();
+		data.resize(at + len);
+		if (len != 0 && kyty_cpu_read(addr, data.data() + at, len) != 0) {
+			return kErrFault;
+		}
+	}
+	if (guest_fd == 1 || guest_fd == 2) {
+		std::fwrite(data.data(), 1, data.size(), stdout);
+		std::fflush(stdout);
+		return data.size();
+	}
+	const int fd = HostFd(guest_fd);
+	if (fd < 0) {
+		return kErrBadf;
+	}
+	const ssize_t n = offset < 0 ? ::write(fd, data.data(), data.size())
+	                             : ::pwrite(fd, data.data(), data.size(), static_cast<off_t>(offset));
+	return n < 0 ? KernelErrno(errno) : static_cast<uint64_t>(n);
+}
+std::vector<std::pair<uint64_t, uint64_t>> ReadIovec(uint64_t iov, uint64_t count) {
+	std::vector<std::pair<uint64_t, uint64_t>> out;
+	for (uint64_t i = 0; i < std::min<uint64_t>(count & 0xffffffffu, 1024); i++) {
+		out.emplace_back(Read64(iov + 16 * i), Read64(iov + 16 * i + 8));
+	}
+	return out;
+}
+Action KernelPwrite(const uint64_t* a, uint64_t* r) { // (fd, buf, n, offset)
+	*r = static_cast<int64_t>(a[3]) < 0 ? kErrInval : WriteBuffers(a[0], {{a[1], a[2]}}, static_cast<int64_t>(a[3]));
+	return Action::Return;
+}
+Action KernelWritev(const uint64_t* a, uint64_t* r) { // (fd, iovec*, count)
+	*r = WriteBuffers(a[0], ReadIovec(a[1], a[2]), -1);
+	return Action::Return;
+}
+Action KernelPwritev(const uint64_t* a, uint64_t* r) { // (fd, iovec*, count, offset)
+	*r = static_cast<int64_t>(a[3]) < 0 ? kErrInval : WriteBuffers(a[0], ReadIovec(a[1], a[2]), static_cast<int64_t>(a[3]));
+	return Action::Return;
+}
+// sceKernelPreadv(fd, iovec*, count, offset). From the game folder this reads into the first
+// buffer only (a short read, which callers handle).
+Action KernelPreadv(const uint64_t* a, uint64_t* r) {
+	const auto bufs = ReadIovec(a[1], a[2]);
+	if (static_cast<int64_t>(a[3]) < 0) {
+		*r = kErrInval;
+		return Action::Return;
+	}
+	if (g_lazy_fds.count(static_cast<int>(a[0])) != 0) {
+		for (const auto& [addr, len]: bufs) {
+			if (len != 0) {
+				return ReadImpl(a[0], addr, len, true, a[3], false, r);
+			}
+		}
+		*r = 0;
+		return Action::Return;
+	}
+	const int fd = HostFd(a[0]);
+	if (fd < 0) {
+		*r = kErrBadf;
+		return Action::Return;
+	}
+	uint64_t total = 0;
+	for (const auto& [addr, len]: bufs) {
+		std::vector<uint8_t> buf(len);
+		const ssize_t n = ::pread(fd, buf.data(), len, static_cast<off_t>(a[3] + total));
+		if (n < 0) {
+			*r = total != 0 ? total : KernelErrno(errno);
+			return Action::Return;
+		}
+		kyty_cpu_write(addr, buf.data(), static_cast<uint64_t>(n));
+		total += static_cast<uint64_t>(n);
+		if (static_cast<uint64_t>(n) < len) {
+			break;
+		}
+	}
+	*r = total;
+	return Action::Return;
+}
+// POSIX flavours of the file functions: -1 and errno instead of an SCE error.
+template <Action (*F)(const uint64_t*, uint64_t*)>
+Action PosixFile(const uint64_t* a, uint64_t* r) {
+	const Action act = F(a, r);
+	if (act == Action::Return) {
+		*r = ToPosix(*r);
+	}
+	return act;
+}
+Action PosixPread(const uint64_t* a, uint64_t* r) {
+	return ReadImpl(a[0], a[1], a[2], true, a[3], true, r);
 }
 
 // NID -> handler. NIDs and the functions they stand in for are from src/libs/libKernel.cpp.
@@ -2761,27 +4000,27 @@ const std::map<std::string, Handler>& Table() {
 	    {"9UK1vLZQft4", MutexLock},                // scePthreadMutexLock
 	    {"tn3VlD0hG60", MutexUnlock},              // scePthreadMutexUnlock
 	    {"upoVrzMHFeE", MutexTrylock},              // scePthreadMutexTrylock
-	    {"2Of0f+3mhhE", ReturnZero},               // scePthreadMutexDestroy
+	    {"2Of0f+3mhhE", DestroyHandle},            // scePthreadMutexDestroy
 	    {"F8bUHwAG284", NewHandle},                // scePthreadMutexattrInit
 	    {"iMp8QpE+XO4", ReturnZero},               // scePthreadMutexattrSettype
 	    {"1FGvU0i9saQ", ReturnZero},               // scePthreadMutexattrSetprotocol
-	    {"smWEktiyyG0", ReturnZero},               // scePthreadMutexattrDestroy
+	    {"smWEktiyyG0", DestroyHandle},            // scePthreadMutexattrDestroy
 	    {"7H0iTOciTLo", MutexLock},                // pthread_mutex_lock
 	    {"2Z+PpY6CaJg", MutexUnlock},              // pthread_mutex_unlock
 	    {"2Tb92quprl0", CondInit},                 // scePthreadCondInit
 	    {"m5-2bsNfv7s", NewHandle},                // scePthreadCondattrInit
-	    {"waPcxYiR3WA", ReturnZero},               // scePthreadCondattrDestroy
+	    {"waPcxYiR3WA", DestroyHandle},            // scePthreadCondattrDestroy
 	    {"kDh-NfxgMtE", CondSignal},               // scePthreadCondSignal
 	    {"JGgj7Uvrl+A", CondBroadcast},              // scePthreadCondBroadcast
-	    {"g+PZd2hiacg", ReturnZero},               // scePthreadCondDestroy
+	    {"g+PZd2hiacg", DestroyHandle},            // scePthreadCondDestroy
 	    {"6ULAa0fq4jA", MutexInit},                // scePthreadRwlockInit
-	    {"Ox9i0c7L5w0", MutexLock},                // scePthreadRwlockRdlock
-	    {"mqdNorrB+gI", MutexLock},                // scePthreadRwlockWrlock
-	    {"+L98PIbGttk", MutexUnlock},              // scePthreadRwlockUnlock
+	    {"Ox9i0c7L5w0", RwRdlock},                 // scePthreadRwlockRdlock
+	    {"mqdNorrB+gI", RwWrlock},                 // scePthreadRwlockWrlock
+	    {"+L98PIbGttk", RwUnlock},                 // scePthreadRwlockUnlock
 	    {"nsYoNRywwNg", AttrInit},                 // scePthreadAttrInit
-	    {"62KCwEMmzcM", ReturnZero},               // scePthreadAttrDestroy
+	    {"62KCwEMmzcM", DestroyHandle},            // scePthreadAttrDestroy
 	    {"UTXzJbWhhTE", AttrSetstacksize},              // scePthreadAttrSetstacksize
-	    {"-Wreprtu0Qs", ReturnZero},               // scePthreadAttrSetdetachstate
+	    {"-Wreprtu0Qs", AttrSetdetachstate},       // scePthreadAttrSetdetachstate
 	    {"14bOACANTBo", PthreadOnce},              // scePthreadOnce
 	    {"Z4QosVuAsA0", PthreadOnce},              // pthread_once
 	    {"geDaqgH9lTg", PthreadKeyCreate},         // scePthreadKeyCreate
@@ -2796,7 +4035,7 @@ const std::map<std::string, Handler>& Table() {
 	    {"IafI2PxcPnQ", MutexLock},                // scePthreadMutexTimedlock
 	    {"Io9+nTKXZtA", MutexLock},                // pthread_mutex_timedlock
 	    {"-fA+7ZlGDQs", AttrGetstacksize},         // scePthreadAttrGetstacksize
-	    {"2Q0z6rnBrTE", AttrSetstacksize},         // pthread_attr_setstacksize
+	    {"2Q0z6rnBrTE", PosixRet<AttrSetstacksize>}, // pthread_attr_setstacksize
 	    {"6UgtwV+0zb4", PthreadCreate},            // scePthreadCreate
 	    {"Jmi+9w9u0E4", PosixPthreadCreateName},   // pthread_create_name_np
 	    {"onNY9Byn-W8", PthreadJoin},              // scePthreadJoin
@@ -2804,29 +4043,29 @@ const std::map<std::string, Handler>& Table() {
 	    {"3kg7rT0NQIs", PthreadExit},              // scePthreadExit
 	    {"EotR8a3ASf4", PthreadSelf},              // pthread_self
 	    {"B5GmVDKwpn0", Yield},                    // pthread_yield
-	    {"GBUY7ywdULE", ReturnZero},               // scePthreadRename
-	    {"bt3CTBKmGyI", ReturnZero},               // scePthreadSetaffinity
-	    {"W0Hpm2X0uPE", ReturnZero},               // scePthreadSetprio
-	    {"3qxgM4ezETA", ReturnZero},               // scePthreadAttrSetaffinity
-	    {"DzES9hQF4f4", ReturnZero},               // scePthreadAttrSetschedparam
-	    {"eXbUSpEaTsA", ReturnZero},               // scePthreadAttrSetinheritsched
-	    {"4+h9EzwKF4I", ReturnZero},               // scePthreadAttrSetschedpolicy
-	    {"El+cQ20DynU", ReturnZero},               // scePthreadAttrSetguardsize
+	    {"GBUY7ywdULE", PthreadRename},            // scePthreadRename
+	    {"bt3CTBKmGyI", PthreadSetaffinity},       // scePthreadSetaffinity
+	    {"W0Hpm2X0uPE", PthreadSetprio},           // scePthreadSetprio
+	    {"3qxgM4ezETA", AttrSetaffinity},          // scePthreadAttrSetaffinity
+	    {"DzES9hQF4f4", AttrSetschedparam},        // scePthreadAttrSetschedparam
+	    {"eXbUSpEaTsA", AttrSetinheritsched},      // scePthreadAttrSetinheritsched
+	    {"4+h9EzwKF4I", AttrSetschedpolicy},       // scePthreadAttrSetschedpolicy
+	    {"El+cQ20DynU", AttrSetguardsize},         // scePthreadAttrSetguardsize
 	    // semaphores, event flags, modules
 	    {"188x57JYp0g", CreateSema},               // sceKernelCreateSema
-	    {"R1Jvn8bSCW8", ReturnZero},               // sceKernelDeleteSema
+	    {"R1Jvn8bSCW8", DeleteHandleValue},        // sceKernelDeleteSema
 	    {"Zxa0VhQVTsk", WaitSema},                 // sceKernelWaitSema
 	    {"12wOHk8ywb0", PollSema},                 // sceKernelPollSema
 	    {"4czppHBiriw", SignalSema},               // sceKernelSignalSema
 	    {"pDuPEf3m4fI", SemInit},                  // sem_init
-	    {"cDW233RAwWo", ReturnZero},               // sem_destroy
+	    {"cDW233RAwWo", DestroyHandle},            // sem_destroy
 	    {"YCV5dGGBcCo", SemWait},                  // sem_wait
-	    {"w5IHyvahg-o", SemWait},                  // sem_timedwait (waits without a timeout)
+	    {"w5IHyvahg-o", SemTimedwait},             // sem_timedwait
 	    {"WBWzsRifCEA", SemTrywait},               // sem_trywait
 	    {"IKP8typ0QUk", SemPost},                  // sem_post
 	    {"Bq+LRV-N6Hk", SemGetvalue},              // sem_getvalue
 	    {"BpFoboUJoZU", CreateEventFlag},          // sceKernelCreateEventFlag
-	    {"8mql9OcQnd4", ReturnZero},               // sceKernelDeleteEventFlag
+	    {"8mql9OcQnd4", DeleteHandleValue},        // sceKernelDeleteEventFlag
 	    {"JTvBflhYazQ", WaitEventFlag},            // sceKernelWaitEventFlag
 	    {"9lvj5DjHZiA", PollEventFlag},            // sceKernelPollEventFlag
 	    {"IOnSvHzqu6A", SetEventFlag},             // sceKernelSetEventFlag
@@ -2948,6 +4187,181 @@ const std::map<std::string, Handler>& Table() {
 	    {"L0v2Go5jOuM", GetPrtAperture},             // sceKernelGetPrtAperture
 	    {"NWtTN10cJzE", LibcHeapGetTraceInfo},       // LibcHeapGetTraceInfo (libSceLibcInternalExt)
 	    {"p5EcQeEeJAE", ReturnZero},                 // sceKernelRtldSetApplicationHeapAPI
+	    // threads, more (src/kernel/pthread.cpp)
+	    {"x1X76arYMxU", PthreadAttrGet},           // scePthreadAttrGet
+	    {"Ucsu-OK+els", PosixRet<PthreadAttrGet>}, // pthread_attr_get_np
+	    {"8+s5BzZjxSg", AttrGetaffinity},          // scePthreadAttrGetaffinity
+	    {"JaRMy+QcpeU", AttrGetdetachstate},       // scePthreadAttrGetdetachstate
+	    {"txHtngJ+eyc", AttrGetguardsize},         // scePthreadAttrGetguardsize
+	    {"lpMP8HhkBbg", AttrGetinheritsched},      // scePthreadAttrGetinheritsched
+	    {"FXPWHNk8Of0", AttrGetschedparam},        // scePthreadAttrGetschedparam
+	    {"9RnL-m0+diQ", AttrGetsolosched},         // scePthreadAttrGetsolosched
+	    {"-quPa4SEJUw", AttrGetstack},             // scePthreadAttrGetstack
+	    {"Ru36fiTtJzA", AttrGetstackaddr},         // scePthreadAttrGetstackaddr
+	    {"Dk6FC-TI+7Q", AttrSetsolosched},         // scePthreadAttrSetsolosched
+	    {"Bvn74vj6oLo", AttrSetstack},             // scePthreadAttrSetstack
+	    {"F+yfmduIBB8", AttrSetstackaddr},         // scePthreadAttrSetstackaddr
+	    {"wtkt-teR1so", PosixRet<AttrInit>},       // pthread_attr_init
+	    {"zHchY8ft5pk", DestroyHandle},            // pthread_attr_destroy
+	    {"VUT1ZSrHT0I", PosixRet<AttrGetdetachstate>},  // pthread_attr_getdetachstate
+	    {"E+tyo3lp5Lw", PosixRet<AttrSetdetachstate>},  // pthread_attr_setdetachstate
+	    {"JNkVVsVDmOk", PosixRet<AttrGetguardsize>},    // pthread_attr_getguardsize
+	    {"JKyG3SWyA10", PosixRet<AttrSetguardsize>},    // pthread_attr_setguardsize
+	    {"qlk9pSLsUmM", PosixRet<AttrGetschedparam>},   // pthread_attr_getschedparam
+	    {"euKRgm0Vn2M", PosixRet<AttrSetschedparam>},   // pthread_attr_setschedparam
+	    {"RtLRV-pBTTY", PosixRet<AttrGetschedpolicy>},  // pthread_attr_getschedpolicy
+	    {"JarMIy8kKEY", PosixRet<AttrSetschedpolicy>},  // pthread_attr_setschedpolicy
+	    {"7ZlAakEf0Qg", PosixRet<AttrSetinheritsched>}, // pthread_attr_setinheritsched
+	    {"vQm4fDEsWi8", PosixRet<AttrGetstack>},        // pthread_attr_getstack
+	    {"-SrbXpGR1f0", PosixRet<AttrSetstack>},        // pthread_attr_setstack
+	    {"0qOtCR-ZHck", PosixRet<AttrGetstacksize>},    // pthread_attr_getstacksize
+	    {"2+pVfgiEd7A", PosixRet<AttrSetsolosched>},    // pthread_attr_setsolosched_np
+	    {"OxhIB8LB-PQ", PosixRet<PosixPthreadCreate>},  // pthread_create
+	    {"h9CcP3J0oVM", PosixRet<PthreadJoin>},    // pthread_join
+	    {"+U1R4WtXvoc", ReturnZero},               // pthread_detach
+	    {"FJrT5LuUBAU", PthreadExit},              // pthread_exit
+	    {"qBDmpCyGssE", PthreadCancel},            // scePthreadCancel
+	    {"OAmWq+OHSjw", PthreadSetcancelstate},    // scePthreadSetcancelstate
+	    {"sCJd99Phct0", PthreadSetcancelstate},    // scePthreadSetcanceltype
+	    {"lZzFeSxPl08", PthreadSetcancelstate},    // pthread_setcancelstate
+	    {"3PtV6p3QNX4", PthreadEqual},             // scePthreadEqual
+	    {"7Xl257M4VNI", PthreadEqual},             // pthread_equal
+	    {"How7B8Oet6k", PthreadGetname},           // scePthreadGetname
+	    {"9vyP6Z7bqzc", PosixRet<PthreadRename>},  // pthread_rename_np
+	    {"1tKyG7RlMJo", PthreadGetprio},           // scePthreadGetprio
+	    {"a2P9wYGeZvc", PosixRet<PthreadSetprio>}, // pthread_setprio
+	    {"P41kTWUS3EI", PthreadGetschedparam},     // scePthreadGetschedparam
+	    {"oIRFTjoILbg", PthreadSetschedparam},     // scePthreadSetschedparam
+	    {"FIs3-UQT9sg", PosixRet<PthreadGetschedparam>}, // pthread_getschedparam
+	    {"Xs9hdiD7sAA", PosixRet<PthreadSetschedparam>}, // pthread_setschedparam
+	    {"rcrVFJsQWRY", PthreadGetaffinity},       // scePthreadGetaffinity
+	    {"CBNtXOoef-E", SchedGetPriorityMax},      // sched_get_priority_max
+	    {"m0iS6jNsXds", SchedGetPriorityMin},      // sched_get_priority_min
+	    {"6XG4B33N09g", Yield},                    // sched_yield
+	    {"PrdHuuDekhY", PthreadKeyDelete},         // scePthreadKeyDelete
+	    {"6BpEZuDT7YI", PthreadKeyDelete},         // pthread_key_delete
+	    {"mqULNdimTn0", PosixRet<PthreadKeyCreate>}, // pthread_key_create
+	    {"0-KXaS70xy4", PthreadGetspecific},       // pthread_getspecific
+	    {"WrOLvHU0yQM", PthreadSetspecific},       // pthread_setspecific
+	    {"ttHNfU+qDBU", PosixRet<MutexInit>},      // pthread_mutex_init
+	    {"ltCfaGr2JGE", DestroyHandle},            // pthread_mutex_destroy
+	    {"K-jXhbt2gn4", PosixMutexTrylock},        // pthread_mutex_trylock
+	    {"dQHWEsJtoE4", PosixRet<NewHandle>},      // pthread_mutexattr_init
+	    {"HF7lK46xzjY", DestroyHandle},            // pthread_mutexattr_destroy
+	    {"mDmgMOGVUqg", ReturnZero},               // pthread_mutexattr_settype
+	    {"5txKfcMUAok", ReturnZero},               // pthread_mutexattr_setprotocol
+	    {"0TyVk4MSLt0", PosixRet<CondInit>},       // pthread_cond_init
+	    {"RXXqi4CtF8w", DestroyHandle},            // pthread_cond_destroy
+	    {"27bAgiJmOh0", PosixRet<CondTimedwaitAbs>}, // pthread_cond_timedwait
+	    {"mKoTx03HRWA", PosixRet<NewHandle>},      // pthread_condattr_init
+	    {"dJcuQVn6-Iw", DestroyHandle},            // pthread_condattr_destroy
+	    {"EjllaAqAPZo", ReturnZero},               // pthread_condattr_setclock
+	    {"o69RpYO-Mu0", CondSignalto},             // scePthreadCondSignalto
+	    // read/write locks
+	    {"BB+kb08Tl9A", DestroyHandle},            // scePthreadRwlockDestroy
+	    {"XD3mDeybCnk", RwTryrdlock},              // scePthreadRwlockTryrdlock
+	    {"bIHoZCTomsI", RwTrywrlock},              // scePthreadRwlockTrywrlock
+	    {"iPtZRWICjrM", RwTimedrdlock},            // scePthreadRwlockTimedrdlock
+	    {"adh--6nIqTk", RwTimedwrlock},            // scePthreadRwlockTimedwrlock
+	    {"yOfGg-I1ZII", NewHandle},                // scePthreadRwlockattrInit
+	    {"i2ifZ3fS2fo", DestroyHandle},            // scePthreadRwlockattrDestroy
+	    {"h-OifiouBd8", ReturnZero},               // scePthreadRwlockattrSettype
+	    {"ytQULN-nhL4", PosixRet<MutexInit>},      // pthread_rwlock_init
+	    {"1471ajPzxh0", DestroyHandle},            // pthread_rwlock_destroy
+	    {"iGjsr1WAtI0", PosixRet<RwRdlock>},       // pthread_rwlock_rdlock
+	    {"sIlRvQqsN2Y", PosixRet<RwWrlock>},       // pthread_rwlock_wrlock
+	    {"SFxTMOfuCkE", PosixRet<RwTryrdlock>},    // pthread_rwlock_tryrdlock
+	    {"XhWHn6P5R7U", PosixRet<RwTrywrlock>},    // pthread_rwlock_trywrlock
+	    {"EgmLo6EWgso", PosixRet<RwUnlock>},       // pthread_rwlock_unlock
+	    {"xFebsA4YsFI", PosixRet<NewHandle>},      // pthread_rwlockattr_init
+	    {"qsdmgXjqSgk", DestroyHandle},            // pthread_rwlockattr_destroy
+	    // semaphores and waiting on an address
+	    {"GEnUkDZoUwY", PthreadSemInit},           // scePthreadSemInit
+	    {"Vwc+L05e6oE", DestroyHandle},            // scePthreadSemDestroy
+	    {"C36iRE0F5sE", PthreadSemWait},           // scePthreadSemWait
+	    {"H2a+IN9TP0E", PthreadSemTrywait},        // scePthreadSemTrywait
+	    {"fjN6NQHhK8k", PthreadSemTimedwait},      // scePthreadSemTimedwait
+	    {"aishVAiFaYM", PthreadSemPost},           // scePthreadSemPost
+	    {"DjpBvGlaWbQ", PthreadSemGetvalue},       // scePthreadSemGetvalue
+	    {"4SbrhCozqQU", SemReltimedwait},          // sem_reltimedwait_np
+	    {"4DM06U2BNEY", CancelSema},               // sceKernelCancelSema
+	    {"Hc4CaR6JBL0", SyncOnAddressWait32},      // sceKernelSyncOnAddressWait
+	    {"B2n8aDorSH4", SyncOnAddressWait32},      // sceKernelSyncOnAddressWait32
+	    {"PZQhiiLXRFs", SyncOnAddressWait64},      // sceKernelSyncOnAddressWait64
+	    {"q2y-wDIVWZA", SyncOnAddressWake},        // sceKernelSyncOnAddressWake
+	    {"04AjkP0jO9U", UmtxOp},                   // _umtx_op
+	    // timers and other events
+	    {"57ZK+ODEXWY", AddTimerEvent},            // sceKernelAddTimerEvent
+	    {"YWQFUyXIVdU", DeleteTimerEvent},         // sceKernelDeleteTimerEvent
+	    {"R74tt43xP6k", AddHrTimerEvent},          // sceKernelAddHRTimerEvent
+	    {"J+LF6LwObXU", DeleteHrTimerEvent},       // sceKernelDeleteHRTimerEvent
+	    {"Uu-iDFC9aUc", GetEventError},            // sceKernelGetEventError
+	    {"Q0qr9AyqJSk", GetEventFflags},           // sceKernelGetEventFflags
+	    {"bBfz7kMF2Ho", ReturnZero},               // sceKernelAddAmprEvent (no AMPR here)
+	    {"vuae5JPNt9A", ReturnZero},               // sceKernelAddAmprSystemEvent
+	    {"bMmid3pfyjo", ReturnZero},               // sceKernelDeleteAmprEvent
+	    {"Ij+ryuEClXQ", ReturnZero},               // sceKernelDeleteAmprSystemEvent
+	    // process, time zone, CPU, exceptions (src/libs/libKernel.cpp)
+	    {"wRYVA5Zolso", ClockGetres},              // sceKernelClockGetres
+	    {"smIj7eqzZE8", PosixFile<ClockGetres>},   // clock_getres
+	    {"kOcnerypnQA", Gettimezone},              // sceKernelGettimezone
+	    {"0NTHN1NKONI", ConvertLocaltimeToUtc},    // sceKernelConvertLocaltimeToUtc
+	    {"-o5uEDpN+oY", ConvertUtcToLocaltime},    // sceKernelConvertUtcToLocaltime
+	    {"QcteRwbsnV0", KernelUsleep},             // usleep
+	    {"yS8U2TGCe1A", Nanosleep},                // nanosleep
+	    {"OMDRKKAZ8I4", DebugRaiseException},      // sceKernelDebugRaiseException
+	    {"zE-wXIZjLoM", DebugRaiseException},      // sceKernelDebugRaiseExceptionOnReleaseMode
+	    {"La9uyZv4Kvw", GetAvailableCpumask},      // sceKernelGetAvailableCpumask
+	    {"g0VTBxfJyu0", GetCurrentCpu},            // sceKernelGetCurrentCpu
+	    {"4oXYe9Xmk0Q", GetGpi},                   // sceKernelGetGPI
+	    {"ca7v6Cxulzs", SetGpo},                   // sceKernelSetGPO
+	    {"NH6xARDOVv8", GetOperationMode},         // sceKernelGetOperationMode
+	    {"yu17wG8L5FI", ReturnZero},               // sceKernelIsTrinityHardware (not a Pro)
+	    {"tU5e3f9gSiU", ReturnZero},               // sceKernelIsTrinityMode
+	    {"py6L8jiVAN8", GetSanitizerReplace},      // sceKernelGetSanitizerMallocReplaceExternal
+	    {"bnZxYgAFeA0", GetSanitizerReplace},      // sceKernelGetSanitizerNewReplaceExternal
+	    {"WkwEd3N7w0Y", InstallExceptionHandler},  // sceKernelInstallExceptionHandler
+	    {"Qhv5ARAoOEc", RemoveExceptionHandler},   // sceKernelRemoveExceptionHandler
+	    {"il03nluKfMk", RaiseException},           // sceKernelRaiseException
+	    {"crb5j7mkk1c", ReturnZero},               // sceKernelIsSignalReturn
+	    {"pB-yGZ2nQ9o", ReturnZero},               // sceKernelSetThreadAtexitCount
+	    {"WhCc1w3EhSI", ReturnZero},               // sceKernelSetThreadAtexitReport
+	    {"rNhWz+lvOMU", ReturnZero},               // sceKernelSetThreadDtors
+	    {"QKd0qM58Qes", ReturnZero},               // sceKernelStopUnloadModule
+	    {"uvT2iYBBnkY", ReturnZero},               // sceKernelSync
+	    {"Xjoosiw+XPI", UuidCreate},               // sceKernelUuidCreate
+	    {"Fjc4-n1+y2g", ElfPhdrMatchAddr},         // elf_phdr_match_addr
+	    {"iKJMWrAumPE", Getargc},                  // getargc
+	    {"FJmglmTMdr4", Getargv},                  // getargv
+	    {"HoLVWNanBBc", Getpid},                   // getpid
+	    {"k+AXqu2-eBc", Getpagesize},              // getpagesize
+	    {"kbw4UHHSYy0", ReturnZero},               // pthread_cxa_finalize
+	    {"6xVpy0Fdq+I", ReturnZero},               // sigprocmask
+	    {"Ou3iL1abvng", StackChkFail},             // __stack_chk_fail
+	    {"cfwBSQyr5Ys", ReturnZero},               // cfwBSQyr5Ys
+	    {"QgsKEUfkqMA", GetModuleInfo},            // sceKernelGetModuleInfo2
+	    {"ZzzC3ZGVAkc", GetModuleList},            // sceKernelGetModuleList2
+	    {"YFC3dBBipj8", ReturnZero},               // write throttling stub
+	    {"al3JzFI9MQ0", ReturnZero},               // LibcHeapErrorReportForGame
+	    {"qBS714-Jr3g", ReturnZero},               // LibcInternalExtCxaThreadAtexit (destructors don't run)
+	    {"BPE9s9vQQXo", PosixMmap},                // mmap
+	    // network: none in the browser
+	    {"TU-d9PfIHPM", PosixSocket},              // socket
+	    {"3e+4Iv7IJ8U", PosixSocket},              // accept
+	    {"KuOmgKoqCdY", PosixSocket},              // bind
+	    {"XVL8So3QJUk", PosixSocket},              // connect
+	    {"pxnCmagrtao", PosixSocket},              // listen
+	    {"RenI1lL1WFk", PosixSocket},              // getsockname
+	    {"6O8EwYOgH9Y", PosixSocket},              // getsockopt
+	    {"fFxGkxF2bVo", PosixSocket},              // setsockopt
+	    {"Ez8xjo9UF4E", PosixSocket},              // recv
+	    {"lUk6wrGXyMw", PosixSocket},              // recvfrom
+	    {"fZOeZIOEmLw", PosixSocket},              // send
+	    {"oBr313PppNE", PosixSocket},              // sendto
+	    {"TUuiYS2kE8s", PosixSocket},              // shutdown
+	    {"T8fER+tIGgk", ReturnZero},               // select: nothing ready
+	    {"5jRCs2axtr4", InetNtop},                 // inet_ntop
+	    {"4n51s0zEf0c", InetPton},                 // inet_pton
 	    // files
 	    {"1G3lF1Gg1k8", KernelOpen},               // sceKernelOpen
 	    {"UK2Tl2DWUns", KernelClose},              // sceKernelClose
@@ -2962,7 +4376,38 @@ const std::map<std::string, Handler>& Table() {
 	    {"6c3rCVE-fTU", PosixOpen},                // open
 	    {"DRuBt2pvICk", PosixRead},                // read
 	    {"AqBioC2vF3I", PosixRead},                // read (Posix library)
-	    {"NNtFaKJbPt0", PosixClose},               // close
+	    {"NNtFaKJbPt0", PosixClose},               // _close
+	    {"bY-PO6JhzhQ", PosixClose},               // close
+	    {"wuCroIGjt2g", PosixOpen},                // open
+	    {"FN4gaPmuFV8", PosixWrite},               // write
+	    {"Oy6IpwgtYOk", PosixFile<KernelLseek>},   // lseek
+	    {"ezv-RSBNKqI", PosixPread},               // pread
+	    {"E6ao34wPw+U", PosixFile<KernelStat>},    // stat
+	    {"mqQMh1zPPT8", PosixFile<KernelFstat>},   // fstat
+	    {"JGMio+21L4c", PosixFile<KernelMkdir>},   // mkdir
+	    {"z0dtnPxYgtg", ReturnZero},               // chmod
+	    {"8nY19bKoiZk", ReturnZero},               // fcntl
+	    {"9eMlfusH4sU", ReturnZero},               // flock
+	    {"AUXVxWeJU-A", KernelUnlink},             // sceKernelUnlink
+	    {"VAzswvTOCzI", PosixFile<KernelUnlink>},  // unlink
+	    {"52NcYU9+lEo", KernelRename},             // sceKernelRename
+	    {"NN01qLRhiqU", PosixFile<KernelRename>},  // rename
+	    {"naInUjYt3so", KernelRmdir},              // sceKernelRmdir
+	    {"c7ZnT7V1B98", PosixFile<KernelRmdir>},   // rmdir
+	    {"WlyEA-sLDf0", KernelTruncate},           // sceKernelTruncate
+	    {"VW3TVZiM4-E", KernelFtruncate},          // sceKernelFtruncate
+	    {"ih4CD9-gghM", PosixFile<KernelFtruncate>}, // ftruncate
+	    {"fTx66l5iWIA", KernelFsync},              // sceKernelFsync
+	    {"30Rh4ixbKy4", KernelFsync},              // sceKernelFdatasync
+	    {"juWbTNM+8hw", PosixFile<KernelFsync>},   // fsync
+	    {"j2AIqSqJP0w", Getdents},                 // sceKernelGetdents
+	    {"taRWhTJFTgE", Getdirentries},            // sceKernelGetdirentries
+	    {"nKWi-N2HBV4", KernelPwrite},             // sceKernelPwrite
+	    {"C2kJ-byS5rM", PosixFile<KernelPwrite>},  // pwrite
+	    {"kAt6VDbHmro", KernelWritev},             // sceKernelWritev
+	    {"mBd4AfLP+u8", KernelPwritev},            // sceKernelPwritev
+	    {"yTj62I7kw4s", KernelPreadv},             // sceKernelPreadv
+	    {"uWyW3v98sU4", KernelCheckReachability},  // sceKernelCheckReachability
 	};
 	return table;
 }
@@ -2972,7 +4417,9 @@ const std::map<std::string, Handler>& Table() {
 void Reset(const Context& ctx) {
 	g_ctx         = ctx;
 	g_calls       = 0;
-	g_next_object = kSelfAddr + 0x100;
+	g_next_object = kObjectHeap;
+	g_object_mapped = kObjectHeap;
+	g_free_objects.clear();
 	g_next_phys   = 0;
 	g_vmas.clear();
 	g_direct.clear();
@@ -3022,6 +4469,8 @@ void Reset(const Context& ctx) {
 	g_threads[0].handle    = kSelfAddr;
 	g_threads[0].tls_block = ctx.tls_block;
 	g_threads[0].name      = "main";
+	g_threads[0].stack_addr = ctx.main_stack;
+	g_threads[0].stack_size = ctx.main_stack_size;
 	g_cur                  = 0;
 	g_next_stack           = kStacks;
 

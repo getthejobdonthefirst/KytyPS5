@@ -733,6 +733,8 @@ std::string LoadGuestImpl(const std::string& path) {
 	hle.dlsym            = &Dlsym;
 	hle.main_stack       = kStackTop - kStackSize;
 	hle.main_stack_size  = kStackSize;
+	hle.argc             = entry_params[0];
+	hle.argv             = params + 8;
 	WebHle::Reset(hle);
 
 	if (libc != nullptr && libc->init != 0) {
@@ -801,6 +803,23 @@ std::string LoadGuest(const std::string& path) {
 }
 
 // Runs up to `budget` instructions. Returns 0 (budget used), 1 (HLE call) or 2 (guest fault).
+std::string ReadGuestString(double addr);
+
+// KYTY_WEB_HLE_RESOLVE: the stub for `nid` as a libkernel import, added if new; 0 if out of stubs.
+uint64_t ResolveForTest(const std::string& nid) {
+	for (size_t i = 0; i < g_imports.size(); i++) {
+		if (g_imports[i].nid == nid) {
+			return StubAddress(kFirstImportStub + i);
+		}
+	}
+	if (kFirstImportStub + g_imports.size() + 1 > kMaxStubs) {
+		return 0;
+	}
+	g_imports.push_back({nid, "libkernel", "libkernel"});
+	g_import_handlers.push_back(WebHle::Find(nid));
+	return StubAddress(kFirstImportStub + g_imports.size() - 1);
+}
+
 int RunGuest(double budget) {
 	int idle_blocks = 0; // calls that blocked in a row, without any thread making progress
 	for (;;) {
@@ -831,6 +850,10 @@ int RunGuest(double budget) {
 		}
 		if (index == kThreadExitStub) {
 			WebHle::ExitCurrentThread(kyty_cpu_get_rax());
+			continue;
+		}
+		if (index == KYTY_WEB_HLE_RESOLVE) { // a test program asks for a PS5 function by NID
+			kyty_cpu_return(ResolveForTest(ReadGuestString(static_cast<double>(kyty_cpu_arg(0)))));
 			continue;
 		}
 		// Imports the web build implements are served here; the rest go to JavaScript.

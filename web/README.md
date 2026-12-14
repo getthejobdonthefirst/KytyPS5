@@ -72,7 +72,8 @@ page no storage, a picked game folder's files are kept only for the visit.
 1. `web/src/guest_loader.cpp` parses the ELF with `Loader::Elf64`, maps each `PT_LOAD` segment
    into guest memory, and sets up an 8 MiB stack (KytyPS5 gives the main thread 2 MiB).
 2. Imports are resolved through a table at a fixed guest address (`web/guest/hle_abi.h`). Each
-   entry points to a trap stub. This stands in for KytyPS5's runtime linker, which resolves real
+   entry points to a trap stub. A test program can also ask for any PS5 function by NID
+   (`resolve`), which gets a stub like a real import. This stands in for KytyPS5's runtime linker, which resolves real
    PS5 imports by NID and needs the real system modules.
 3. `web/src/guest_cpu.c` runs Blink for a budget of instructions. Each stub holds a `hlt`
    instruction, which faults in user mode; the fault handler recognizes the stub address and stops,
@@ -241,13 +242,17 @@ exit handler in `rsi`.
 
 ### libkernel in the browser
 
-`src/hle_kernel.cpp` implements about 165 libkernel functions behind the import traps, following
-KytyPS5's versions in `src/libs/libKernel.cpp` and `src/kernel/` but reading and writing guest
-memory through `kyty_cpu_read`/`kyty_cpu_write`. They cover time (process time, TSC,
-`clock_gettime`, `gettimeofday`), `__error`, `__tls_get_addr`, the procparam, `exit`, threads (below),
-`pthread_once`, thread keys, memory (below), modules and files (`sceKernelOpen`/`Read`/`Write`/
-`Lseek`/`Stat`/`Fstat` on the in-browser file system, with `/app0` as the game folder and other
-mount points under `/ps5`). Writes to stdout and stderr show up in `run.html`'s log.
+`src/hle_kernel.cpp` implements every libkernel function KytyPS5 has, about 360 counting the
+POSIX ones, except asynchronous I/O (`sceKernelAio*`), the AMPR file functions (`sceKernelApr*`)
+and PRT command writers. They follow KytyPS5's versions in `src/libs/libKernel.cpp` and
+`src/kernel/` but read and write guest memory through `kyty_cpu_read`/`kyty_cpu_write`. They cover
+time and time zones, `__error`, `__tls_get_addr`, the procparam, `getargc`/`getargv`, `exit`,
+threads (below), memory (below), modules, timer and user events, and files on the in-browser file
+system, with `/app0` as the game folder (read-only, as on the console) and other mount points
+under `/ps5`: open, read, write, `pread`/`pwrite`, `preadv`/`writev`/`pwritev`, seek, stat,
+truncate, `fsync`, rename, unlink, `mkdir`/`rmdir`, and directory listings (`getdents`,
+`getdirentries` and `read` on a directory, in FreeBSD's dirent format). Writes to stdout and
+stderr show up in `run.html`'s log. There is no network: `socket` fails with `ENETDOWN`.
 
 **Memory** follows `src/kernel/memory.cpp`: every mapping is recorded with its range, protection,
 kind (reserved, flexible, direct, pooled, stack) and name, so `sceKernelVirtualQuery`,
@@ -274,22 +279,29 @@ program and are reported.
 **Threads.** Guest threads take turns on the one emulated CPU, 200,000 instructions at a time.
 `scePthreadCreate` gives each thread its own registers (`kyty_cpu_save`/`kyty_cpu_load`), a stack
 (4 MiB, or the attribute's size) and its own copy of the static TLS block with `fs` pointing at its
-TCB. Mutexes (recursive), rwlocks (as mutexes), condition variables, join, exit, yield and sleeps
-are real: a call that has to wait returns `Action::Block`, the loader puts the thread back on the
+TCB, or runs on a stack the program allocated itself (`scePthreadAttrSetstack`). Thread
+attributes are kept (`scePthreadAttrGet` reports a thread's real stack), and so are names,
+priorities and affinity, though nothing schedules by them. Thread keys hold a value per thread.
+Mutexes (recursive), read/write locks (several readers or one writer, with try and timed
+variants), condition variables (including `scePthreadCondSignalto`), join, exit, cancel, yield
+and sleeps are real: a call that has to wait returns `Action::Block`, the loader puts the thread back on the
 trap stub so the call runs again when the thread next gets the CPU, and another thread runs.
 Sleeping threads wake on the clock. When every thread is waiting or asleep, `runGuest` returns and
 the page tries again on the next frame. There is no parallelism: one browser core runs every
 thread.
 
-Semaphores (`sceKernel*Sema` and POSIX `sem_*`) and event flags wait the same way, with timeouts.
+Semaphores (`sceKernel*Sema`, `scePthreadSem*` and POSIX `sem_*`), event flags,
+`sceKernelSyncOnAddressWait`/`Wake` and `_umtx_op` wait the same way, with timeouts. Mutexes,
+conditions, attributes and the other objects the guest holds a handle to live in a 1 GiB guest
+area mapped as it fills; destroyed ones are reused.
 `sceKernelLoadStartModule` loads a module from the game folder at run time, links it against
 everything loaded so far (new imports get trap stubs from a pre-mapped area of 65,536), and runs
 its initializer through a small guest trampoline that stores the result in `*res` and returns the
 module handle.
 
 At build time `tools/gen_nid_table.py` scans KytyPS5's `src/libs` for `LIB_NAME`/`LIB_FUNC` and
-writes `kyty_nids.json`, which maps the 1,765 NIDs KytyPS5 implements to their library and C++
-function. When a program loads, `run.html` lists its unresolved imports per library with how many
+writes `kyty_nids.json`, which maps the 1,833 NIDs KytyPS5 implements (`LIB_FUNC_POSIX_KERNEL`
+ones included) to their library and C++ function. When a program loads, `run.html` lists its unresolved imports per library with how many
 KytyPS5 implements. When the program calls an import the browser build doesn't have,
 `run.html` does what KytyPS5's `UnresolvedImportStub` does: the call returns 0 and the program
 runs on. Each such function is logged the first time it is called (named from the table, and
@@ -308,6 +320,13 @@ reads a TLS variable through `fs`. `tests/link_test.mjs` checks all three:
 calls `pthread_once` twice and calls `__error`; `tests/hle_test.mjs` checks the results, once with
 the file in memory and once read on demand.
 
+`guest/kernel_test.c` is a C program that looks up libkernel functions by NID at run time (through
+a sixth HLE call, `resolve`) and checks 139 results: thread attributes and user stacks,
+per-thread keys, mutexes, conditions, rwlocks, semaphores, `SyncOnAddress`, `_umtx_op`, timer
+events, time zones, `mmap`, `argc`/`argv` and file and directory calls. `tests/kernel_test.mjs`
+runs it with the translator and the interpreter and names any function it reaches that isn't
+implemented.
+
 ```bash
 node web/tests/import_test.mjs
 python3 web/guest/make_link_test.py /tmp/linktest && node web/tests/link_test.mjs /tmp/linktest
@@ -315,6 +334,7 @@ python3 web/guest/make_link_test.py /tmp/linktest-std --std-tags && node web/tes
 python3 web/guest/make_hle_test.py /tmp/hletest && node web/tests/hle_test.mjs /tmp/hletest
 python3 web/guest/make_thread_test.py /tmp/threadtest && node web/tests/thread_test.mjs /tmp/threadtest
 python3 web/guest/make_module_test.py /tmp/moduletest && node web/tests/module_test.mjs /tmp/moduletest
+node web/tests/kernel_test.mjs
 python3 web/guest/make_video_test.py /tmp/videotest && node web/tests/video_test.mjs /tmp/videotest
 python3 web/guest/make_gpu_test.py /tmp/gputest && node web/tests/gpu_test.mjs /tmp/gputest
 python3 web/guest/make_audio_test.py /tmp/audiotest && node web/tests/audio_test.mjs /tmp/audiotest
@@ -484,7 +504,8 @@ pipeline (`tests/draw_test.mjs` checks this).
 ## Status
 
 What runs in the browser today: loading decrypted PS5 executables and the game's own modules,
-linking, TLS, about 220 libkernel, VideoOut, AGC, Pad, UserService and AudioOut functions, threads
+linking, TLS, about 420 system functions (all of KytyPS5's libkernel and POSIX ones except
+asynchronous file I/O, plus VideoOut, AGC, Pad, UserService and AudioOut), threads
 taking turns on one core, game files read on demand, CPU-drawn frames on the canvas, GPU draws and
 compute dispatches through WebGPU, sound through WebAudio and controller input, with x86-64 code
 translated to WebAssembly at roughly 400 million instructions per second.
@@ -512,13 +533,12 @@ it on the host CPU. Running that in a browser needs:
 4. **Threads, audio, video and input** on top of Web Workers, Web Audio, WebCodecs and the Gamepad
    API, in place of host threads, OpenAL, FFmpeg and SDL3.
 
-5. **The system libraries.** The loader resolves a game's imports to traps, and about 165
-   libkernel functions run behind them, but the rest of KytyPS5's library code can't run there
+5. **The system libraries.** The loader resolves a game's imports to traps, and about 360
+   libkernel and POSIX functions run behind them, but the rest of KytyPS5's library code can't run there
    yet. It dereferences guest pointers directly, because on the desktop
    guest and host addresses are the same, and here guest memory lives in Blink's page table. Each
    library function needs a version that copies its arguments in and out of guest memory, the
-   way `src/hle_kernel.cpp` does. Directory listing (`getdents`) isn't implemented yet. Games' threads
-   all share one core here.
+   way `src/hle_kernel.cpp` does. Games' threads all share one core here.
 
 Possible next steps, in rough order of effort: chain translated blocks directly instead of
 returning to the run loop, keep hot registers in WebAssembly locals within a block, translate AVX,
