@@ -1,0 +1,57 @@
+// Minimal C interface over the Blink x86-64 interpreter, used by the web build to run guest code.
+
+#ifndef KYTY_WEB_GUEST_CPU_H_
+#define KYTY_WEB_GUEST_CPU_H_
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+enum KytyCpuProt {
+	KYTY_CPU_PROT_READ  = 1,
+	KYTY_CPU_PROT_WRITE = 2,
+	KYTY_CPU_PROT_EXEC  = 4,
+};
+
+enum KytyCpuStatus {
+	KYTY_CPU_BUDGET_USED = 0, // ran the requested number of instructions
+	KYTY_CPU_HLE_CALL    = 1, // reached a trap stub; see kyty_cpu_hle_index()
+	KYTY_CPU_FAULT       = 2, // the guest faulted; see kyty_cpu_fault_*()
+};
+
+// Creates the guest machine. Returns 0 on success.
+int kyty_cpu_init(void);
+
+// Maps zero-filled guest memory at a fixed, page-aligned address. Returns 0 on success.
+int kyty_cpu_map(uint64_t vaddr, uint64_t size, int prot);
+
+int kyty_cpu_write(uint64_t vaddr, const void* src, uint64_t size);
+int kyty_cpu_read(uint64_t vaddr, void* dst, uint64_t size);
+
+// Sets the region whose addresses are treated as HLE trap stubs.
+void kyty_cpu_set_stubs(uint64_t base, uint64_t stride, uint32_t count);
+
+void     kyty_cpu_set_ip(uint64_t ip);
+uint64_t kyty_cpu_get_ip(void);
+void     kyty_cpu_set_sp(uint64_t sp);
+
+// System V argument registers (index 0..5 = rdi, rsi, rdx, rcx, r8, r9).
+uint64_t kyty_cpu_arg(int index);
+
+// Completes an HLE call: sets rax to `result` and returns to the caller.
+int kyty_cpu_return(uint64_t result);
+
+// Runs up to `max_instructions`. Returns a KytyCpuStatus.
+int kyty_cpu_run(uint64_t max_instructions, uint64_t* executed);
+
+uint32_t kyty_cpu_hle_index(void);
+int      kyty_cpu_fault_code(void);
+uint64_t kyty_cpu_fault_addr(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* KYTY_WEB_GUEST_CPU_H_ */

@@ -7,7 +7,7 @@
 # Output: _Build/web/kyty_web.js, kyty_web.wasm and index.html.
 
 cmake_minimum_required(VERSION 3.22.1)
-project(kyty_web LANGUAGES CXX)
+project(kyty_web LANGUAGES C CXX)
 
 if(NOT EMSCRIPTEN)
 	message(FATAL_ERROR "The web proof of concept must be configured with emcmake (Emscripten).")
@@ -18,9 +18,31 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 set(KYTY_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/..)
 
+# Blink x86-64 interpreter (web/third_party/blink), built without its own configure script.
+set(BLINK_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/third_party/blink)
+if(NOT EXISTS ${BLINK_ROOT}/blink/machine.c)
+	message(FATAL_ERROR "Blink is missing. Run: git submodule update --init web/third_party/blink")
+endif()
+file(GLOB BLINK_SOURCES ${BLINK_ROOT}/blink/*.c)
+list(REMOVE_ITEM BLINK_SOURCES
+	${BLINK_ROOT}/blink/blink.c
+	${BLINK_ROOT}/blink/blinkenlights.c
+	${BLINK_ROOT}/blink/oneoff.c
+	${BLINK_ROOT}/blink/compress.c  # zlib, only used by the blinkenlights debugger UI
+)
+add_library(blink_cpu STATIC ${BLINK_SOURCES})
+target_include_directories(blink_cpu PUBLIC
+	${CMAKE_CURRENT_SOURCE_DIR}/blink_config
+	${BLINK_ROOT}
+)
+target_compile_definitions(blink_cpu PUBLIC _GNU_SOURCE)
+target_compile_options(blink_cpu PRIVATE -Wno-everything)
+
 add_executable(kyty_web
 	src/web_main.cpp
 	src/web_platform.cpp
+	src/guest_loader.cpp
+	src/guest_cpu.c
 	${KYTY_ROOT}/src/loader/elf.cpp
 	${KYTY_ROOT}/src/graphics/guest_gpu/pm4.cpp
 	${KYTY_ROOT}/src/common/file.cpp
@@ -29,13 +51,15 @@ add_executable(kyty_web
 
 target_include_directories(kyty_web PRIVATE
 	${CMAKE_CURRENT_SOURCE_DIR}/include
+	${CMAKE_CURRENT_SOURCE_DIR}
 	${KYTY_ROOT}/src
 	${KYTY_ROOT}/3rdparty/fmt/include
 	${KYTY_ROOT}/3rdparty/magic_enum/include
 )
 
 target_compile_definitions(kyty_web PRIVATE FMT_HEADER_ONLY)
-target_compile_options(kyty_web PRIVATE -fexceptions)
+target_compile_options(kyty_web PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fexceptions>)
+target_link_libraries(kyty_web PRIVATE blink_cpu)
 
 target_link_options(kyty_web PRIVATE
 	-fexceptions
@@ -45,6 +69,11 @@ target_link_options(kyty_web PRIVATE
 	-sEXPORT_ES6=1
 	-sENVIRONMENT=web,node
 	-sEXPORTED_RUNTIME_METHODS=FS
+	-sINITIAL_MEMORY=64MB
 )
 
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/index.html ${CMAKE_CURRENT_BINARY_DIR}/index.html COPYONLY)
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/run.html ${CMAKE_CURRENT_BINARY_DIR}/run.html COPYONLY)
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/guest/demo.elf)
+	configure_file(${CMAKE_CURRENT_SOURCE_DIR}/guest/demo.elf ${CMAKE_CURRENT_BINARY_DIR}/demo.elf COPYONLY)
+endif()

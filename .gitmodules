@@ -45,3 +45,6 @@
 [submodule "3rdparty/openal-soft"]
 	path = 3rdparty/openal-soft
 	url = https://github.com/kcat/openal-soft.git
+[submodule "web/third_party/blink"]
+	path = web/third_party/blink
+	url = https://github.com/jart/blink

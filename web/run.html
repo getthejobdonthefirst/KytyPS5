@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KytyPS5 Web PoC: run guest code</title>
+<style>
+	:root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+	body { max-width: 960px; margin: 0 auto; padding: 1rem; line-height: 1.4; }
+	h1 { font-size: 1.4rem; margin-bottom: .25rem; }
+	.note { opacity: .75; font-size: .9rem; }
+	canvas { width: 100%; max-width: 960px; aspect-ratio: 16 / 9; image-rendering: pixelated;
+		background: #000; border-radius: 8px; display: block; }
+	#stats { font-family: ui-monospace, monospace; font-size: .85rem; margin: .5rem 0; }
+	pre { overflow: auto; max-height: 200px; background: #8881; padding: .75rem; border-radius: 6px; font-size: .8rem; }
+	button { padding: .4rem .9rem; }
+</style>
+</head>
+<body>
+<h1>KytyPS5 Web PoC: run guest code</h1>
+<p class="note">
+	x86-64 code runs on the Blink interpreter compiled to WebAssembly, loaded with KytyPS5's ELF
+	parser. Imported calls (print, present, time, buttons) are handled here in JavaScript. Use the
+	arrow keys or a gamepad to move the square, and Z or the A/Cross button to change its colour.
+	<a href="index.html">ELF inspector and PM4 decoder</a>
+</p>
+<canvas id="screen" width="320" height="180"></canvas>
+<div id="stats">Loading…</div>
+<p>
+	<button id="pause">Pause</button>
+	<button id="restart">Restart</button>
+	Run your own: <input type="file" id="elf-file">
+</p>
+<pre id="log"></pre>
+
+<script type="module">
+import createKyty from './kyty_web.js';
+
+const $ = (id) => document.getElementById(id);
+const HLE = { PRINT: 0, PRESENT: 1, GET_TIME_US: 2, GET_BUTTONS: 3, EXIT: 4 };
+const STATUS = { BUDGET_USED: 0, HLE_CALL: 1, FAULT: 2 };
+const BUTTON = { UP: 1, DOWN: 2, LEFT: 4, RIGHT: 8, CROSS: 16 };
+// Instructions per animation frame before yielding to the browser, so a guest that never presents
+// can't freeze the tab.
+const BUDGET_PER_TICK = 4_000_000;
+
+const canvas = $('screen');
+const ctx = canvas.getContext('2d');
+const log = (text) => { $('log').textContent += text; };
+
+const keys = new Set();
+addEventListener('keydown', (e) => {
+	if (e.key.startsWith('Arrow')) e.preventDefault();
+	keys.add(e.key.toLowerCase());
+});
+addEventListener('keyup', (e) => keys.delete(e.key.toLowerCase()));
+
+function readButtons() {
+	let b = 0;
+	if (keys.has('arrowup')) b |= BUTTON.UP;
+	if (keys.has('arrowdown')) b |= BUTTON.DOWN;
+	if (keys.has('arrowleft')) b |= BUTTON.LEFT;
+	if (keys.has('arrowright')) b |= BUTTON.RIGHT;
+	if (keys.has('z')) b |= BUTTON.CROSS;
+	for (const pad of navigator.getGamepads ? navigator.getGamepads() : []) {
+		if (!pad) continue;
+		const btn = (i) => pad.buttons[i] && pad.buttons[i].pressed;
+		const [ax, ay] = pad.axes;
+		if (btn(12) || ay < -0.5) b |= BUTTON.UP;
+		if (btn(13) || ay > 0.5) b |= BUTTON.DOWN;
+		if (btn(14) || ax < -0.5) b |= BUTTON.LEFT;
+		if (btn(15) || ax > 0.5) b |= BUTTON.RIGHT;
+		if (btn(0)) b |= BUTTON.CROSS;
+	}
+	return b;
+}
+
+let kyty;
+let running = false;
+let generation = 0; // bumps on every (re)start so stale animation callbacks stop
+let startTime = 0;
+let frames = 0;
+let lastStats = { time: 0, frames: 0, insns: 0 };
+let imageData = null;
+
+function present(addr, width, height) {
+	const bytes = kyty.readGuest(addr, width * height * 4);
+	if (!bytes) throw new Error('present: framebuffer is not mapped');
+	if (canvas.width !== width || canvas.height !== height || !imageData) {
+		canvas.width = width;
+		canvas.height = height;
+		imageData = ctx.createImageData(width, height);
+	}
+	imageData.data.set(bytes);
+	ctx.putImageData(imageData, 0, 0);
+	frames++;
+}
+
+// Runs the guest until it presents a frame, exits, faults or uses up this tick's budget.
+function tick(gen) {
+	if (!running || gen !== generation) return;
+	let budget = BUDGET_PER_TICK;
+	try {
+		while (budget > 0) {
+			const before = kyty.guestInstructions();
+			const status = kyty.runGuest(budget);
+			budget -= kyty.guestInstructions() - before;
+			if (status === STATUS.FAULT) {
+				log(`\nGuest crashed: ${kyty.faultInfo()}\n`);
+				running = false;
+				return;
+			}
+			if (status !== STATUS.HLE_CALL) break;
+			let result = 0;
+			let yieldFrame = false;
+			switch (kyty.hleIndex()) {
+				case HLE.PRINT: log(kyty.readGuestString(kyty.hleArg(0))); break;
+				case HLE.PRESENT: present(kyty.hleArg(0), kyty.hleArg(1), kyty.hleArg(2)); yieldFrame = true; break;
+				case HLE.GET_TIME_US: result = Math.floor((performance.now() - startTime) * 1000); break;
+				case HLE.GET_BUTTONS: result = readButtons(); break;
+				case HLE.EXIT:
+					log(`\nGuest exited with code ${kyty.hleArg(0) | 0}\n`);
+					running = false;
+					return;
+				default: throw new Error(`unknown HLE call ${kyty.hleIndex()}`);
+			}
+			kyty.hleReturn(result);
+			if (yieldFrame) break;
+		}
+	} catch (e) {
+		log(`\nError: ${e.message ?? e}\n`);
+		running = false;
+		return;
+	}
+	updateStats();
+	requestAnimationFrame(() => tick(gen));
+}
+
+function updateStats() {
+	const now = performance.now();
+	if (now - lastStats.time < 500) return;
+	const insns = kyty.guestInstructions();
+	const dt = (now - lastStats.time) / 1000;
+	const fps = (frames - lastStats.frames) / dt;
+	const mips = (insns - lastStats.insns) / dt / 1e6;
+	$('stats').textContent = `${fps.toFixed(1)} fps · ${mips.toFixed(1)} million x86 instructions/s · ` +
+		`${(insns / 1e6).toFixed(1)}M executed · rip ${kyty.guestIp()}`;
+	lastStats = { time: now, frames, insns };
+}
+
+async function start(bytes, name) {
+	// A fresh module per run gives the guest a clean address space.
+	kyty = await createKyty();
+	kyty.FS.writeFile('/guest.elf', bytes);
+	const result = JSON.parse(kyty.loadGuest('/guest.elf'));
+	$('log').textContent = '';
+	if (!result.ok) {
+		log(`Could not load ${name}: ${result.error}\n`);
+		$('stats').textContent = 'Not running.';
+		return;
+	}
+	log(`Loaded ${name}, entry ${result.entry}\n`);
+	frames = 0;
+	startTime = performance.now();
+	lastStats = { time: startTime, frames: 0, insns: 0 };
+	running = true;
+	$('pause').textContent = 'Pause';
+	const gen = ++generation;
+	requestAnimationFrame(() => tick(gen));
+}
+
+let current = { bytes: null, name: '' };
+async function loadDefault() {
+	const res = await fetch('demo.elf');
+	current = { bytes: new Uint8Array(await res.arrayBuffer()), name: 'demo.elf' };
+	await start(current.bytes, current.name);
+}
+
+$('pause').addEventListener('click', () => {
+	if (!kyty) return;
+	running = !running;
+	$('pause').textContent = running ? 'Pause' : 'Resume';
+	if (running) {
+		const gen = generation;
+		requestAnimationFrame(() => tick(gen));
+	}
+});
+$('restart').addEventListener('click', () => { running = false; start(current.bytes, current.name); });
+$('elf-file').addEventListener('change', async (e) => {
+	const f = e.target.files[0];
+	if (!f) return;
+	running = false;
+	current = { bytes: new Uint8Array(await f.arrayBuffer()), name: f.name };
+	await start(current.bytes, current.name);
+});
+
+loadDefault().catch((e) => log(`Error: ${e.message ?? e}\n`));
+</script>
+</body>
+</html>
