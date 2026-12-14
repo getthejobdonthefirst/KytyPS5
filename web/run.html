@@ -42,6 +42,7 @@
 		<option value="import_test.elf">PS5-style import test</option>
 		<option value="draw_test.elf">GPU command buffer draw test (WebGPU)</option>
 		<option value="compute_test.elf">GPU compute dispatch test (WebGPU)</option>
+		<option value="raster_test.elf">GPU scissor, stencil and two render targets test (WebGPU)</option>
 	</select>
 	Run your own: <input type="file" id="elf-file">
 </p>
@@ -229,14 +230,13 @@ async function ensureGpu() {
 function flushDraws() {
 	const draws = kyty.takeDraws();
 	const batch = kyty.drawBatch(), module = kyty;
-	if (!gpu || !draws.length) {
-		kyty.completeDrawBatch(batch);
-		return;
-	}
-	gpu.executeDraws(draws);
+	if (gpu && draws.length) gpu.executeDraws(draws);
 	// Fences behind these draws signal once the GPU's results are back in guest memory.
-	gpu.writebacks.then(() => { if (kyty === module) module.completeDrawBatch(batch); });
-	if (!gpuFlipSeen && gpu.lastTarget) showGpuTarget(gpu.lastTarget);
+	// gpu.writebacks covers this batch and every earlier one, so batches complete in order even
+	// when a later one had nothing to write back.
+	const done = gpu ? gpu.writebacks : Promise.resolve();
+	done.then(() => { if (kyty === module) module.completeDrawBatch(batch); });
+	if (gpu && draws.length && !gpuFlipSeen && gpu.lastTarget) showGpuTarget(gpu.lastTarget);
 }
 
 function showGpuTarget(target) {

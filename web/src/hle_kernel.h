@@ -96,6 +96,17 @@ struct DrawRecord {
 	uint64_t z_write_base = 0, z_read_base = 0;
 	uint32_t depth_width = 0, depth_height = 0;
 	float    depth_clear = 0;   // DB_DEPTH_CLEAR
+	// Colour targets 0-7 (CB_COLORn_*, CB_BLENDn_CONTROL); rt_* above repeat target 0.
+	uint64_t mrt_base[8] {};
+	uint32_t mrt_width[8] {}, mrt_height[8] {}, mrt_info[8] {}, mrt_attrib3[8] {}, mrt_blend[8] {};
+	uint32_t target_mask_all = 0; // CB_TARGET_MASK, 4 bits per target
+	uint32_t shader_mask = 0;     // CB_SHADER_MASK (all ones until set)
+	uint32_t col_format = 0;      // SPI_SHADER_COL_FORMAT
+	// Stencil: DB_STENCIL_INFO, DB_STENCIL_CONTROL, DB_STENCILREFMASK(_BF), DB_STENCIL_CLEAR.
+	uint32_t stencil_info = 0, stencil_control = 0, stencil_ref_mask = 0, stencil_ref_mask_bf = 0;
+	uint32_t stencil_clear = 0;
+	uint64_t stencil_write_base = 0;
+	int32_t  scissor[4] {}; // final scissor rectangle: left, top, right, bottom
 	// Compute: workgroups, COMPUTE_NUM_THREAD_X/Y/Z, COMPUTE_PGM_RSRC2, DISPATCH_INITIATOR.
 	uint32_t groups[3] {}, threads[3] {}, cs_rsrc2 = 0, initiator = 0;
 };

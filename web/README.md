@@ -337,10 +337,18 @@ The PM4 front end in `hle_kernel.cpp` keeps the SH, context and uconfig register
 `SET_SH_REG`, `SET_CONTEXT_REG` and `SET_UCONFIG_REG` write (and their indirect forms), plus
 `INDEX_BASE`, `INDEX_TYPE` and `NUM_INSTANCES`. Each `DRAW_INDEX_AUTO` or `DRAW_INDEX_2`
 snapshots what a draw needs: the NGG vertex shader (`SPI_SHADER_PGM_*_ES`) and pixel shader
-addresses and user data, the pixel shader input setup, colour target 0 (`CB_COLOR0_*`), the
-viewport, the primitive type, blending (`CB_BLEND0_CONTROL`, `CB_BLEND_*`), the write mask,
-culling (`PA_SU_SC_MODE_CNTL`) and the depth buffer and test (`DB_Z_INFO`, `DB_Z_*_BASE`,
-`DB_DEPTH_CONTROL`, `DB_RENDER_CONTROL` clears). `run.html` takes these records every frame,
+addresses and user data, the pixel shader input setup, all eight colour targets (`CB_COLORn_*`)
+with their blending (`CB_BLENDn_CONTROL`, `CB_BLEND_*`) and write masks (`CB_TARGET_MASK`), the
+colour export setup (`CB_SHADER_MASK`, `SPI_SHADER_COL_FORMAT`), the viewport, the primitive
+type, culling (`PA_SU_SC_MODE_CNTL`), the depth and stencil buffers and tests (`DB_Z_INFO`,
+`DB_STENCIL_INFO`, their bases, `DB_DEPTH_CONTROL`, `DB_STENCIL_CONTROL`, `DB_STENCILREFMASK*`,
+`DB_RENDER_CONTROL` clears) and the scissor rectangle, worked out as KytyPS5's
+`calc_final_scissor` does from the screen, window, generic, viewport and clip-rectangle
+scissors (registers the program never set take KytyPS5's `HardwareContext` defaults). Pixel
+shaders are compiled with KytyPS5's export rules: export n goes to the n-th target
+`CB_SHADER_MASK` enables, `SPI_SHADER_COL_FORMAT` ZERO drops it, and integer targets get
+integer outputs. Stencil follows KytyPS5's `ConvertStencilState`, except that WebGPU has one
+reference value and one pair of masks for both faces. `run.html` takes these records every frame,
 recompiles the shaders read from guest memory, renders into a WebGPU texture per guest colour
 target (8, 16 and 32-bit per channel, 10:10:10:2 and 11:11:10 layouts) and depth buffer, and
 caches pipelines by shader and state. When the game flips (`sceVideoOutSubmitFlip`) to a buffer
@@ -371,10 +379,15 @@ only then is the label written and the graphics event triggered. A game polling 
 its fence keeps running in the meantime and sees the results once it is signalled. The "GPU
 compute dispatch test" program (`guest/make_compute_test.py`) stores 64 values with
 `buffer_store_dword`, spins on its label and exits with thread 5's value; `tests/compute_test.mjs`
-checks the deferral and the browser test checks the program exits with 105.
+checks the deferral and the browser test checks the program exits with 105. Batches complete
+in order, so a later batch with nothing to write back can't release an earlier batch's fence.
 
-Not done yet: stencil, scissors, more than one colour target, dual-source blending, colour
-targets with unusual channel orders, shaders that write integer targets, indirect dispatches,
+The "GPU scissor, stencil and two render targets test" (`guest/make_raster_test.py`,
+`tests/raster_test.mjs`) draws once with a scissor that writes stencil, then once through the
+stencil test into two targets; only the left half of its triangle may end up coloured in either.
+
+Not done yet: colour targets of different sizes, separate back-face stencil masks, dual-source
+blending, colour targets with unusual channel orders, shaders that write integer targets, indirect dispatches,
 GPU-side waits (`WAIT_REG_MEM`), depth buffers used as textures, mipmaps, and copying render targets back to guest memory
 for games that read them on the CPU.
 

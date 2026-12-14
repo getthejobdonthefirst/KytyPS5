@@ -1142,6 +1142,7 @@ void GpuDmaData(const uint32_t* b) {
 struct GpuRegisters {
 	std::array<uint32_t, 0x400>  sh {};
 	std::array<uint32_t, 0x400>  cx {};
+	std::array<bool, 0x400>      cx_set {}; // context registers written so far
 	std::array<uint32_t, 0x1000> uc {};
 	uint64_t index_base = 0;
 	uint32_t index_type = 0, instances = 1;
@@ -1150,13 +1151,17 @@ GpuRegisters             g_regs;
 
 constexpr uint32_t kRegSelectorMask = 0x70000000u;
 
-void GpuSetRegs(uint32_t* file, uint32_t file_size, uint32_t offset, const uint32_t* values, uint32_t count) {
-	for (uint32_t i = 0; i < count; ++i)
-		if (offset + i < file_size) file[offset + i] = values[i];
+void GpuSetRegs(uint32_t* file, uint32_t file_size, uint32_t offset, const uint32_t* values, uint32_t count,
+                bool* written = nullptr) {
+	for (uint32_t i = 0; i < count; ++i) {
+		if (offset + i >= file_size) continue;
+		file[offset + i] = values[i];
+		if (written != nullptr) written[offset + i] = true;
+	}
 }
 
 // SET_*_REG_INDIRECT: pairs of (offset, value) in memory.
-void GpuSetRegsIndirect(uint32_t* file, uint32_t file_size, const uint32_t* b) {
+void GpuSetRegsIndirect(uint32_t* file, uint32_t file_size, const uint32_t* b, bool* written = nullptr) {
 	const uint64_t addr  = (b[0] & 0xfffffffcu) | (static_cast<uint64_t>(b[1]) << 32u);
 	const uint32_t pairs = b[3] & 0x3fffu;
 	if (addr == 0 || pairs == 0) return;
@@ -1164,8 +1169,63 @@ void GpuSetRegsIndirect(uint32_t* file, uint32_t file_size, const uint32_t* b) {
 	if (kyty_cpu_read(addr, list.data(), list.size() * 4ull) != 0) return;
 	for (uint32_t i = 0; i < pairs; ++i) {
 		const uint32_t offset = list[i * 2] & ~kRegSelectorMask;
-		if (list[i * 2] != 0xffffffffu && offset < file_size) file[offset] = list[i * 2 + 1];
+		if (list[i * 2] == 0xffffffffu || offset >= file_size) continue;
+		file[offset] = list[i * 2 + 1];
+		if (written != nullptr) written[offset] = true;
 	}
+}
+
+// A context register, or KytyPS5's HardwareContext default when the program hasn't set it.
+uint32_t CxOr(uint32_t reg, uint32_t fallback) {
+	return g_regs.cx_set[reg] ? g_regs.cx[reg] : fallback;
+}
+
+// The scissor rectangle a draw ends up with, as KytyPS5's calc_final_scissor (debug.cpp):
+// screen, window and generic scissors, viewport 0's scissor when PA_SC_MODE_CNTL_0 enables it,
+// then the clip rectangles PA_SC_CLIPRECT_RULE selects. {left, top, right, bottom}.
+std::array<int32_t, 4> GpuFinalScissor() {
+	namespace P = Libs::Graphics::Pm4;
+	constexpr uint32_t kFull = (16384u << 16u) | 16384u;
+	const auto xy = [](uint32_t v, uint32_t mask) {
+		return std::array<int32_t, 2> {static_cast<int16_t>(static_cast<uint16_t>(v & mask)),
+		                               static_cast<int16_t>(static_cast<uint16_t>((v >> 16u) & mask))};
+	};
+	const uint32_t offset = CxOr(P::PA_SC_WINDOW_OFFSET, 0);
+	const auto     win    = xy(offset, 0xffffu);
+	std::array<int32_t, 4> rect {0, 0, 16384, 16384};
+	const auto intersect = [&](uint32_t tl_reg, uint32_t br_reg, uint32_t mask, bool has_offset_bit) {
+		const uint32_t tl = CxOr(tl_reg, 0), br = CxOr(br_reg, kFull);
+		const auto a = xy(tl, mask), b = xy(br, mask);
+		std::array<int32_t, 4> r {a[0], a[1], b[0], b[1]};
+		if (has_offset_bit && (tl >> 31u) == 0u) {
+			r[0] += win[0], r[2] += win[0];
+			r[1] += win[1], r[3] += win[1];
+		}
+		rect = {std::max(rect[0], r[0]), std::max(rect[1], r[1]), std::min(rect[2], r[2]), std::min(rect[3], r[3])};
+	};
+	intersect(P::PA_SC_SCREEN_SCISSOR_TL, P::PA_SC_SCREEN_SCISSOR_BR, 0xffffu, false);
+	intersect(P::PA_SC_WINDOW_SCISSOR_TL, P::PA_SC_WINDOW_SCISSOR_BR, 0x7fffu, true);
+	intersect(P::PA_SC_GENERIC_SCISSOR_TL, P::PA_SC_GENERIC_SCISSOR_BR, 0x7fffu, true);
+	if ((CxOr(P::PA_SC_MODE_CNTL_0, 2u) & 2u) != 0) // VPORT_SCISSOR_ENABLE
+		intersect(P::PA_SC_VPORT_SCISSOR_0_TL, P::PA_SC_VPORT_SCISSOR_0_BR, 0x7fffu, true);
+	const uint32_t rule = CxOr(P::PA_SC_CLIPRECT_RULE, 0xffffu) & 0xffffu;
+	if (rule == 0) {
+		rect = {0, 0, 0, 0};
+	} else if (rule != 0xffffu) {
+		// The rule is a truth table over the four clip rectangles; KytyPS5 handles the ones that
+		// mean "inside all of the rectangles in a set" (debug.cpp ScissorClipRuleToIntersectionMask).
+		for (uint32_t set = 0; set < 16; ++set) {
+			uint32_t table = 0;
+			for (uint32_t combination = 0; combination < 16; ++combination)
+				if ((combination & set) == set) table |= 1u << combination;
+			if (table != rule) continue;
+			for (uint32_t i = 0; i < 4; ++i)
+				if ((set & (1u << i)) != 0)
+					intersect(P::PA_SC_CLIPRECT_0_TL + i * 2u, P::PA_SC_CLIPRECT_0_TL + i * 2u + 1u, 0x7fffu, true);
+			break;
+		}
+	}
+	return rect;
 }
 
 void GpuRecordDraw(uint32_t vertex_count, uint64_t index_addr) {
@@ -1214,6 +1274,29 @@ void GpuRecordDraw(uint32_t vertex_count, uint64_t index_addr) {
 	d.depth_width    = (cx[P::DB_DEPTH_SIZE_XY] & 0x3fffu) + 1u;
 	d.depth_height   = ((cx[P::DB_DEPTH_SIZE_XY] >> 16u) & 0x3fffu) + 1u;
 	std::memcpy(&d.depth_clear, &cx[P::DB_DEPTH_CLEAR], 4);
+	// All eight colour targets: BASE/INFO repeat every 15 registers, BASE_EXT/ATTRIB2/ATTRIB3
+	// every one (pm4Handlers.cpp).
+	for (uint32_t i = 0; i < 8; ++i) {
+		d.mrt_base[i]    = (static_cast<uint64_t>(cx[P::CB_COLOR0_BASE + i * 15u]) << 8u) |
+		                   (static_cast<uint64_t>(cx[P::CB_COLOR0_BASE_EXT + i] & 0xffu) << 40u);
+		d.mrt_info[i]    = cx[P::CB_COLOR0_INFO + i * 15u];
+		d.mrt_width[i]   = ((cx[P::CB_COLOR0_ATTRIB2 + i] >> 14u) & 0x3fffu) + 1u;
+		d.mrt_height[i]  = (cx[P::CB_COLOR0_ATTRIB2 + i] & 0x3fffu) + 1u;
+		d.mrt_attrib3[i] = cx[P::CB_COLOR0_ATTRIB3 + i];
+		d.mrt_blend[i]   = cx[P::CB_BLEND0_CONTROL + i];
+	}
+	d.target_mask_all     = cx[P::CB_TARGET_MASK];
+	d.shader_mask         = CxOr(P::CB_SHADER_MASK, 0xffffffffu);
+	d.col_format          = cx[P::SPI_SHADER_COL_FORMAT];
+	d.stencil_info        = cx[P::DB_STENCIL_INFO];
+	d.stencil_control     = cx[P::DB_STENCIL_CONTROL];
+	d.stencil_ref_mask    = cx[P::DB_STENCILREFMASK];
+	d.stencil_ref_mask_bf = cx[P::DB_STENCILREFMASK_BF];
+	d.stencil_clear       = cx[P::DB_STENCIL_CLEAR] & 0xffu;
+	d.stencil_write_base  = (static_cast<uint64_t>(cx[P::DB_STENCIL_WRITE_BASE]) << 8u) |
+	                        (static_cast<uint64_t>(cx[P::DB_STENCIL_WRITE_BASE_HI] & 0xffu) << 40u);
+	const auto scissor = GpuFinalScissor();
+	std::copy(scissor.begin(), scissor.end(), d.scissor);
 	g_draws.push_back(d);
 }
 
@@ -1285,13 +1368,13 @@ void GpuProcess(uint64_t addr, uint32_t num_dw, int depth = 0) {
 					if (avail >= 1 && size >= 2) GpuSetRegs(g_regs.sh.data(), 0x400, b[0] & ~kRegSelectorMask, b + 1, std::min(size - 2, avail - 1));
 					break;
 				case 0x69: // SET_CONTEXT_REG
-					if (avail >= 1 && size >= 2) GpuSetRegs(g_regs.cx.data(), 0x400, b[0] & ~kRegSelectorMask, b + 1, std::min(size - 2, avail - 1));
+					if (avail >= 1 && size >= 2) GpuSetRegs(g_regs.cx.data(), 0x400, b[0] & ~kRegSelectorMask, b + 1, std::min(size - 2, avail - 1), g_regs.cx_set.data());
 					break;
 				case 0x79: case 0x7A: // SET_UCONFIG_REG(_INDEX)
 					if (avail >= 1 && size >= 2) GpuSetRegs(g_regs.uc.data(), 0x1000, b[0] & 0x0fffffffu & ~kRegSelectorMask, b + 1, std::min(size - 2, avail - 1));
 					break;
 				case 0x63: if (avail >= 4) GpuSetRegsIndirect(g_regs.sh.data(), 0x400, b); break; // SET_SH_REG_INDIRECT
-				case 0x9F: if (avail >= 4) GpuSetRegsIndirect(g_regs.cx.data(), 0x400, b); break; // SET_CONTEXT_REG_INDIRECT
+				case 0x9F: if (avail >= 4) GpuSetRegsIndirect(g_regs.cx.data(), 0x400, b, g_regs.cx_set.data()); break; // SET_CONTEXT_REG_INDIRECT
 				case 0x26: if (avail >= 2) g_regs.index_base = b[0] | (static_cast<uint64_t>(b[1]) << 32u); break; // INDEX_BASE
 				case 0x2A: if (avail >= 1) g_regs.index_type = b[0]; break; // INDEX_TYPE
 				case 0x2F: if (avail >= 1) g_regs.instances = b[0]; break; // NUM_INSTANCES

@@ -118,10 +118,12 @@ def main():
     h = SIZE / 2
     dcb += pm4(0x69, [0x10F, f32(h), f32(h), f32(-h), f32(h), f32(1.0), f32(0.0)])
     dcb += pm4(0x79, [0x242, 4])                                                        # VGT_PRIMITIVE_TYPE: tri list
-    # Output merger: CB_TARGET_MASK 0x8E (RGBA), CB_COLOR_CONTROL 0x202 (normal), and a 32-bit
+    # Output merger: CB_TARGET_MASK / CB_SHADER_MASK 0x8E/0x8F (RGBA), SPI_SHADER_COL_FORMAT
+    # 0x1C5 (MRT0 exported as 32-bit floats), CB_COLOR_CONTROL 0x202 (normal), and a 32-bit
     # float depth buffer: DB_Z_INFO 0x10, DB_Z_READ/WRITE_BASE 0x12/0x14 (HI 0x1A/0x1C),
     # DB_DEPTH_SIZE_XY 0x7, DB_DEPTH_CLEAR 0xB.
-    dcb += pm4(0x69, [0x8E, 0xF])
+    dcb += pm4(0x69, [0x8E, 0xF, 0xF])                                                  # CB_TARGET_MASK, CB_SHADER_MASK
+    dcb += pm4(0x69, [0x1C5, 9])                                                        # SPI_SHADER_COL_FORMAT: 32_ABGR
     dcb += pm4(0x69, [0x202, 1 << 4])
     dcb += pm4(0x69, [0x10, 3])
     dcb += pm4(0x69, [0x12, (zb >> 8) & 0xffffffff])

@@ -210,6 +210,10 @@ std::string ShaderKey(int stage, const std::vector<uint32_t>& code, const Shader
 		key.append(reinterpret_cast<const char*>(&pixel->input_num), sizeof(pixel->input_num));
 		key.append(reinterpret_cast<const char*>(pixel->interpolator_settings), sizeof(pixel->interpolator_settings));
 		key.append(reinterpret_cast<const char*>(&input_addr), sizeof(input_addr));
+		key.append(reinterpret_cast<const char*>(pixel->target_output_mode), sizeof(pixel->target_output_mode));
+		key.append(reinterpret_cast<const char*>(&pixel->target_shader_mask), sizeof(pixel->target_shader_mask));
+		key.append(reinterpret_cast<const char*>(&pixel->target_uint_mask), sizeof(pixel->target_uint_mask));
+		key.append(reinterpret_cast<const char*>(&pixel->target_sint_mask), sizeof(pixel->target_sint_mask));
 	}
 	return key;
 }
@@ -266,6 +270,18 @@ emscripten::val CompileShader(const emscripten::val& code_js, int stage, bool wa
 			pixel.ps_front_face     = (in & 0x1000u) != 0;
 			pixel.ps_ancillary      = (in & 0x2000u) != 0;
 			pixel.ps_no_perspective = (in & 0x20u) != 0;
+			// Colour exports (shader.cpp): CB_SHADER_MASK picks which target each MRT export
+			// lands in, SPI_SHADER_COL_FORMAT how it is packed, and integer targets take integer
+			// outputs (pipelineCache.cpp's target_uint_mask / target_sint_mask, by export).
+			const auto u32_or = [&](const char* name, uint32_t fallback) {
+				return pixel_js[name].isUndefined() ? fallback : pixel_js[name].as<uint32_t>();
+			};
+			pixel.target_shader_mask = u32_or("shaderMask", UINT32_MAX);
+			const uint32_t col_format = u32_or("colFormat", 0);
+			for (uint32_t i = 0; i < 8; ++i)
+				pixel.target_output_mode[i] = static_cast<uint8_t>((col_format >> (i * 4u)) & 0xfu);
+			pixel.target_uint_mask = static_cast<uint8_t>(u32_or("uintMask", 0));
+			pixel.target_sint_mask = static_cast<uint8_t>(u32_or("sintMask", 0));
 		}
 		// Compute: as KytyPS5's ShaderGetStaticInputInfoCS, from COMPUTE_NUM_THREAD_* and
 		// COMPUTE_PGM_RSRC2 ({ threads: [x, y, z], rsrc2, waveSize }).

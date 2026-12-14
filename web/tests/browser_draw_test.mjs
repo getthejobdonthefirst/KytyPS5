@@ -67,8 +67,29 @@ try {
 	const computeLog = await page.evaluate(() => document.getElementById('log').textContent);
 	assert.match(computeLog, /exited with code 105/, 'the fence waited for the GPU results');
 	assert.deepStrictEqual(compute.out, Array.from({ length: 64 }, (_, i) => i + 100), 'compute results in guest memory');
-	assert.deepStrictEqual(errors, []);
 	console.log(`OK: compute dispatch wrote 64 values back to guest memory (${compute.stats.writebacks} write-back) before its fence signalled`);
+
+	// Scissor, stencil and two colour targets: both targets are coloured only on the left half
+	// of the triangle (x < 32), the right half being cut by the scissor, then the stencil test.
+	await page.selectOption('#program', 'raster_test.elf');
+	await page.waitForFunction(() => /Loaded raster_test[\s\S]*(exited|Error|crashed)/.test(document.getElementById('log').textContent), null, { timeout: 30000 });
+	await page.waitForTimeout(300);
+	const raster = await page.evaluate(async () => {
+		const g = window.kytyGpu;
+		const read = async (address) => {
+			const { width, data } = await g.readTarget(g.targets.get(address));
+			const at = (x, y) => [...data.slice((y * width + x) * 4, (y * width + x) * 4 + 4)];
+			return { left: at(28, 40), right: at(36, 40) };
+		};
+		const rt = 0x800000000 + 0x2000;
+		return { errors: [...g.drawErrors], drawn: g.stats.drawn, rt0: await read(rt + 0x1000), rt1: await read(rt + 0x5000) };
+	});
+	assert.deepStrictEqual(raster.errors, [], 'no draw was skipped');
+	assert.strictEqual(raster.drawn, 2);
+	assert.deepStrictEqual(raster.rt0, { left: [255, 0, 0, 255], right: [0, 0, 0, 255] }, 'target 0: scissor then stencil');
+	assert.deepStrictEqual(raster.rt1, { left: [0, 255, 0, 255], right: [0, 0, 0, 255] }, 'target 1 written by MRT1');
+	assert.deepStrictEqual(errors, []);
+	console.log('OK: scissor, stencil and a second colour target');
 } finally {
 	await browser.close();
 	server.close();

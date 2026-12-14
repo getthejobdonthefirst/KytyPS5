@@ -866,6 +866,28 @@ emscripten::val TakeDraws() {
 		o.set("depthWidth", d.depth_width);
 		o.set("depthHeight", d.depth_height);
 		o.set("depthClear", d.depth_clear);
+		auto targets = emscripten::val::array();
+		for (int i = 0; i < 8; ++i) {
+			auto t = emscripten::val::object();
+			t.set("base", static_cast<double>(d.mrt_base[i]));
+			t.set("width", d.mrt_width[i]);
+			t.set("height", d.mrt_height[i]);
+			t.set("info", d.mrt_info[i]);
+			t.set("attrib3", d.mrt_attrib3[i]);
+			t.set("blend", d.mrt_blend[i]);
+			targets.call<void>("push", t);
+		}
+		o.set("targets", targets);
+		o.set("targetMaskAll", d.target_mask_all);
+		o.set("shaderMask", d.shader_mask);
+		o.set("colFormat", d.col_format);
+		o.set("stencilInfo", d.stencil_info);
+		o.set("stencilControl", d.stencil_control);
+		o.set("stencilRefMask", d.stencil_ref_mask);
+		o.set("stencilRefMaskBf", d.stencil_ref_mask_bf);
+		o.set("stencilClear", d.stencil_clear);
+		o.set("stencilWriteBase", static_cast<double>(d.stencil_write_base));
+		o.set("scissor", emscripten::val(emscripten::typed_memory_view(4, d.scissor)).call<emscripten::val>("slice"));
 		out.call<void>("push", o);
 	}
 	return out;
