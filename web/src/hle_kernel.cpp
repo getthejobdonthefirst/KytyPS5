@@ -115,6 +115,10 @@ uint64_t NewObject(uint64_t size = 64) {
 	return addr;
 }
 
+uint64_t Align(uint64_t v, uint64_t a) {
+	return (v + a - 1) & ~(a - 1);
+}
+
 uint64_t NowNs() {
 	return static_cast<uint64_t>((emscripten_get_now() - g_start_ms) * 1e6);
 }
@@ -162,22 +166,13 @@ Action PosixGettimeofday(const uint64_t* a, uint64_t* r) {
 	*r = WriteTimeval(a[0]) ? 0 : static_cast<uint64_t>(-1);
 	return Action::Return;
 }
-// The browser can't block the guest thread, so sleeps return at once.
-Action Sleep(const uint64_t* /*a*/, uint64_t* r) {
-	*r = 0;
-	return Action::Return;
-}
-
 // --- errno, TLS, process (src/libs/libKernel.cpp) ---
 
 Action GetErrorAddr(const uint64_t* /*a*/, uint64_t* r) { // __error
 	*r = kErrnoAddr;
 	return Action::Return;
 }
-Action TlsGetAddr(const uint64_t* a, uint64_t* r) { // __tls_get_addr({module, offset})
-	*r = g_ctx.tls_block + Read64(a[0] + 8);
-	return Action::Return;
-}
+Action TlsGetAddr(const uint64_t* a, uint64_t* r); // defined with the threads below
 Action GetProcParam(const uint64_t* /*a*/, uint64_t* r) {
 	*r = g_ctx.proc_param;
 	return Action::Return;
@@ -200,14 +195,6 @@ Action ReturnZero(const uint64_t* /*a*/, uint64_t* r) {
 
 // --- Threads, one guest thread only (src/kernel/pthread.cpp) ---
 
-Action PthreadSelf(const uint64_t* /*a*/, uint64_t* r) {
-	*r = kSelfAddr;
-	return Action::Return;
-}
-Action PthreadGetthreadid(const uint64_t* /*a*/, uint64_t* r) {
-	*r = 1;
-	return Action::Return;
-}
 // Mutexes, attributes and condition variables: an opaque handle is written where the guest
 // expects one, and with one thread lock/unlock always succeed.
 Action NewHandle(const uint64_t* a, uint64_t* r) {
@@ -241,11 +228,345 @@ Action PthreadSetspecific(const uint64_t* a, uint64_t* r) {
 	return Action::Return;
 }
 
+// --- Threads (src/kernel/pthread.cpp) ---
+//
+// Guest threads take turns on the one emulated CPU. Each has its own registers, stack and static
+// TLS block. A call that has to wait (a contended mutex, a condition variable, a join) returns
+// Action::Block: the loader puts the thread back on the trap stub, so the call runs again when the
+// thread next gets the CPU, and switches to another thread. Sleeps make a thread wait until the
+// time has passed.
+
+constexpr uint64_t kStacks       = 0x0000000c00000000ull; // thread stacks, then their TLS blocks
+constexpr uint64_t kStackSize    = 0x400000;              // 4 MiB unless the attribute says more
+constexpr uint64_t kErrBusy      = 0x80020010u;
+constexpr uint64_t kErrSrch      = 0x80020003u;
+constexpr uint64_t kErrTimedout  = 0x8002003Cu;
+
+struct Thread {
+	uint64_t       handle = 0; // the guest's pthread_t
+	KytyCpuContext ctx {};
+	bool           started  = true;
+	bool           finished = false;
+	bool           blocked  = false; // last call blocked (for the stats)
+	double         wake_ms  = 0;     // sleeping until this time
+	uint64_t       tls_block = 0;
+	uint64_t       retval    = 0;
+	// Condition variable wait in progress.
+	uint64_t cond = 0, cond_mutex = 0, cond_count = 0;
+	bool     cond_signaled = false;
+	double   cond_deadline = 0;
+	std::string name;
+};
+std::vector<Thread> g_threads;
+size_t              g_cur        = 0;
+uint64_t            g_next_stack = kStacks;
+
+double NowMs() {
+	return emscripten_get_now();
+}
+
+Thread& Cur() {
+	return g_threads[g_cur];
+}
+
+bool Runnable(const Thread& t, double now) {
+	return !t.finished && t.wake_ms <= now;
+}
+
+void SwitchTo(size_t i) {
+	if (i == g_cur) {
+		return;
+	}
+	kyty_cpu_save(&Cur().ctx);
+	g_cur = i;
+	kyty_cpu_load(&Cur().ctx);
+}
+
+// Next runnable thread after the current one (round robin), or the current one, or -1.
+int64_t PickNext(bool include_current) {
+	const double now = NowMs();
+	for (size_t k = 1; k <= g_threads.size(); k++) {
+		const size_t i = (g_cur + k) % g_threads.size();
+		if ((i != g_cur || include_current) && Runnable(g_threads[i], now)) {
+			return static_cast<int64_t>(i);
+		}
+	}
+	return -1;
+}
+
+// Objects the guest refers to through a pointer-sized handle (mutexes, conds, attrs). A handle
+// that is 0 or not one of ours (a static initializer) is replaced by a fresh object.
+uint64_t ObjectAt(uint64_t ptr) {
+	if (ptr == 0) {
+		return 0;
+	}
+	uint64_t h = Read64(ptr);
+	if (h < kObjects || h >= kObjects + kObjectsSize) {
+		h = NewObject();
+		Write64(ptr, h);
+	}
+	return h;
+}
+
+// Mutex object: +0 owner (thread index + 1), +8 lock count.
+bool TryLock(uint64_t m, uint64_t count = 1) {
+	const uint64_t owner = Read64(m);
+	if (owner != 0 && owner != g_cur + 1) {
+		return false;
+	}
+	Write64(m, g_cur + 1);
+	Write64(m + 8, owner == 0 ? count : Read64(m + 8) + count);
+	return true;
+}
+uint64_t Unlock(uint64_t m) { // returns the count it held
+	if (Read64(m) != g_cur + 1) {
+		return 0;
+	}
+	const uint64_t count = Read64(m + 8);
+	if (count <= 1) {
+		Write64(m, 0);
+		Write64(m + 8, 0);
+	} else {
+		Write64(m + 8, count - 1);
+	}
+	return count;
+}
+
+Action MutexInit(const uint64_t* a, uint64_t* r) {
+	const uint64_t h = NewObject();
+	*r = h != 0 && Write64(a[0], h) ? kOk : kErrNomem;
+	return Action::Return;
+}
+Action MutexLock(const uint64_t* a, uint64_t* r) {
+	const uint64_t m = ObjectAt(a[0]);
+	if (m == 0) {
+		*r = kErrInval;
+		return Action::Return;
+	}
+	if (!TryLock(m)) {
+		return Action::Block;
+	}
+	*r = 0;
+	return Action::Return;
+}
+Action MutexTrylock(const uint64_t* a, uint64_t* r) {
+	const uint64_t m = ObjectAt(a[0]);
+	*r = m == 0 ? kErrInval : TryLock(m) ? 0 : kErrBusy;
+	return Action::Return;
+}
+Action PosixMutexTrylock(const uint64_t* a, uint64_t* r) {
+	const uint64_t m = ObjectAt(a[0]);
+	*r = m == 0 ? 22 : TryLock(m) ? 0 : 16; // EINVAL, EBUSY
+	return Action::Return;
+}
+Action MutexUnlock(const uint64_t* a, uint64_t* r) {
+	const uint64_t m = ObjectAt(a[0]);
+	if (m != 0) {
+		Unlock(m);
+	}
+	*r = 0;
+	return Action::Return;
+}
+
+Action CondInit(const uint64_t* a, uint64_t* r) {
+	const uint64_t h = NewObject();
+	*r = h != 0 && Write64(a[0], h) ? kOk : kErrNomem;
+	return Action::Return;
+}
+// (cond, mutex[, timeout in microseconds])
+Action CondWaitImpl(const uint64_t* a, double timeout_ms, uint64_t* r) {
+	Thread& t = Cur();
+	const uint64_t c = ObjectAt(a[0]);
+	const uint64_t m = ObjectAt(a[1]);
+	if (t.cond == 0) {
+		t.cond          = c;
+		t.cond_mutex    = m;
+		t.cond_count    = Unlock(m);
+		t.cond_signaled = false;
+		t.cond_deadline = timeout_ms >= 0 ? NowMs() + timeout_ms : 0;
+		return Action::Block;
+	}
+	const bool timed_out = t.cond_deadline != 0 && NowMs() >= t.cond_deadline;
+	if (!t.cond_signaled && !timed_out) {
+		return Action::Block;
+	}
+	if (!TryLock(m, t.cond_count == 0 ? 1 : t.cond_count)) {
+		return Action::Block;
+	}
+	*r     = t.cond_signaled ? 0 : kErrTimedout;
+	t.cond = 0;
+	return Action::Return;
+}
+Action CondWait(const uint64_t* a, uint64_t* r) {
+	return CondWaitImpl(a, -1, r);
+}
+Action CondTimedwait(const uint64_t* a, uint64_t* r) {
+	return CondWaitImpl(a, static_cast<double>(a[2]) / 1000.0, r);
+}
+Action CondSignalImpl(const uint64_t* a, bool all, uint64_t* r) {
+	const uint64_t c = ObjectAt(a[0]);
+	for (auto& t: g_threads) {
+		if (t.cond == c && !t.cond_signaled) {
+			t.cond_signaled = true;
+			if (!all) {
+				break;
+			}
+		}
+	}
+	*r = 0;
+	return Action::Return;
+}
+Action CondSignal(const uint64_t* a, uint64_t* r) {
+	return CondSignalImpl(a, false, r);
+}
+Action CondBroadcast(const uint64_t* a, uint64_t* r) {
+	return CondSignalImpl(a, true, r);
+}
+
+// Thread attributes: +0 stack size.
+Action AttrInit(const uint64_t* a, uint64_t* r) {
+	const uint64_t h = NewObject();
+	*r = h != 0 && Write64(a[0], h) && Write64(h, kStackSize) ? kOk : kErrNomem;
+	return Action::Return;
+}
+Action AttrSetstacksize(const uint64_t* a, uint64_t* r) {
+	const uint64_t h = ObjectAt(a[0]);
+	*r = h != 0 && Write64(h, a[1]) ? kOk : kErrInval;
+	return Action::Return;
+}
+Action AttrGetstacksize(const uint64_t* a, uint64_t* r) {
+	const uint64_t h = ObjectAt(a[0]);
+	*r = h != 0 && Write64(a[1], Read64(h)) ? kOk : kErrInval;
+	return Action::Return;
+}
+
+// A static TLS block plus TCB for a new thread, initialized from the main program's TLS image
+// (variant II, like CreateThreadTls).
+uint64_t NewTls(uint64_t* tcb_out) {
+	const uint64_t image = g_ctx.tls_size;
+	const uint64_t size  = Align(image + 0x100, 0x1000);
+	const uint64_t base  = g_next_stack;
+	g_next_stack += size;
+	kyty_cpu_map(base, size, KYTY_CPU_PROT_READ | KYTY_CPU_PROT_WRITE);
+	const uint64_t tcb   = base + ((size - 0x100) & ~0xfull);
+	const uint64_t block = tcb - image;
+	if (g_ctx.tls_init_size != 0) {
+		std::vector<uint8_t> init(g_ctx.tls_init_size);
+		kyty_cpu_read(g_ctx.tls_image, init.data(), init.size());
+		kyty_cpu_write(block, init.data(), init.size());
+	}
+	Write64(tcb, tcb);
+	*tcb_out = tcb;
+	return block;
+}
+
+// scePthreadCreate(ScePthread* out, const attr*, entry, arg, name)
+Action PthreadCreateImpl(uint64_t out, uint64_t attr, uint64_t entry, uint64_t arg, uint64_t name,
+                         uint64_t* r) {
+	uint64_t stack = kStackSize;
+	if (attr != 0) {
+		const uint64_t h = Read64(attr);
+		if (h >= kObjects && h < kObjects + kObjectsSize && Read64(h) > stack) {
+			stack = Align(Read64(h), 0x10000);
+		}
+	}
+	Thread t;
+	t.handle = NewObject();
+	if (t.handle == 0) {
+		*r = kErrNomem;
+		return Action::Return;
+	}
+	Write64(t.handle, t.handle);
+	t.name = ReadString(name, 64);
+
+	const uint64_t stack_base = g_next_stack;
+	g_next_stack += stack + 0x10000; // guard gap
+	kyty_cpu_map(stack_base, stack, KYTY_CPU_PROT_READ | KYTY_CPU_PROT_WRITE);
+	uint64_t tcb = 0;
+	t.tls_block  = NewTls(&tcb);
+
+	kyty_cpu_save(&t.ctx); // flags and mxcsr from the creating thread
+	std::memset(t.ctx.gpr, 0, sizeof(t.ctx.gpr));
+	std::memset(t.ctx.xmm, 0, sizeof(t.ctx.xmm));
+	const uint64_t sp = stack_base + stack - 64 - 8; // rsp + 8 aligned, as after a call
+	Write64(sp, g_ctx.thread_exit_stub);
+	t.ctx.gpr[4]  = sp;  // rsp
+	t.ctx.gpr[7]  = arg; // rdi
+	t.ctx.ip      = entry;
+	t.ctx.fs_base = tcb;
+
+	Write64(out, t.handle);
+	g_threads.push_back(t);
+	*r = kOk;
+	return Action::Return;
+}
+Action PthreadCreate(const uint64_t* a, uint64_t* r) {
+	return PthreadCreateImpl(a[0], a[1], a[2], a[3], a[4], r);
+}
+Action PosixPthreadCreateName(const uint64_t* a, uint64_t* r) { // pthread_create_name_np
+	return PthreadCreateImpl(a[0], a[1], a[2], a[3], a[4], r);
+}
+Thread* FindThread(uint64_t handle) {
+	for (auto& t: g_threads) {
+		if (t.handle == handle) {
+			return &t;
+		}
+	}
+	return nullptr;
+}
+Action PthreadJoin(const uint64_t* a, uint64_t* r) {
+	Thread* t = FindThread(a[0]);
+	if (t == nullptr) {
+		*r = kErrSrch;
+		return Action::Return;
+	}
+	if (!t->finished) {
+		return Action::Block;
+	}
+	if (a[1] != 0) {
+		Write64(a[1], t->retval);
+	}
+	*r = kOk;
+	return Action::Return;
+}
+Action PthreadExit(const uint64_t* a, uint64_t* /*r*/) {
+	Cur().finished = true;
+	Cur().retval   = a[0];
+	return Action::Jumped; // the loader switches to another thread
+}
+Action PthreadSelf(const uint64_t* /*a*/, uint64_t* r) {
+	*r = Cur().handle;
+	return Action::Return;
+}
+Action PthreadGetthreadid(const uint64_t* /*a*/, uint64_t* r) {
+	*r = g_cur + 1;
+	return Action::Return;
+}
+Action Yield(const uint64_t* /*a*/, uint64_t* r) {
+	*r = 0;
+	return Action::Yield;
+}
+Action SleepUs(uint64_t us, uint64_t* r) {
+	*r = 0;
+	Cur().wake_ms = NowMs() + static_cast<double>(us) / 1000.0;
+	return Action::Yield;
+}
+Action KernelUsleep(const uint64_t* a, uint64_t* r) {
+	return SleepUs(a[0], r);
+}
+Action KernelSleep(const uint64_t* a, uint64_t* r) { // seconds
+	return SleepUs(a[0] * 1000000, r);
+}
+Action Nanosleep(const uint64_t* a, uint64_t* r) { // (const timespec*, timespec* rem)
+	return SleepUs(Read64(a[0]) * 1000000 + Read64(a[0] + 8) / 1000, r);
+}
+Action TlsGetAddr(const uint64_t* a, uint64_t* r) { // __tls_get_addr({module, offset})
+	*r = Cur().tls_block + Read64(a[0] + 8);
+	return Action::Return;
+}
+
 // --- Memory (src/kernel/memory.cpp) ---
 
-uint64_t Align(uint64_t v, uint64_t a) {
-	return (v + a - 1) & ~(a - 1);
-}
 
 // Maps `len` bytes of fresh zeroed memory and stores the address at `addr_in_out`. With
 // MAP_FIXED (0x10) the address the guest passed in is used.
@@ -539,10 +860,10 @@ const std::map<std::string, Handler>& Table() {
 	    {"lLMT9vJAck0", PosixClockGettime},        // clock_gettime
 	    {"ejekcaNQNq0", KernelGettimeofday},       // sceKernelGettimeofday
 	    {"n88vx3C5nW8", PosixGettimeofday},        // gettimeofday
-	    {"1jfXLRVzisc", Sleep},                    // sceKernelUsleep
-	    {"-ZR+hG7aDHw", Sleep},                    // sceKernelSleep
-	    {"QvsZxomvUHs", Sleep},                    // sceKernelNanosleep
-	    {"NhpspxdjEKU", Sleep},                    // nanosleep
+	    {"1jfXLRVzisc", KernelUsleep},                    // sceKernelUsleep
+	    {"-ZR+hG7aDHw", KernelSleep},                    // sceKernelSleep
+	    {"QvsZxomvUHs", Nanosleep},                    // sceKernelNanosleep
+	    {"NhpspxdjEKU", Nanosleep},                    // nanosleep
 	    // errno, TLS, process
 	    {"9BcDykPmo1I", GetErrorAddr},             // __error
 	    {"vNe1w4diLCs", TlsGetAddr},               // __tls_get_addr
@@ -555,37 +876,61 @@ const std::map<std::string, Handler>& Table() {
 	    // threads
 	    {"aI+OeCz8xrQ", PthreadSelf},              // scePthreadSelf
 	    {"EI-5-jlq2dE", PthreadGetthreadid},       // scePthreadGetthreadid
-	    {"cmo1RIYva9o", NewHandle},                // scePthreadMutexInit
-	    {"9UK1vLZQft4", ReturnZero},               // scePthreadMutexLock
-	    {"tn3VlD0hG60", ReturnZero},               // scePthreadMutexUnlock
-	    {"upoVrzMHFeE", ReturnZero},               // scePthreadMutexTrylock
+	    {"cmo1RIYva9o", MutexInit},                // scePthreadMutexInit
+	    {"9UK1vLZQft4", MutexLock},                // scePthreadMutexLock
+	    {"tn3VlD0hG60", MutexUnlock},              // scePthreadMutexUnlock
+	    {"upoVrzMHFeE", MutexTrylock},              // scePthreadMutexTrylock
 	    {"2Of0f+3mhhE", ReturnZero},               // scePthreadMutexDestroy
 	    {"F8bUHwAG284", NewHandle},                // scePthreadMutexattrInit
 	    {"iMp8QpE+XO4", ReturnZero},               // scePthreadMutexattrSettype
 	    {"1FGvU0i9saQ", ReturnZero},               // scePthreadMutexattrSetprotocol
 	    {"smWEktiyyG0", ReturnZero},               // scePthreadMutexattrDestroy
-	    {"7H0iTOciTLo", ReturnZero},               // pthread_mutex_lock
-	    {"2Z+PpY6CaJg", ReturnZero},               // pthread_mutex_unlock
-	    {"2Tb92quprl0", NewHandle},                // scePthreadCondInit
+	    {"7H0iTOciTLo", MutexLock},                // pthread_mutex_lock
+	    {"2Z+PpY6CaJg", MutexUnlock},              // pthread_mutex_unlock
+	    {"2Tb92quprl0", CondInit},                 // scePthreadCondInit
 	    {"m5-2bsNfv7s", NewHandle},                // scePthreadCondattrInit
 	    {"waPcxYiR3WA", ReturnZero},               // scePthreadCondattrDestroy
-	    {"kDh-NfxgMtE", ReturnZero},               // scePthreadCondSignal
-	    {"JGgj7Uvrl+A", ReturnZero},               // scePthreadCondBroadcast
+	    {"kDh-NfxgMtE", CondSignal},               // scePthreadCondSignal
+	    {"JGgj7Uvrl+A", CondBroadcast},              // scePthreadCondBroadcast
 	    {"g+PZd2hiacg", ReturnZero},               // scePthreadCondDestroy
-	    {"6ULAa0fq4jA", NewHandle},                // scePthreadRwlockInit
-	    {"Ox9i0c7L5w0", ReturnZero},               // scePthreadRwlockRdlock
-	    {"mqdNorrB+gI", ReturnZero},               // scePthreadRwlockWrlock
-	    {"+L98PIbGttk", ReturnZero},               // scePthreadRwlockUnlock
-	    {"nsYoNRywwNg", NewHandle},                // scePthreadAttrInit
+	    {"6ULAa0fq4jA", MutexInit},                // scePthreadRwlockInit
+	    {"Ox9i0c7L5w0", MutexLock},                // scePthreadRwlockRdlock
+	    {"mqdNorrB+gI", MutexLock},                // scePthreadRwlockWrlock
+	    {"+L98PIbGttk", MutexUnlock},              // scePthreadRwlockUnlock
+	    {"nsYoNRywwNg", AttrInit},                 // scePthreadAttrInit
 	    {"62KCwEMmzcM", ReturnZero},               // scePthreadAttrDestroy
-	    {"UTXzJbWhhTE", ReturnZero},               // scePthreadAttrSetstacksize
+	    {"UTXzJbWhhTE", AttrSetstacksize},              // scePthreadAttrSetstacksize
 	    {"-Wreprtu0Qs", ReturnZero},               // scePthreadAttrSetdetachstate
 	    {"14bOACANTBo", PthreadOnce},              // scePthreadOnce
 	    {"Z4QosVuAsA0", PthreadOnce},              // pthread_once
 	    {"geDaqgH9lTg", PthreadKeyCreate},         // scePthreadKeyCreate
 	    {"eoht7mQOCmo", PthreadGetspecific},       // scePthreadGetspecific
 	    {"+BzXYkqYeLE", PthreadSetspecific},       // scePthreadSetspecific
-	    {"T72hz6ffq08", ReturnZero},               // scePthreadYield
+	    {"T72hz6ffq08", Yield},                    // scePthreadYield
+	    {"WKAXJ4XBPQ4", CondWait},                 // scePthreadCondWait
+	    {"BmMjYxmew1w", CondTimedwait},            // scePthreadCondTimedwait
+	    {"Op8TBGY5KHg", CondWait},                 // pthread_cond_wait
+	    {"2MOy+rUfuhQ", CondSignal},               // pthread_cond_signal
+	    {"mkx2fVhNMsg", CondBroadcast},            // pthread_cond_broadcast
+	    {"IafI2PxcPnQ", MutexLock},                // scePthreadMutexTimedlock
+	    {"Io9+nTKXZtA", MutexLock},                // pthread_mutex_timedlock
+	    {"-fA+7ZlGDQs", AttrGetstacksize},         // scePthreadAttrGetstacksize
+	    {"2Q0z6rnBrTE", AttrSetstacksize},         // pthread_attr_setstacksize
+	    {"6UgtwV+0zb4", PthreadCreate},            // scePthreadCreate
+	    {"Jmi+9w9u0E4", PosixPthreadCreateName},   // pthread_create_name_np
+	    {"onNY9Byn-W8", PthreadJoin},              // scePthreadJoin
+	    {"4qGrR6eoP9Y", ReturnZero},               // scePthreadDetach
+	    {"3kg7rT0NQIs", PthreadExit},              // scePthreadExit
+	    {"EotR8a3ASf4", PthreadSelf},              // pthread_self
+	    {"B5GmVDKwpn0", Yield},                    // pthread_yield
+	    {"GBUY7ywdULE", ReturnZero},               // scePthreadRename
+	    {"bt3CTBKmGyI", ReturnZero},               // scePthreadSetaffinity
+	    {"W0Hpm2X0uPE", ReturnZero},               // scePthreadSetprio
+	    {"3qxgM4ezETA", ReturnZero},               // scePthreadAttrSetaffinity
+	    {"DzES9hQF4f4", ReturnZero},               // scePthreadAttrSetschedparam
+	    {"eXbUSpEaTsA", ReturnZero},               // scePthreadAttrSetinheritsched
+	    {"4+h9EzwKF4I", ReturnZero},               // scePthreadAttrSetschedpolicy
+	    {"El+cQ20DynU", ReturnZero},               // scePthreadAttrSetguardsize
 	    // memory
 	    {"pO96TwzOm5E", GetDirectMemorySize},      // sceKernelGetDirectMemorySize
 	    {"rTXw65xmLIA", AllocateDirectMemory},     // sceKernelAllocateDirectMemory
@@ -640,6 +985,14 @@ void Reset(const Context& ctx) {
 	g_pending = {};
 	g_next_fd = 3;
 
+	g_threads.clear();
+	g_threads.emplace_back();
+	g_threads[0].handle    = kSelfAddr;
+	g_threads[0].tls_block = ctx.tls_block;
+	g_threads[0].name      = "main";
+	g_cur                  = 0;
+	g_next_stack           = kStacks;
+
 	kyty_cpu_map(kObjects, kObjectsSize, KYTY_CPU_PROT_READ | KYTY_CPU_PROT_WRITE);
 	const uint64_t self = kSelfAddr;
 	Write64(kSelfAddr, self);
@@ -652,6 +1005,54 @@ void Reset(const Context& ctx) {
 	};
 	kyty_cpu_map(kCode, 0x1000, KYTY_CPU_PROT_READ | KYTY_CPU_PROT_EXEC);
 	kyty_cpu_write(kCallVoidAndReturn0, kTrampoline, sizeof(kTrampoline));
+}
+
+bool EnsureRunnable() {
+	const int64_t next = PickNext(true);
+	if (next < 0) {
+		return false;
+	}
+	if (!Runnable(Cur(), NowMs())) {
+		SwitchTo(static_cast<size_t>(next));
+	}
+	return true;
+}
+
+void Rotate() {
+	const int64_t next = PickNext(false);
+	if (next >= 0) {
+		SwitchTo(static_cast<size_t>(next));
+	}
+}
+
+void ExitCurrentThread(uint64_t retval) {
+	Cur().finished = true;
+	Cur().retval   = retval;
+}
+
+bool CurrentIsMain() {
+	return g_cur == 0;
+}
+
+void MarkBlocked(bool blocked) {
+	Cur().blocked = blocked;
+}
+
+ThreadStats GetThreadStats() {
+	ThreadStats st;
+	const double now = NowMs();
+	for (const auto& t: g_threads) {
+		if (t.finished) {
+			st.finished++;
+		} else if (t.wake_ms > now) {
+			st.sleeping++;
+		} else if (t.blocked || t.cond != 0) {
+			st.blocked++;
+		} else {
+			st.running++;
+		}
+	}
+	return st;
 }
 
 void AddLazyFile(const std::string& path, uint64_t size) {

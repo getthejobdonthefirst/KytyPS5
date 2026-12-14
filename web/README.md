@@ -192,9 +192,8 @@ exit handler in `rsi`.
 `src/hle_kernel.cpp` implements about 75 libkernel functions behind the import traps, following
 KytyPS5's versions in `src/libs/libKernel.cpp` and `src/kernel/` but reading and writing guest
 memory through `kyty_cpu_read`/`kyty_cpu_write`. They cover time (process time, TSC,
-`clock_gettime`, `gettimeofday`; sleeps return at once), `__error`, `__tls_get_addr`, the procparam,
-`exit`, threads for a single guest thread (mutexes, condition variables and rwlocks always succeed,
-`pthread_once`, thread keys), flexible and direct memory (fresh zeroed mappings; Blink only backs
+`clock_gettime`, `gettimeofday`), `__error`, `__tls_get_addr`, the procparam, `exit`, threads (below),
+`pthread_once`, thread keys, flexible and direct memory (fresh zeroed mappings; Blink only backs
 pages that are touched) and files (`sceKernelOpen`/`Read`/`Write`/`Lseek`/`Stat`/`Fstat` on the
 in-browser file system, with `/app0` as the game folder and other mount points under `/ps5`).
 Writes to stdout and stderr show up in `run.html`'s log.
@@ -204,7 +203,17 @@ gives a file handle without touching the data; a read on it returns status 3 (`I
 `runGuest` with the guest still inside the call. `run.html` then reads that slice of the file with
 `File.slice()`, copies it in through `ioBuffer(n)` and calls `completeRead(n)`, which finishes the
 guest's call, and the run loop carries on. Imports without a handler still stop the
-program and are reported. Creating threads isn't supported.
+program and are reported.
+
+**Threads.** Guest threads take turns on the one emulated CPU, 200,000 instructions at a time.
+`scePthreadCreate` gives each thread its own registers (`kyty_cpu_save`/`kyty_cpu_load`), a stack
+(4 MiB, or the attribute's size) and its own copy of the static TLS block with `fs` pointing at its
+TCB. Mutexes (recursive), rwlocks (as mutexes), condition variables, join, exit, yield and sleeps
+are real: a call that has to wait returns `Action::Block`, the loader puts the thread back on the
+trap stub so the call runs again when the thread next gets the CPU, and another thread runs.
+Sleeping threads wake on the clock. When every thread is waiting or asleep, `runGuest` returns and
+the page tries again on the next frame. There is no parallelism: one browser core runs every
+thread.
 
 At build time `tools/gen_nid_table.py` scans KytyPS5's `src/libs` for `LIB_NAME`/`LIB_FUNC` and
 writes `kyty_nids.json`, which maps the 1,765 NIDs KytyPS5 implements to their library and C++
@@ -227,7 +236,12 @@ the file in memory and once read on demand.
 node web/tests/import_test.mjs
 python3 web/guest/make_link_test.py /tmp/linktest && node web/tests/link_test.mjs /tmp/linktest
 python3 web/guest/make_hle_test.py /tmp/hletest && node web/tests/hle_test.mjs /tmp/hletest
+python3 web/guest/make_thread_test.py /tmp/threadtest && node web/tests/thread_test.mjs /tmp/threadtest
 ```
+
+`guest/make_thread_test.py` starts two threads that increment a shared counter under a mutex,
+yielding inside the critical section so a broken mutex would lose updates, then signal a condition
+variable and get joined.
 
 ## Why games don't run in the browser
 
@@ -252,8 +266,8 @@ it on the host CPU. Running that in a browser needs:
    guest and host addresses are the same, and here guest memory lives in Blink's page table. Each
    library function needs a version that copies its arguments in and out of guest memory, the
    way `src/hle_kernel.cpp` does. Directory listing (`getdents`) isn't implemented yet. Games also load
-   more modules from `sce_module` at run time through `sceKernelLoadStartModule`, and use several
-   threads.
+   more modules from `sce_module` at run time through `sceKernelLoadStartModule`, and their threads
+   all share one core here.
 
 Possible next steps, in rough order of effort: chain translated blocks directly instead of
 returning to the run loop, keep hot registers in WebAssembly locals within a block, translate AVX,

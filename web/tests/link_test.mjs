@@ -8,6 +8,13 @@ import fs from 'fs';
 import path from 'path';
 import assert from 'assert';
 const here = new URL('.', import.meta.url).pathname;
+// Runs until the guest stops for something other than its budget (sleeping threads give back
+// the CPU with status 0, as when every thread waits for a frame).
+function runUntilCall(m) {
+  let status;
+  do status = m.runGuest(1e6); while (status === 0);
+  return status;
+}
 const dir = process.argv[2] || '/tmp/linktest';
 const { default: factory } = await import(process.env.KYTY_WEB_JS || here + '../../_Build/web/kyty_web.js');
 const m = await factory();
@@ -22,7 +29,7 @@ assert.strictEqual(r.resolvedImports, 1);
 assert.strictEqual(r.imports, 1);
 
 assert.deepStrictEqual(m.importInfo(0), ['1jfXLRVzisc', 'libkernel', 'libkernel', true]);
-assert.strictEqual(m.runGuest(1e6), 1);
+assert.strictEqual(runUntilCall(m), 1);
 assert.strictEqual(m.hleIndex(), 4, 'sceKernelUsleep is served by the web HLE, then the program exits');
 assert.strictEqual(m.hleCalls(), 1);
 const s = m.guestState().map(BigInt);

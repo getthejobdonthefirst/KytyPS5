@@ -38,9 +38,22 @@ void kyty_cpu_set_stubs(uint64_t base, uint64_t stride, uint32_t count);
 void     kyty_cpu_set_ip(uint64_t ip);
 uint64_t kyty_cpu_get_ip(void);
 uint64_t kyty_cpu_get_sp(void);
+uint64_t kyty_cpu_get_rax(void);
 void     kyty_cpu_set_sp(uint64_t sp);
 
 // System V argument registers (index 0..5 = rdi, rsi, rdx, rcx, r8, r9).
+// The per-thread part of the CPU state, for switching between guest threads.
+typedef struct KytyCpuContext {
+	uint64_t gpr[16];
+	uint64_t ip;
+	uint64_t flags;
+	uint64_t fs_base;
+	uint8_t  xmm[16][16];
+	uint32_t mxcsr;
+} KytyCpuContext;
+void kyty_cpu_save(KytyCpuContext* ctx);
+void kyty_cpu_load(const KytyCpuContext* ctx);
+
 // Sets the first three System V integer arguments (rdi, rsi, rdx).
 void kyty_cpu_set_args(uint64_t a0, uint64_t a1, uint64_t a2);
 // Sets the fs segment base, which guest code uses to reach its thread control block.

@@ -18,6 +18,8 @@ enum class Action {
 	Return, // return `result` to the caller
 	Jumped, // the handler changed rip itself (tail call or exit); don't return
 	Wait,   // a file read needs data from JavaScript; see PendingRead/CompleteRead
+	Block,  // the call has to wait: rerun it when this thread next runs, run another thread now
+	Yield,  // return `result`, then let other threads run (the thread may also be sleeping)
 };
 
 using Handler = Action (*)(const uint64_t args[6], uint64_t* result);
@@ -26,7 +28,23 @@ struct Context {
 	uint64_t tls_block   = 0; // the main program's static TLS block
 	uint64_t proc_param  = 0; // the main program's procparam, or 0
 	uint64_t exit_stub   = 0; // address of the web EXIT stub
+	uint64_t thread_exit_stub = 0; // where a thread's entry function returns to
+	uint64_t tls_image = 0, tls_init_size = 0, tls_size = 0; // main program's PT_TLS
 };
+
+// Guest threads (see hle_kernel.cpp). Thread 0 is the main thread.
+// Makes sure the CPU holds a thread that can run now; false if all are sleeping, waiting or done.
+bool EnsureRunnable();
+// Moves the CPU to the next runnable thread, if there is another.
+void Rotate();
+// The current thread's entry function returned (or it called pthread_exit).
+void ExitCurrentThread(uint64_t retval);
+bool CurrentIsMain();
+void MarkBlocked(bool blocked);
+struct ThreadStats {
+	int running = 0, blocked = 0, sleeping = 0, finished = 0;
+};
+ThreadStats GetThreadStats();
 
 // Sets up the guest pages the handlers use. Call after the loader has mapped the program.
 void Reset(const Context& ctx);

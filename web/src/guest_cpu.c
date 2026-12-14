@@ -189,6 +189,28 @@ void kyty_cpu_set_sp(uint64_t sp) {
 	Put64(g_cpu->sp, sp);
 }
 
+void kyty_cpu_save(KytyCpuContext* ctx) {
+	for (int i = 0; i < 16; i++) {
+		ctx->gpr[i] = Get64(g_cpu->weg[i]);
+	}
+	ctx->ip      = g_cpu->ip;
+	ctx->flags   = g_cpu->flags;
+	ctx->fs_base = g_cpu->fs.base;
+	memcpy(ctx->xmm, g_cpu->xmm, sizeof(ctx->xmm));
+	ctx->mxcsr = g_cpu->mxcsr;
+}
+
+void kyty_cpu_load(const KytyCpuContext* ctx) {
+	for (int i = 0; i < 16; i++) {
+		Put64(g_cpu->weg[i], ctx->gpr[i]);
+	}
+	g_cpu->ip      = ctx->ip;
+	g_cpu->flags   = ctx->flags;
+	g_cpu->fs.base = ctx->fs_base;
+	memcpy(g_cpu->xmm, ctx->xmm, sizeof(ctx->xmm));
+	g_cpu->mxcsr = ctx->mxcsr;
+}
+
 void kyty_cpu_set_args(uint64_t a0, uint64_t a1, uint64_t a2) {
 	Put64(g_cpu->di, a0);
 	Put64(g_cpu->si, a1);
@@ -197,6 +219,10 @@ void kyty_cpu_set_args(uint64_t a0, uint64_t a1, uint64_t a2) {
 
 void kyty_cpu_set_fs_base(uint64_t base) {
 	g_cpu->fs.base = base;
+}
+
+uint64_t kyty_cpu_get_rax(void) {
+	return Get64(g_cpu->ax);
 }
 
 uint64_t kyty_cpu_arg(int index) {

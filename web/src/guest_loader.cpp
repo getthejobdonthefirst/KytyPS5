@@ -78,7 +78,9 @@ std::vector<WebHle::Handler> g_import_handlers; // per import; nullptr when the 
 // Stub slots: KYTY_WEB_HLE_COUNT web HLE calls, then the internal "next" stub that starts the
 // next queued call (module initializers before the entry point), then one per import.
 constexpr uint32_t kNextStub        = KYTY_WEB_HLE_COUNT;
-constexpr uint32_t kFirstImportStub = KYTY_WEB_HLE_COUNT + 1;
+constexpr uint32_t kThreadExitStub  = KYTY_WEB_HLE_COUNT + 1; // a guest thread's entry returned
+constexpr uint32_t kFirstImportStub = KYTY_WEB_HLE_COUNT + 2;
+constexpr uint64_t kThreadSlice     = 200000; // instructions per turn when several threads run
 
 uint64_t StubAddress(uint64_t index) {
 	return KYTY_WEB_STUB_BASE + index * KYTY_WEB_STUB_STRIDE;
@@ -453,6 +455,10 @@ std::string LoadGuestImpl(const std::string& path) {
 	hle.tls_block  = SetupTls(main);
 	hle.proc_param = main->proc_param;
 	hle.exit_stub  = StubAddress(KYTY_WEB_HLE_EXIT);
+	hle.thread_exit_stub = StubAddress(kThreadExitStub);
+	hle.tls_image        = main->tls_image;
+	hle.tls_init_size    = main->tls_init_size;
+	hle.tls_size         = main->tls_size;
 	WebHle::Reset(hle);
 
 	if (libc != nullptr && libc->init != 0) {
@@ -514,17 +520,35 @@ std::string LoadGuest(const std::string& path) {
 
 // Runs up to `budget` instructions. Returns 0 (budget used), 1 (HLE call) or 2 (guest fault).
 int RunGuest(double budget) {
+	int idle_blocks = 0; // calls that blocked in a row, without any thread making progress
 	for (;;) {
-		uint64_t executed = 0;
-		const int status  = kyty_cpu_run(static_cast<uint64_t>(budget), &executed);
+		if (!WebHle::EnsureRunnable()) {
+			return KYTY_CPU_BUDGET_USED; // every thread sleeps or waits: try again next frame
+		}
+		const auto     stats    = WebHle::GetThreadStats();
+		const bool     several  = stats.running + stats.blocked > 1;
+		const uint64_t slice    = several ? std::min<uint64_t>(kThreadSlice, budget) : budget;
+		uint64_t       executed = 0;
+		const int      status   = kyty_cpu_run(std::max<uint64_t>(slice, 1), &executed);
 		g_total_instructions += executed;
-		// A module initializer returned: start the next queued call without involving JS.
-		budget = std::max(1.0, budget - static_cast<double>(executed));
+		budget = std::max(0.0, budget - static_cast<double>(executed));
+		if (status == KYTY_CPU_BUDGET_USED) {
+			if (budget < 1) {
+				return status;
+			}
+			idle_blocks = 0;
+			WebHle::Rotate();
+			continue;
+		}
 		if (status != KYTY_CPU_HLE_CALL) {
 			return status;
 		}
 		const uint32_t index = kyty_cpu_hle_index();
 		if (index == kNextStub && StartNext()) {
+			continue;
+		}
+		if (index == kThreadExitStub) {
+			WebHle::ExitCurrentThread(kyty_cpu_get_rax());
 			continue;
 		}
 		// Imports the web build implements are served here; the rest go to JavaScript.
@@ -537,13 +561,29 @@ int RunGuest(double budget) {
 				uint64_t result = 0;
 				WebHle::CountCall();
 				const auto action = handler(args, &result);
-				if (action == WebHle::Action::Wait) {
-					return KYTY_CPU_IO_WAIT; // JavaScript reads the data, then calls completeRead
+				WebHle::MarkBlocked(action == WebHle::Action::Block);
+				switch (action) {
+					case WebHle::Action::Wait:
+						return KYTY_CPU_IO_WAIT; // JavaScript reads the data, then calls completeRead
+					case WebHle::Action::Block:
+						// Rerun the call when this thread gets the CPU again.
+						kyty_cpu_set_ip(StubAddress(index));
+						WebHle::Rotate();
+						if (++idle_blocks > 64) {
+							return KYTY_CPU_BUDGET_USED;
+						}
+						continue;
+					case WebHle::Action::Yield:
+						kyty_cpu_return(result);
+						idle_blocks = 0;
+						WebHle::Rotate();
+						continue;
+					case WebHle::Action::Return:
+						kyty_cpu_return(result);
+						idle_blocks = 0;
+						continue;
+					case WebHle::Action::Jumped: idle_blocks = 0; continue;
 				}
-				if (action == WebHle::Action::Return) {
-					kyty_cpu_return(result);
-				}
-				continue;
 			}
 		}
 		return status;
@@ -621,6 +661,13 @@ bool CompleteRead(double size) {
 	return ok;
 }
 
+// "running/blocked/sleeping/finished" guest thread counts.
+std::string ThreadStats() {
+	const auto st = WebHle::GetThreadStats();
+	return std::to_string(st.running) + "/" + std::to_string(st.blocked) + "/" +
+	       std::to_string(st.sleeping) + "/" + std::to_string(st.finished);
+}
+
 double HleCalls() {
 	return static_cast<double>(WebHle::CallCount());
 }
@@ -672,6 +719,7 @@ EMSCRIPTEN_BINDINGS(kyty_web_guest) {
 	emscripten::function("importInfo", &ImportInfo);
 	emscripten::function("importCount", &ImportCount);
 	emscripten::function("hleCalls", &HleCalls);
+	emscripten::function("threadStats", &ThreadStats);
 	emscripten::function("addLazyFile", &AddLazyFile);
 	emscripten::function("clearLazyFiles", &WebHle::ClearLazyFiles);
 	emscripten::function("pendingRead", &PendingRead);
