@@ -61,6 +61,37 @@ Then open <http://localhost:8000/run.html>. On a Chromebook, any static host suc
    exit), then returns to the guest. The hot loop needs no per-instruction checks.
 4. Blink uses software page tables, so guest addresses never need to match WebAssembly addresses.
    A guest crash stops the run with the faulting address instead of killing the page.
+5. Hot code is translated to WebAssembly (see below).
+
+## x86-64 to WebAssembly translator
+
+`web/src/jit/` translates hot guest code into WebAssembly at runtime. It follows the same shape as
+KytyPS5's guest instruction patcher (`src/loader/guestInstructionPatcher.cpp`): decode guest code
+into straight-line blocks that end at control flow, analyze liveness, and emit replacement code.
+
+- **When.** The run loop counts how often each guest address is interpreted. After 32 visits, the
+  block starting there (up to 64 instructions, ending at a jump, call or return) is translated.
+  Blocks that can't be translated are marked and stay interpreted.
+- **Registers** stay in Blink's register file in linear memory, so the interpreter and translated
+  code can hand over at any instruction boundary.
+- **Memory** goes through a 4096-entry TLB (guest page to host page) checked inline. A miss calls
+  back into Blink's page tables. An access that would fault or crosses a page ends the block at
+  that instruction, and the interpreter runs it, so faults stay precise.
+- **Flags** are only computed when a later instruction can observe them (backwards liveness over
+  the block), in Blink's format, including lazy parity.
+- **Coverage.** `mov`, `movzx`/`movsx`/`movsxd`, `lea`, `add`/`or`/`and`/`sub`/`xor`/`cmp`/`test`,
+  `inc`/`dec`/`neg`/`not`, shifts by an immediate, `imul`, `cmovcc`, `setcc`, `push`/`pop`,
+  `jcc`/`jmp`/`call`/`ret` (direct), and nops, at 32 and 64 bits plus byte stores. Everything
+  else (SSE/AVX, 8/16-bit arithmetic, `adc`/`sbb`, string instructions, indirect branches)
+  ends the block and runs in the interpreter.
+- **Each block is its own WebAssembly module** that imports the main module's memory and a
+  translation helper, and is added to the function table.
+- **Not handled yet:** self-modifying code. Writes to code that has already been translated are
+  not detected.
+
+`web/tests/jit_difftest.mjs` runs a guest twice in lockstep, translated and interpreted, and
+compares every register, `rip` and the flags after each translated block. On the demo it checks
+about 2.5 million instructions with no differences.
 
 ## Performance
 
@@ -71,9 +102,10 @@ Measured with Node 24 on the build machine, best of five runs of 300 demo frames
 | Initial build (`-O3`, JavaScript-based setjmp) | 19 |
 | Native WebAssembly exceptions for setjmp/longjmp | 28.5 |
 | + full LTO (`-flto`) and `hlt` trap stubs | about 34 |
+| + x86-64 to WebAssembly translator | about 350 |
 
-Most of the remaining time is in Blink's instruction dispatch and its software page-table lookups.
-The demo runs at about 80 fps at 320x180. WebAssembly SIMD (`-msimd128`) made no difference.
+With the translator the demo's CPU work runs at over 800 fps in Node; in the browser it is capped
+by the display refresh rate. WebAssembly SIMD (`-msimd128`) made no difference to the interpreter.
 
 The build uses WebAssembly exception handling, so it needs a browser from 2022 or later (Chrome 95,
 Firefox 100, Safari 15.2).
@@ -97,10 +129,10 @@ No files outside `web/` were changed, apart from `.gitmodules`.
 KytyPS5 is a translation layer. It loads the game's x86-64 code into memory and jumps straight into
 it on the host CPU. Running that in a browser needs:
 
-1. **A much faster CPU emulator.** The Blink interpreter runs about 34 million instructions per
-   second here. A PS5 game's CPU work is in the tens of billions per second, so it is still
-   hundreds of times too slow. A JIT that compiles x86-64 blocks to WebAssembly would be the next
-   big step, and it would close only part of that gap.
+1. **A much faster CPU.** With the translator, simple integer code runs at about 350 million
+   instructions per second on one thread. A PS5 game runs billions per second on several cores,
+   mostly with SSE/AVX floating point and vector code that the translator doesn't cover yet, so
+   it is still on the order of 30 times or more too slow, before counting threads.
 2. **A new memory model.** The desktop build reserves fixed host address ranges up to about 1 TB
    and relies on `mmap`, `mprotect` and fault signals to track GPU memory. WebAssembly has a flat
    heap of at most 4 to 16 GB and no page protection.
@@ -113,6 +145,7 @@ it on the host CPU. Running that in a browser needs:
    import hundreds of functions from system modules by NID. The HLE table here covers five
    functions for the demo.
 
-Possible next steps, in rough order of effort: port `src/loader/runtimeLinker.cpp` so it resolves a
+Possible next steps, in rough order of effort: translate SSE scalar and vector instructions, chain
+translated blocks directly instead of returning to the run loop, port `src/loader/runtimeLinker.cpp` so it resolves a
 module's imports to trap stubs by NID, then hook a few HLE libraries such as `libKernel` and
 `libVideoOut`, then decode PS5 shaders with the shader recompiler and translate them to WGSL.

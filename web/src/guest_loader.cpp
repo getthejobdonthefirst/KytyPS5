@@ -202,7 +202,29 @@ std::string ReadGuestString(double addr) {
 	return out;
 }
 
+void SetJit(bool enabled) {
+	kyty_cpu_set_jit(enabled ? 1 : 0);
+}
+
+int JitBlocks() {
+	return static_cast<int>(kyty_cpu_jit_blocks());
+}
+
+// rax..r15, rip, flags as hex strings (for comparing the translator with the interpreter).
+emscripten::val GuestState() {
+	uint64_t s[18];
+	kyty_cpu_get_state(s);
+	auto arr = emscripten::val::array();
+	for (int i = 0; i < 18; i++) {
+		arr.call<void>("push", Hex(s[i]));
+	}
+	return arr;
+}
+
 EMSCRIPTEN_BINDINGS(kyty_web_guest) {
+	emscripten::function("setJit", &SetJit);
+	emscripten::function("jitBlocks", &JitBlocks);
+	emscripten::function("guestState", &GuestState);
 	emscripten::function("loadGuest", &LoadGuest);
 	emscripten::function("runGuest", &RunGuest);
 	emscripten::function("guestInstructions", &GuestInstructions);

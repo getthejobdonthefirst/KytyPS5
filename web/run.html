@@ -19,8 +19,8 @@
 <body>
 <h1>KytyPS5 Web PoC: run guest code</h1>
 <p class="note">
-	x86-64 code runs on the Blink interpreter compiled to WebAssembly, loaded with KytyPS5's ELF
-	parser. Imported calls (print, present, time, buttons) are handled here in JavaScript. Use the
+	x86-64 code is loaded with KytyPS5's ELF parser and runs on the Blink interpreter compiled to
+	WebAssembly. Hot blocks are translated to WebAssembly at runtime. Imported calls (print, present, time, buttons) are handled here in JavaScript. Use the
 	arrow keys or a gamepad to move the square, and Z or the A/Cross button to change its colour.
 	<a href="index.html">ELF inspector and PM4 decoder</a>
 </p>
@@ -29,6 +29,7 @@
 <p>
 	<button id="pause">Pause</button>
 	<button id="restart">Restart</button>
+	<label><input type="checkbox" id="jit" checked> x86 → WebAssembly translator</label>
 	Run your own: <input type="file" id="elf-file">
 </p>
 <pre id="log"></pre>
@@ -144,7 +145,7 @@ function updateStats() {
 	const fps = (frames - lastStats.frames) / dt;
 	const mips = (insns - lastStats.insns) / dt / 1e6;
 	$('stats').textContent = `${fps.toFixed(1)} fps · ${mips.toFixed(1)} million x86 instructions/s · ` +
-		`${(insns / 1e6).toFixed(1)}M executed · rip ${kyty.guestIp()}`;
+		`${(insns / 1e6).toFixed(1)}M executed · ${kyty.jitBlocks()} translated blocks · rip ${kyty.guestIp()}`;
 	lastStats = { time: now, frames, insns };
 }
 
@@ -153,6 +154,7 @@ async function start(bytes, name) {
 	kyty = await createKyty();
 	kyty.FS.writeFile('/guest.elf', bytes);
 	const result = JSON.parse(kyty.loadGuest('/guest.elf'));
+	kyty.setJit($('jit').checked);
 	$('log').textContent = '';
 	if (!result.ok) {
 		log(`Could not load ${name}: ${result.error}\n`);
@@ -185,6 +187,7 @@ $('pause').addEventListener('click', () => {
 		requestAnimationFrame(() => tick(gen));
 	}
 });
+$('jit').addEventListener('change', () => kyty && kyty.setJit($('jit').checked));
 $('restart').addEventListener('click', () => { running = false; start(current.bytes, current.name); });
 $('elf-file').addEventListener('change', async (e) => {
 	const f = e.target.files[0];

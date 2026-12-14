@@ -18,6 +18,8 @@
 #include "blink/signal.h"
 #include "blink/x86.h"
 
+#include <stddef.h>
+
 #include <setjmp.h>
 #include <string.h>
 
@@ -32,6 +34,29 @@ static uint32_t        g_stub_count;
 static uint32_t        g_hle_index;
 static int             g_fault_signal;
 static uint64_t        g_fault_addr;
+
+// Translated code cache, keyed by guest address. `fn` is a function table index: 0 = not compiled
+// yet, -1 = can't be translated.
+#define KYTY_JIT_CACHE_SIZE 65536
+#define KYTY_JIT_HOT        32
+struct JitEntry {
+	uint64_t ip;
+	int32_t  fn;
+	uint32_t hits;
+};
+typedef int (*JitFn)(struct Machine*);
+static struct JitEntry g_jit_cache[KYTY_JIT_CACHE_SIZE];
+static int             g_jit_enabled = 1;
+static uint32_t        g_jit_blocks;
+
+// Guest page -> host page TLB read by translated code. Tags are page number + 1 so a zeroed
+// entry never matches.
+struct JitTlbEntry {
+	uint64_t tag;
+	uint32_t host;
+	uint32_t writable;
+};
+static struct JitTlbEntry g_jit_tlb[4096];
 
 // Blink calls this when a guest signal would kill the process. The desktop Blink binary defines it
 // in blink.c, which the web build leaves out; here it stops the run loop instead.
@@ -63,7 +88,58 @@ int kyty_cpu_init(void) {
 	return g_cpu != NULL ? 0 : -1;
 }
 
+static void JitFlush(void) {
+	memset(g_jit_tlb, 0, sizeof(g_jit_tlb));
+	memset(g_jit_cache, 0, sizeof(g_jit_cache));
+}
+
+void kyty_cpu_set_jit(int enabled) {
+	g_jit_enabled = enabled;
+	JitFlush();
+}
+
+uint32_t kyty_cpu_jit_blocks(void) {
+	return g_jit_blocks;
+}
+
+void kyty_cpu_get_state(uint64_t* out) {
+	for (int i = 0; i < 16; i++) {
+		out[i] = Get64(g_cpu->weg[i]);
+	}
+	out[16] = g_cpu->ip;
+	out[17] = g_cpu->flags;
+}
+
+void kyty_jit_layout(uint32_t* regs, uint32_t* ip, uint32_t* flags, uint32_t* tlb) {
+	// Translated code addresses the machine through its pointer plus these offsets; the TLB is
+	// a fixed address in linear memory.
+	*regs  = (uint32_t)offsetof(struct Machine, weg);
+	*ip    = (uint32_t)offsetof(struct Machine, ip);
+	*flags = (uint32_t)offsetof(struct Machine, flags);
+	*tlb   = (uint32_t)(uintptr_t)g_jit_tlb;
+}
+
+uint32_t kyty_jit_translate(uint64_t addr, uint32_t size, uint32_t write) {
+	if ((addr & 4095) + size > 4096) {
+		return 0; // page-crossing access: let the interpreter do it
+	}
+	uint64_t need = write ? (PAGE_U | PAGE_RW) : PAGE_U;
+	u8*      host = LookupAddress2(g_cpu, (i64)addr, need, need);
+	if (host == NULL) {
+		return 0;
+	}
+	struct JitTlbEntry* e = &g_jit_tlb[(addr >> 12) & 4095];
+	if (e->tag != (addr >> 12) + 1 || e->host != (uint32_t)(uintptr_t)(host - (addr & 4095))) {
+		e->writable = 0;
+	}
+	e->tag  = (addr >> 12) + 1;
+	e->host = (uint32_t)(uintptr_t)(host - (addr & 4095));
+	e->writable |= write ? 1u : 0u;
+	return (uint32_t)(uintptr_t)host;
+}
+
 int kyty_cpu_map(uint64_t vaddr, uint64_t size, int prot) {
+	JitFlush();
 	uint64_t key = PAGE_U;
 	if ((prot & KYTY_CPU_PROT_WRITE) != 0) {
 		key |= PAGE_RW;
@@ -162,6 +238,35 @@ int kyty_cpu_run(uint64_t max_instructions, uint64_t* executed) {
 	}
 	m->canhalt = true;
 	while (count < max_instructions) {
+		if (g_jit_enabled) {
+			uint64_t         ip = m->ip;
+			struct JitEntry* e  = &g_jit_cache[(ip ^ (ip >> 16)) & (KYTY_JIT_CACHE_SIZE - 1)];
+			if (e->ip == ip) {
+				if (e->fn > 0) {
+					int r = ((JitFn)(uintptr_t)e->fn)(m);
+					count = count + (uint64_t)(r >> 1);
+					if ((r & 1) != 0) {
+						// The block stopped at an instruction it couldn't finish (TLB miss that
+						// faults or crosses a page); the interpreter runs it precisely.
+						ExecuteInstruction(m);
+						count = count + 1;
+					}
+					continue;
+				}
+				if (e->fn == 0 && ++e->hits >= KYTY_JIT_HOT) {
+					e->fn = kyty_jit_compile(ip);
+					if (e->fn > 0) {
+						g_jit_blocks++;
+						continue;
+					}
+					e->fn = -1;
+				}
+			} else {
+				e->ip   = ip;
+				e->fn   = 0;
+				e->hits = 1;
+			}
+		}
 		ExecuteInstruction(m);
 		count = count + 1;
 	}

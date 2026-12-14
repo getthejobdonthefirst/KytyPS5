@@ -47,6 +47,18 @@ int kyty_cpu_return(uint64_t result);
 int kyty_cpu_run(uint64_t max_instructions, uint64_t* executed);
 
 uint32_t kyty_cpu_hle_index(void);
+
+// Turns the x86-64 to WebAssembly translator on or off (on by default).
+void kyty_cpu_set_jit(int enabled);
+// Copies rax..r15, rip and flags (18 values) for testing.
+void kyty_cpu_get_state(uint64_t* out);
+// Number of translated blocks.
+uint32_t kyty_cpu_jit_blocks(void);
+
+// Used by translated code (web/src/jit/translator.cpp).
+void     kyty_jit_layout(uint32_t* regs, uint32_t* ip, uint32_t* flags, uint32_t* tlb);
+uint32_t kyty_jit_translate(uint64_t addr, uint32_t size, uint32_t write);
+int      kyty_jit_compile(uint64_t ip);
 int      kyty_cpu_fault_code(void);
 uint64_t kyty_cpu_fault_addr(void);
 

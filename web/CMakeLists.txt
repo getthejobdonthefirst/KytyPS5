@@ -52,6 +52,8 @@ add_executable(kyty_web
 	src/web_platform.cpp
 	src/guest_loader.cpp
 	src/guest_cpu.c
+	src/jit/translator.cpp
+	src/jit/x64_decoder.cpp
 	${KYTY_ROOT}/src/loader/elf.cpp
 	${KYTY_ROOT}/src/graphics/guest_gpu/pm4.cpp
 	${KYTY_ROOT}/src/common/file.cpp
@@ -61,6 +63,7 @@ add_executable(kyty_web
 target_include_directories(kyty_web PRIVATE
 	${CMAKE_CURRENT_SOURCE_DIR}/include
 	${CMAKE_CURRENT_SOURCE_DIR}
+	${CMAKE_CURRENT_SOURCE_DIR}/src
 	${KYTY_ROOT}/src
 	${KYTY_ROOT}/3rdparty/fmt/include
 	${KYTY_ROOT}/3rdparty/magic_enum/include
@@ -78,6 +81,9 @@ target_link_options(kyty_web PRIVATE
 	-sEXPORT_ES6=1
 	-sENVIRONMENT=web,node
 	-sEXPORTED_RUNTIME_METHODS=FS
+	# The translator installs generated WebAssembly functions in the function table.
+	-sALLOW_TABLE_GROWTH=1
+	-sDEFAULT_LIBRARY_FUNCS_TO_INCLUDE=$addFunction
 	-sINITIAL_MEMORY=64MB
 )
 
