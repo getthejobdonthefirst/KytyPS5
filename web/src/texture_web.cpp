@@ -1,6 +1,7 @@
 // PS5 textures for WebGPU: decodes a T# (texture descriptor), reads the texture from guest
 // memory and detiles it with KytyPS5's own tiling tables (graphics/guest_gpu/tile.cpp), the
-// way KytyPS5's gpu_tiler_*.comp compute shaders do on the desktop. Level 0, layer 0 only.
+// way KytyPS5's gpu_tiler_*.comp compute shaders do on the desktop: every level and layer the
+// T# views, from 2D, array, cube and 3D textures.
 
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/shader/shaderBindings.h"
@@ -13,6 +14,7 @@
 #include <emscripten/val.h>
 
 #include <array>
+#include <bit>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -79,7 +81,25 @@ struct Source {
 
 void SetTextureGuestRead(GuestRead read) { g_read = read; }
 
-bool ReadTexture(const uint32_t* words, TextureData& out) {
+namespace {
+
+uint32_t ShiftCeil(uint32_t value, uint32_t shift) {
+	return static_cast<uint32_t>((static_cast<uint64_t>(value) + (1ull << shift) - 1ull) >> shift);
+}
+
+// ShaderRecompiler::Decoder::ImageDimension.
+enum : int { kDimUnknown = 0, kDim1D, kDim1DArray, kDim2D, kDim3D, kDim2DArray, kDim2DMsaa, kDim2DMsaaArray };
+
+constexpr uint64_t kMaxTextureBytes = uint64_t {512} << 20u;
+
+} // namespace
+
+// Reads the levels and layers a T# views, laid out as KytyPS5's ImageInfo::UpdateSize and
+// RenderExecutor::ResolveTexture lay them out: MAX_MIP + 1 levels per array layer (or per block
+// slice of a 3D texture), stored smallest first so that level 0 comes last, with the levels that
+// fit in one tile block sharing it (the mip tail); linear textures run backwards the same way.
+bool ReadTexture(const uint32_t* words, TextureData& out, int shader_dimension) {
+	using Prospero::ImageType;
 	ShaderTextureResource t {};
 	std::memcpy(t.fields, words, sizeof(t.fields));
 	const auto format = t.Format();
@@ -90,89 +110,198 @@ bool ReadTexture(const uint32_t* words, TextureData& out) {
 		out.error = "texture format " + std::to_string(static_cast<uint32_t>(format)) + " not supported yet";
 		return false;
 	}
-	TileSurfaceDescription description;
-	description.format    = format;
-	description.tile_mode = t.TileMode();
-	description.width     = t.Width5() + 1u;
-	description.height    = t.Height5() + 1u;
-	if (description.tile_mode == Prospero::TileMode::kLinear) {
-		TileTextureElementLayout element;
-		if (!TileGetTextureElementLayout(format, element)) {
-			out.error = "texture format has no element layout";
-			return false;
+	const auto type = t.Type();
+	if (type == ImageType::kColor2DMsaa || type == ImageType::kColor2DMsaaArray || shader_dimension == kDim2DMsaa ||
+	    shader_dimension == kDim2DMsaaArray) {
+		out.error = "multisampled textures not supported yet";
+		return false;
+	}
+	const bool volume = type == ImageType::kColor3D;
+	int        dim    = shader_dimension;
+	if (dim == kDimUnknown) {
+		dim = volume                                                          ? kDim3D
+		      : type == ImageType::kColor1D                                    ? kDim1D
+		      : type == ImageType::kColor1DArray                               ? kDim1DArray
+		      : type == ImageType::kColor2DArray || type == ImageType::kCube ? kDim2DArray
+		                                                                       : kDim2D;
+	}
+	if (dim == kDim1DArray) {
+		out.error = "1D texture arrays not supported (WebGPU has none)";
+		return false;
+	}
+	if ((dim == kDim3D) != volume) {
+		out.error = "the shader and the T# disagree about a 3D texture";
+		return false;
+	}
+
+	uint32_t       width  = t.Width5() + 1u;
+	uint32_t       height = t.Height5() + 1u;
+	const uint32_t depth  = t.Depth() + 1u;
+	// A cube holds six faces even when DEPTH, its last face slice, ends before them.
+	uint32_t layers = type == ImageType::kColor1DArray || type == ImageType::kColor2DArray ? depth : 1u;
+	if (type == ImageType::kCube) layers = std::max(depth, 6u);
+
+	// The layout holds MAX_MIP + 1 levels; the view runs from BASE_LEVEL to LAST_LEVEL within them.
+	uint32_t       base_level      = t.BaseLevel();
+	const uint32_t last_level      = std::max<uint32_t>(t.LastLevel(), base_level);
+	uint32_t       view_levels     = last_level - base_level + 1u;
+	uint32_t       physical_levels = t.MaxMip() + 1u;
+	if (base_level >= physical_levels) {
+		// A view entirely past MAX_MIP addresses its own chain starting at its base mip.
+		width           = std::max(1u, width >> base_level);
+		height          = std::max(1u, height >> base_level);
+		physical_levels = view_levels;
+		base_level      = 0;
+	}
+	view_levels = std::min(view_levels, physical_levels - base_level);
+	if (dim == kDim1D) view_levels = 1; // WebGPU's 1D textures have one level
+
+	uint32_t first_layer = 0, layer_count = 1;
+	if (!volume) {
+		first_layer = std::min<uint32_t>(t.BaseArray5(), layers - 1u);
+		layer_count = dim == kDim2DArray ? layers - first_layer : 1u;
+	}
+
+	TileTextureElementLayout element;
+	if (!TileGetTextureElementLayout(format, element)) {
+		out.error = "texture format has no element layout";
+		return false;
+	}
+	const uint32_t elements_w0 = std::max(ShiftCeil(width, std::countr_zero(element.texel_width)), 1u);
+	const uint32_t elements_h0 = std::max(ShiftCeil(height, std::countr_zero(element.texel_height)), 1u);
+	const uint32_t bpe         = element.bytes;
+	const bool     linear      = t.TileMode() == Prospero::TileMode::kLinear;
+	const uint64_t base        = t.Base40();
+
+	std::array<TileSizeOffset, 16> linear_levels {};
+	std::array<TileMipLayout, 16>  mips {};
+	TileSurfaceLayout              layout {};
+	uint64_t                       slice_stride = 0; // between array layers or 3D block slices
+	uint64_t                       range_start = base, range_end = base;
+	if (linear) {
+		TileSizeAlign  total {};
+		TilePaddedSize padded[16] {};
+		TileGetTextureSize(format, width, height, physical_levels, Prospero::TileMode::kLinear, &total,
+		                   linear_levels.data(), padded);
+		slice_stride = total.size;
+		if (volume) {
+			for (uint32_t level = 0; level < physical_levels; ++level) {
+				const uint64_t slices = std::max(1u, depth >> level);
+				range_end = std::max(range_end, base + linear_levels[level].offset + slices * linear_levels[level].size);
+			}
 		}
-		const uint32_t columns = (description.width + element.texel_width - 1u) / element.texel_width;
-		const uint32_t rows    = (description.height + element.texel_height - 1u) / element.texel_height;
-		// The guest pitch counts texels; for block-compressed formats, blocks of four.
-		const uint32_t pitch = TileGetTexturePitch(format, description.width, description.tile_mode) / element.texel_width;
-		out.width         = description.width;
-		out.height        = description.height;
-		out.format        = web->name;
-		out.bytes_per_row = columns * element.bytes;
-		out.data.assign(static_cast<size_t>(out.bytes_per_row) * rows, 0u);
-		const uint64_t row_stride = static_cast<uint64_t>(pitch) * element.bytes;
-		Source src;
-		src.Load(t.Base40(), row_stride * (rows - 1u) + out.bytes_per_row);
-		out.source_address = src.base;
-		out.source_size    = src.bytes.size();
-		out.source_hash    = XXH3_64bits(src.bytes.data(), src.bytes.size());
-		for (uint32_t y = 0; y < rows; ++y)
-			src.Copy(t.Base40() + y * row_stride, &out.data[y * out.bytes_per_row], out.bytes_per_row);
 	} else {
-		TileSurfaceLayout layout;
-		TileMipLayout     mip;
-		if (!TileGetTiledTextureLayout(description, layout, &mip)) {
+		TileSurfaceDescription description;
+		description.format    = format;
+		description.tile_mode = t.TileMode();
+		description.dimension = volume ? TileSurfaceDimension::Dim3D : TileSurfaceDimension::Dim2D;
+		description.width     = width;
+		description.height    = height;
+		description.depth     = volume ? depth : 1u;
+		description.levels    = physical_levels;
+		description.layers    = volume ? 1u : layers;
+		if (!TileGetTiledTextureLayout(description, layout, mips.data())) {
 			out.error = "tile mode " + std::to_string(static_cast<uint32_t>(description.tile_mode)) + " not supported";
 			return false;
 		}
-		const auto&    tex   = layout.texture;
-		const auto&    block = tex.block;
-		const uint32_t bpe   = block.bytes_per_element;
-		// Elements are texels, or 4x4 blocks for BC formats.
-		const uint32_t columns = (description.width + tex.texel_width - 1u) / tex.texel_width;
-		const uint32_t rows    = (description.height + tex.texel_height - 1u) / tex.texel_height;
-		out.width         = description.width;
-		out.height        = description.height;
-		out.format        = web->name;
-		out.bytes_per_row = columns * bpe;
-		out.data.assign(static_cast<size_t>(out.bytes_per_row) * rows, 0u);
-		const uint64_t base = t.Base40() + mip.offset;
-		// As gpu_tiler_common.inc: block index by pitch in blocks, then the in-block swizzle.
-		const uint32_t blocks_per_row = mip.pitch / block.block_width;
-		const uint32_t last_block     = ((rows - 1u + mip.tail_y) / block.block_height) * blocks_per_row +
-		                                (columns - 1u + mip.tail_x) / block.block_width;
-		Source src;
-		src.Load(base, (static_cast<uint64_t>(last_block) + 1u) * block.block_size);
-		out.source_address = src.base;
-		out.source_size    = src.bytes.size();
-		out.source_hash    = XXH3_64bits(src.bytes.data(), src.bytes.size());
-		for (uint32_t y = 0; y < rows; ++y) {
-			for (uint32_t x = 0; x < columns; ++x) {
-				const uint32_t bx = x / block.block_width, by = y / block.block_height;
-				uint32_t inside = 0, xored = 0;
-				if (!TileGetBlockOffset(block, x % block.block_width + mip.tail_x,
-				                        y % block.block_height + mip.tail_y, 0, inside) ||
-				    !TileGetBlockXor(block, bx, by, 0, xored)) {
-					out.error = "texel outside its tile block";
-					return false;
+		slice_stride = layout.block_slice_size;
+		if (volume) range_end = base + layout.total_size;
+	}
+	if (!volume) {
+		range_start = base + first_layer * slice_stride;
+		range_end   = base + (static_cast<uint64_t>(first_layer) + layer_count) * slice_stride;
+	}
+	if (range_end <= range_start || range_end - range_start > kMaxTextureBytes) {
+		out.error = "texture of " + std::to_string(range_end - range_start) + " bytes is too large";
+		return false;
+	}
+	Source src;
+	src.Load(range_start, range_end - range_start);
+	out.source_address = src.base;
+	out.source_size    = src.bytes.size();
+	out.source_hash    = XXH3_64bits(src.bytes.data(), src.bytes.size());
+
+	out.levels.clear();
+	uint64_t output_bytes = 0;
+	for (uint32_t i = 0; i < view_levels; ++i) {
+		const uint32_t level = base_level + i;
+		TextureLevel   lv;
+		lv.width         = std::max(1u, width >> level);
+		lv.height        = std::max(1u, height >> level);
+		lv.rows          = std::max(1u, ShiftCeil(elements_h0, level));
+		lv.columns       = std::max(1u, ShiftCeil(elements_w0, level));
+		lv.bytes_per_row = lv.columns * bpe;
+		lv.slices        = volume ? std::max(1u, depth >> level) : layer_count;
+		const uint64_t slice_bytes = static_cast<uint64_t>(lv.rows) * lv.bytes_per_row;
+		output_bytes += slice_bytes * lv.slices;
+		if (output_bytes > kMaxTextureBytes) {
+			out.error = "texture is too large";
+			return false;
+		}
+		lv.data.assign(slice_bytes * lv.slices, 0u);
+		const uint32_t columns = lv.columns;
+		for (uint32_t s = 0; s < lv.slices; ++s) {
+			const uint32_t layer = volume ? 0u : first_layer + s;
+			const uint32_t z     = volume ? s : 0u;
+			uint8_t*       dst   = &lv.data[s * slice_bytes];
+			if (linear) {
+				const auto&    li        = linear_levels[level];
+				const uint64_t row_bytes = li.size / lv.rows;
+				const uint64_t at        = base + layer * slice_stride + li.offset + static_cast<uint64_t>(z) * li.size;
+				for (uint32_t y = 0; y < lv.rows; ++y)
+					src.Copy(at + y * row_bytes, dst + static_cast<size_t>(y) * lv.bytes_per_row, lv.bytes_per_row);
+				continue;
+			}
+			// As gpu_tiler_common.inc: the block slice, the block by pitch in blocks, then the
+			// in-block swizzle.
+			const auto&    mip            = mips[level];
+			const auto&    block          = layout.texture.block;
+			const uint32_t blocks_per_row = mip.pitch / block.block_width;
+			const uint32_t block_z        = volume ? z / block.block_depth : layer;
+			const uint64_t slice_base     = base + block_z * slice_stride + mip.offset;
+			for (uint32_t y = 0; y < lv.rows; ++y) {
+				for (uint32_t x = 0; x < columns; ++x) {
+					const uint32_t bx = x / block.block_width, by = y / block.block_height;
+					uint32_t       inside = 0, xored = 0;
+					if (!TileGetBlockOffset(block, x % block.block_width + mip.tail_x, y % block.block_height + mip.tail_y,
+					                        volume ? z % block.block_depth : 0u, inside) ||
+					    !TileGetBlockXor(block, bx, by, block_z, xored)) {
+						out.error = "texel outside its tile block";
+						return false;
+					}
+					const uint64_t at = slice_base + static_cast<uint64_t>(by * blocks_per_row + bx) * block.block_size +
+					                    (inside ^ xored);
+					src.Copy(at, dst + static_cast<size_t>(y) * lv.bytes_per_row + static_cast<size_t>(x) * bpe, bpe);
 				}
-				const uint64_t at = base + static_cast<uint64_t>(by * blocks_per_row + bx) * block.block_size + (inside ^ xored);
-				src.Copy(at, &out.data[y * out.bytes_per_row + x * bpe], bpe);
 			}
 		}
+		out.levels.push_back(std::move(lv));
 	}
+
 	if (web->swizzle) {
 		// DST_SEL: 0 zero, 1 one, 4..7 = R, G, B, A.
 		const std::array sel {t.DstSelX(), t.DstSelY(), t.DstSelZ(), t.DstSelW()};
 		if (sel != std::array<uint8_t, 4> {4, 5, 6, 7}) {
-			for (size_t i = 0; i + 4 <= out.data.size(); i += 4) {
-				std::array<uint8_t, 4> in {};
-				std::memcpy(in.data(), &out.data[i], 4);
-				for (int c = 0; c < 4; ++c)
-					out.data[i + c] = sel[c] >= 4 ? in[sel[c] - 4] : sel[c] == 1 ? 255 : 0;
+			for (auto& lv: out.levels) {
+				for (size_t i = 0; i + 4 <= lv.data.size(); i += 4) {
+					std::array<uint8_t, 4> in {};
+					std::memcpy(in.data(), &lv.data[i], 4);
+					for (int c = 0; c < 4; ++c)
+						lv.data[i + c] = sel[c] >= 4 ? in[sel[c] - 4] : sel[c] == 1 ? 255 : 0;
+				}
 			}
 		}
 	}
+
+	const auto& first = out.levels.front();
+	out.width         = first.width;
+	out.height        = first.height;
+	out.bytes_per_row = first.bytes_per_row;
+	out.slices        = first.slices;
+	out.format        = web->name;
+	out.dimension     = volume ? "3d" : dim == kDim1D ? "1d" : "2d";
+	out.view          = volume ? "3d" : dim == kDim1D ? "1d" : dim == kDim2DArray ? "2d-array" : "2d";
+	out.data.assign(first.data.begin(), first.data.begin() + static_cast<ptrdiff_t>(first.rows) * first.bytes_per_row);
 	return true;
 }
 

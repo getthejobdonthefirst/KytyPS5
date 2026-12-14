@@ -9,17 +9,30 @@ namespace KytyWeb {
 // Copies size bytes of guest memory at address to out (zeros where nothing is mapped).
 using GuestRead = void (*)(uint64_t address, uint8_t* out, uint64_t size);
 
+// One mip level: `slices` images (array layers, or depth slices of a 3D texture) one after
+// another, each `rows` rows of `bytes_per_row` bytes (rows of 4x4 blocks for BC formats).
+struct TextureLevel {
+	uint32_t             width = 0, height = 0; // texels
+	uint32_t             slices = 1, rows = 0, columns = 0, bytes_per_row = 0; // elements: texels or blocks
+	std::vector<uint8_t> data;
+};
+
 struct TextureData {
-	uint32_t             width = 0, height = 0, bytes_per_row = 0;
-	std::string          format; // WebGPU format name
-	std::vector<uint8_t> data;   // linear rows, level 0
-	uint64_t             source_address = 0, source_size = 0; // the guest bytes it was read from
-	uint64_t             source_hash = 0;                     // XXH3 of those bytes
-	std::string          error;
+	uint32_t                  width = 0, height = 0, bytes_per_row = 0; // the first level
+	uint32_t                  slices = 1;          // array layers or 3D depth of the first level
+	std::string               format;              // WebGPU format name
+	std::string               dimension = "2d";    // WebGPU texture dimension: 1d, 2d or 3d
+	std::string               view      = "2d";    // view dimension: 1d, 2d, 2d-array or 3d
+	std::vector<uint8_t>      data;                // the first level's first slice
+	std::vector<TextureLevel> levels;              // the T#'s view levels, BASE_LEVEL first
+	uint64_t                  source_address = 0, source_size = 0; // the guest bytes it was read from
+	uint64_t                  source_hash = 0;                     // XXH3 of those bytes
+	std::string               error;
 };
 
 void SetTextureGuestRead(GuestRead read);
-// words: the eight DWORDs of a T#.
-bool ReadTexture(const uint32_t* words, TextureData& out);
+// words: the eight DWORDs of a T#. shader_dimension: how the shader declares the image, as
+// ShaderRecompiler::Decoder::ImageDimension (0 = unknown: from the T#'s type).
+bool ReadTexture(const uint32_t* words, TextureData& out, int shader_dimension = 0);
 
 } // namespace KytyWeb

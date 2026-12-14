@@ -600,12 +600,21 @@ recompiler, walker and naga steps in Node.
 Textures (`src/texture_web.cpp`): a T# is decoded, the texture is read from guest memory and
 detiled on the CPU with KytyPS5's own tiling tables (`graphics/guest_gpu/tile.cpp`), addressed the
 way KytyPS5's `gpu_tiler_*.comp` shaders do, then uploaded with WebGPU. RGBA8 (with DST_SEL
-swizzles), R8, RG8, 16/32-bit float, RGB10A2 and BC1 to BC7 formats; level 0 of 2D textures only.
+swizzles), R8, RG8, 16/32-bit float, RGB10A2 and BC1 to BC7 formats. Whole mip chains are read,
+laid out as KytyPS5's `TileGetTiledTextureLayout` and `TileGetTextureSize` describe them (each
+layer or slice holds the tail block first, then the levels from the smallest to level 0, linear
+rows padded to 256 bytes), and the view follows the T#'s `BASE_LEVEL`, `LAST_LEVEL`,
+`BASE_ARRAY` and `DEPTH`, as KytyPS5's `ResolveTexture` does. 2D arrays and cube maps become
+WebGPU 2D array textures (a cube has at least six faces and is sampled as an array, like
+KytyPS5's SPIR-V does), 3D textures keep their slices, and 1D textures are read as one row. A
+shader that samples one layer of an array as a plain 2D texture gets a view of that layer.
 S# samplers map to WebGPU samplers (wrap, mirror, clamp; point or linear filtering).
-`tests/texture_test.mjs` checks linear and tiled reads against the tiler's swizzle.
+`tests/texture_test.mjs` checks linear and tiled reads against the tiler's swizzle, a 256x256
+Standard4KB chain of 9 levels and 3 layers against offsets captured from KytyPS5's tiler, a
+cube, a linear mip chain and a linear 3D texture.
 
-Not done yet: mipmaps, arrays, cube and 3D textures, storage images, resource arrays indexed at run time, and WebGPU's
-limit of 8 storage buffers per stage.
+Not done yet: storage images, 1D arrays, multisampled textures, resource arrays indexed at run
+time, and WebGPU's limit of 8 storage buffers per stage.
 
 ### Game draws
 
@@ -664,7 +673,7 @@ stencil test into two targets; only the left half of its triangle may end up col
 
 Not done yet: colour targets of different sizes, separate back-face stencil masks, dual-source
 blending, colour targets with unusual channel orders, shaders that write integer targets, indirect dispatches,
-GPU-side waits (`WAIT_REG_MEM`), depth buffers used as textures, mipmaps, and copying render targets back to guest memory
+GPU-side waits (`WAIT_REG_MEM`), depth buffers used as textures, and copying render targets back to guest memory
 for games that read them on the CPU.
 
 Shaders are cached the way KytyPS5's shader cache works: `kyty_web.wasm` extracts a shader's

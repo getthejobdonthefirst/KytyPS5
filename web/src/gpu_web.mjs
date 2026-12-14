@@ -122,7 +122,7 @@ export class GpuWeb {
 				}
 			} else if (r.images.some((x) => x.binding === binding)) {
 				const image = r.images.find((x) => x.binding === binding && x.element === element);
-				entries.push({ binding: slot, resource: this.texture(image).createView() });
+				entries.push({ binding: slot, resource: this.textureView(image) });
 				continue;
 			} else if (r.samplers.some((x) => x.binding === binding)) {
 				const sampler = r.samplers.find((x) => x.element === element);
@@ -431,41 +431,60 @@ struct Out { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		return { width, height, format: target.format, data: out };
 	}
 
-	// A PS5 texture (T#) read from guest memory and detiled by kyty_web.wasm.
-	texture(image) {
-		if (!image) return this.missingTexture('no descriptor');
+	// A PS5 texture (T#) read from guest memory and detiled by kyty_web.wasm, with every level and
+	// layer it views, as a view of the dimension the shader declares.
+	textureView(image) {
+		const dim = image?.dimension; // Decoder::ImageDimension: 1 1D, 3 2D, 4 3D, 5 2D array
+		const viewDimension = dim === 1 ? '1d' : dim === 4 ? '3d' : dim === 5 ? '2d-array' : '2d';
+		if (!image) return this.missingTexture('no descriptor', viewDimension);
 		// A texture at a colour target's address is that target's WebGPU texture (post-processing
 		// reads what earlier draws rendered), as long as this draw isn't rendering into it.
 		const w = image.tsharp;
 		const address = (w[0] + (w[1] & 0xff) * 2 ** 32) * 256;
 		const rendered = this.targets.get(address);
-		if (rendered && !this.currentTargets?.has(rendered)) return rendered.texture;
+		if (rendered && !this.currentTargets?.has(rendered) && (viewDimension === '2d' || viewDimension === '2d-array')) {
+			return rendered.texture.createView({ dimension: viewDimension });
+		}
 		// Other textures are cached by T# and re-read only when their guest bytes change, checked
 		// at most once per batch of draws.
-		const key = Array.prototype.join.call(w, ',');
+		const key = `${Array.prototype.join.call(w, ',')}/${dim ?? 0}`;
 		const cached = this.textures.get(key);
 		if (cached && (cached.batch === this.batch || this.kyty.hashGuestMemory(cached.address, cached.size) === cached.hash)) {
 			cached.batch = this.batch;
-			return cached.texture;
+			return cached.view;
 		}
-		const t = this.kyty.readTexture(w);
-		if (!t.ok) return this.missingTexture(t.error);
+		const t = this.kyty.readTexture(w, dim);
+		if (!t.ok) return this.missingTexture(t.error, viewDimension);
 		cached?.texture.destroy();
-		const texture = this.device.createTexture({ size: [t.width, t.height], format: t.format,
-			usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+		// Block-compressed textures are a whole number of 4x4 blocks in WebGPU.
 		const block = t.format.startsWith('bc') ? 4 : 1;
-		this.device.queue.writeTexture({ texture }, t.data, { bytesPerRow: t.bytesPerRow, rowsPerImage: Math.ceil(t.height / block) },
-			[Math.ceil(t.width / block) * block, Math.ceil(t.height / block) * block]);
-		this.textures.set(key, { texture, address: t.sourceAddress, size: t.sourceSize, hash: t.sourceHash, batch: this.batch });
+		const round = (v) => Math.ceil(v / block) * block;
+		const size = t.dimension === '1d' ? [t.width, 1, 1] : [round(t.width), round(t.height), t.slices];
+		const largest = t.dimension === '3d' ? Math.max(size[0], size[1], size[2]) : Math.max(size[0], size[1]);
+		const levels = t.levels.slice(0, Math.floor(Math.log2(largest)) + 1);
+		const texture = this.device.createTexture({ size, dimension: t.dimension, format: t.format, mipLevelCount: levels.length,
+			usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+		levels.forEach((level, mipLevel) => {
+			this.device.queue.writeTexture({ texture, mipLevel }, level.data, { bytesPerRow: level.bytesPerRow, rowsPerImage: level.rows },
+				[level.columns * block, level.rows * block, level.slices]);
+		});
+		const view = texture.createView({ dimension: t.view });
+		this.textures.set(key, { texture, view, address: t.sourceAddress, size: t.sourceSize, hash: t.sourceHash, batch: this.batch });
 		this.stats.textureUploads = (this.stats.textureUploads || 0) + 1;
-		return texture;
+		return view;
 	}
 
-	missingTexture(error) {
+	// A 1x1 stand-in for a texture that can't be read, of the dimension the shader declares.
+	missingTexture(error, viewDimension = '2d') {
 		this.stats.textureErrors = (this.stats.textureErrors || 0) + 1;
 		this.lastTextureError = error;
-		this.missing ??= this.device.createTexture({ size: [1, 1], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING });
-		return this.missing;
+		this.missing ??= {};
+		if (!this.missing[viewDimension]) {
+			const dimension = viewDimension === '3d' ? '3d' : viewDimension === '1d' ? '1d' : '2d';
+			const texture = this.device.createTexture({ size: [1, 1, 1], dimension, format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING });
+			this.missing[viewDimension] = texture.createView({ dimension: viewDimension });
+		}
+		return this.missing[viewDimension];
 	}
 
 	// A PS5 sampler (S#) as a WebGPU sampler.

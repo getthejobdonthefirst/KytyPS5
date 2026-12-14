@@ -128,6 +128,7 @@ emscripten::val PrepareBindings(const IR::Program& program, const IR::ResourceSn
 		entry.set("binding", IR::NativeBinding(stage, *kind));
 		entry.set("element", image.descriptor_index);
 		entry.set("storage", image.resource_class == IR::ImageResourceClass::Storage);
+		entry.set("dimension", static_cast<int>(image.dimension)); // Decoder::ImageDimension
 		const auto& d = resources.images[index];
 		entry.set("tsharp", emscripten::val::array(d.dwords.begin(), d.dwords.begin() + d.dword_count));
 		images.call<void>("push", entry);
@@ -160,13 +161,15 @@ emscripten::val PrepareBindings(const IR::Program& program, const IR::ResourceSn
 	return out;
 }
 
-emscripten::val ReadTextureJs(const emscripten::val& words_js) {
+// dimension_js: how the shader declares the image (Decoder::ImageDimension), or undefined.
+emscripten::val ReadTextureJs(const emscripten::val& words_js, const emscripten::val& dimension_js) {
 	auto words = emscripten::convertJSArrayToNumberVector<uint32_t>(words_js);
 	words.resize(8, 0u);
 	KytyWeb::SetTextureGuestRead(ReadGuestBytes);
 	KytyWeb::TextureData texture;
 	auto out = emscripten::val::object();
-	if (!KytyWeb::ReadTexture(words.data(), texture)) {
+	const int dimension = dimension_js.isNumber() ? dimension_js.as<int>() : 0;
+	if (!KytyWeb::ReadTexture(words.data(), texture, dimension)) {
 		out.set("ok", false);
 		out.set("error", texture.error);
 		return out;
@@ -182,6 +185,22 @@ emscripten::val ReadTextureJs(const emscripten::val& words_js) {
 	std::snprintf(hash, sizeof(hash), "%016llx", static_cast<unsigned long long>(texture.source_hash));
 	out.set("sourceHash", std::string(hash));
 	out.set("data", emscripten::val(emscripten::typed_memory_view(texture.data.size(), texture.data.data())).call<emscripten::val>("slice"));
+	out.set("slices", texture.slices);
+	out.set("dimension", texture.dimension);
+	out.set("view", texture.view);
+	auto levels = emscripten::val::array();
+	for (const auto& lv: texture.levels) {
+		auto l = emscripten::val::object();
+		l.set("width", lv.width);
+		l.set("height", lv.height);
+		l.set("slices", lv.slices);
+		l.set("rows", lv.rows);
+		l.set("columns", lv.columns);
+		l.set("bytesPerRow", lv.bytes_per_row);
+		l.set("data", emscripten::val(emscripten::typed_memory_view(lv.data.size(), lv.data.data())).call<emscripten::val>("slice"));
+		levels.call<void>("push", l);
+	}
+	out.set("levels", levels);
 	return out;
 }
 
@@ -396,5 +415,6 @@ EMSCRIPTEN_BINDINGS(kyty_shader) {
 	emscripten::function("setShaderMemory", &SetShaderMemory);
 	emscripten::function("readShaderMemory", &ReadShaderMemoryRange);
 	emscripten::function("readTexture", &ReadTextureJs);
+	emscripten::function("readTexture", +[](const emscripten::val& words) { return ReadTextureJs(words, emscripten::val::undefined()); });
 	emscripten::function("hashGuestMemory", &HashGuestMemory);
 }
