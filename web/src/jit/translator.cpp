@@ -15,6 +15,8 @@
 // - Anything the decoder doesn't handle ends the block and runs in the interpreter.
 
 #include "guest_cpu.h"
+#include "jit/emitter.h"
+#include "jit/sse.h"
 #include "jit/wasm_builder.h"
 #include "jit/x64_decoder.h"
 
@@ -28,296 +30,7 @@ using Wasm::Op::Block;
 
 namespace {
 
-constexpr uint32_t kMaxBlockInsns = 64;
-
-// Locals (param 0 is the machine pointer).
-enum : uint32_t { kM = 0, kA, kB, kR, kEa, kHost, kT, kCf, kOf, kAf, kV, kIdx, kLocalCount };
-
-const std::vector<Wasm::Type> kLocalTypes = {
-    Wasm::Type::I64, Wasm::Type::I64, Wasm::Type::I64, Wasm::Type::I64, Wasm::Type::I32,
-    Wasm::Type::I32, Wasm::Type::I32, Wasm::Type::I32, Wasm::Type::I32, Wasm::Type::I64,
-    Wasm::Type::I32};
-
-// Flag bits in Blink's representation.
-constexpr uint32_t kCF = 1u << 0, kPF = 1u << 2, kAF = 1u << 4, kZF = 1u << 6, kSF = 1u << 7,
-                   kOF = 1u << 11, kLazyParity = 0xff000000u;
-
-struct Layout {
-	uint32_t regs, ip, flags, tlb;
-};
-
-uint64_t Mask(uint8_t width) {
-	return width == 64 ? ~0ull : ((1ull << width) - 1);
-}
-
-bool ReadsFlags(const X64::Insn& in) {
-	switch (in.kind) {
-		case X64::Kind::Jcc:
-		case X64::Kind::Cmov:
-		case X64::Kind::Setcc:
-		case X64::Kind::Inc: // keep CF
-		case X64::Kind::Dec: return true;
-		default: return false;
-	}
-}
-
-bool WritesFlags(const X64::Insn& in) {
-	switch (in.kind) {
-		case X64::Kind::Alu:
-		case X64::Kind::Inc:
-		case X64::Kind::Dec:
-		case X64::Kind::Neg:
-		case X64::Kind::Shift:
-		case X64::Kind::Imul: return true;
-		default: return false;
-	}
-}
-
-bool EndsBlock(const X64::Insn& in) {
-	switch (in.kind) {
-		case X64::Kind::Jcc:
-		case X64::Kind::Jmp:
-		case X64::Kind::Call:
-		case X64::Kind::Ret: return true;
-		default: return false;
-	}
-}
-
-class Emitter {
-public:
-	explicit Emitter(const Layout& l): m_l(l) {}
-
-	Wasm::Code& Code() { return m_c; }
-
-	void LoadReg(uint8_t reg) {
-		m_c.Get(kM);
-		m_c.Mem(Wasm::Op::I64Load, m_l.regs + reg * 8u);
-	}
-
-	// Stores local `v` into a register with x86-64 width semantics.
-	void StoreReg(uint8_t reg, uint8_t width, uint32_t v) {
-		m_c.Get(kM);
-		if (width == 64) {
-			m_c.Get(v);
-		} else if (width == 32) {
-			m_c.Get(v), m_c.I64(0xffffffff), m_c.Op(Wasm::Op::I64And);
-		} else { // 8 or 16: merge into the low bits
-			LoadReg(reg), m_c.I64(static_cast<int64_t>(~Mask(width))), m_c.Op(Wasm::Op::I64And);
-			m_c.Get(v), m_c.I64(static_cast<int64_t>(Mask(width))), m_c.Op(Wasm::Op::I64And);
-			m_c.Op(Wasm::Op::I64Or);
-		}
-		m_c.Mem(Wasm::Op::I64Store, m_l.regs + reg * 8u);
-	}
-
-	void ExitTo(uint64_t ip, uint32_t executed) {
-		m_c.Get(kM), m_c.I64(static_cast<int64_t>(ip)), m_c.Mem(Wasm::Op::I64Store, m_l.ip);
-		m_c.I32(static_cast<int32_t>(executed * 2)), m_c.Op(Wasm::Op::Return);
-	}
-
-	// Computes the effective address of a memory operand into local kEa.
-	void EffectiveAddress(const X64::Operand& o, uint64_t next_ip) {
-		if (o.base == X64::kRipBase) {
-			m_c.I64(static_cast<int64_t>(next_ip + static_cast<uint64_t>(o.disp)));
-		} else {
-			bool have = false;
-			if (o.base != 0xff) {
-				LoadReg(o.base);
-				have = true;
-			}
-			if (o.index != 0xff) {
-				LoadReg(o.index);
-				if (o.scale != 1) {
-					m_c.I64(o.scale == 2 ? 1 : (o.scale == 4 ? 2 : 3)), m_c.Op(Wasm::Op::I64Shl);
-				}
-				if (have) {
-					m_c.Op(Wasm::Op::I64Add);
-				}
-				have = true;
-			}
-			if (!have) {
-				m_c.I64(o.disp);
-			} else if (o.disp != 0) {
-				m_c.I64(o.disp), m_c.Op(Wasm::Op::I64Add);
-			}
-		}
-		m_c.Set(kEa);
-	}
-
-	// Translates kEa to a host pointer in kHost, leaving the block on a miss that can't be served.
-	void Translate(uint32_t size, bool write, uint64_t insn_ip, uint32_t index) {
-		// idx = tlb + ((ea >> 12) & 4095) * 16
-		m_c.Get(kEa), m_c.I64(12), m_c.Op(Wasm::Op::I64ShrU), m_c.Op(Wasm::Op::I32WrapI64);
-		m_c.I32(4095), m_c.Op(Wasm::Op::I32And), m_c.I32(4), m_c.Op(Wasm::Op::I32Shl);
-		m_c.I32(static_cast<int32_t>(m_l.tlb)), m_c.Op(Wasm::Op::I32Add), m_c.Set(kIdx);
-		// hit = tag == (ea >> 12) + 1 && (!write || writable) && (ea & 4095) <= 4096 - size
-		m_c.Get(kIdx), m_c.Mem(Wasm::Op::I64Load, 0);
-		m_c.Get(kEa), m_c.I64(12), m_c.Op(Wasm::Op::I64ShrU), m_c.I64(1), m_c.Op(Wasm::Op::I64Add);
-		m_c.Op(Wasm::Op::I64Eq);
-		if (write) {
-			m_c.Get(kIdx), m_c.Mem(Wasm::Op::I32Load, 12), m_c.Op(Wasm::Op::I32And);
-		}
-		m_c.Get(kEa), m_c.Op(Wasm::Op::I32WrapI64), m_c.I32(4095), m_c.Op(Wasm::Op::I32And);
-		m_c.I32(static_cast<int32_t>(4096 - size)), m_c.Op(Wasm::Op::I32LeU);
-		m_c.Op(Wasm::Op::I32And);
-		m_c.Op(Wasm::Op::If), m_c.Byte(Wasm::kBlockVoid);
-		{
-			m_c.Get(kIdx), m_c.Mem(Wasm::Op::I32Load, 8);
-			m_c.Get(kEa), m_c.Op(Wasm::Op::I32WrapI64), m_c.I32(4095), m_c.Op(Wasm::Op::I32And);
-			m_c.Op(Wasm::Op::I32Add), m_c.Set(kHost);
-		}
-		m_c.Op(Wasm::Op::Else);
-		{
-			m_c.Get(kEa), m_c.I32(static_cast<int32_t>(size)), m_c.I32(write ? 1 : 0);
-			m_c.Op(Wasm::Op::Call), m_c.U32(0);
-			m_c.Tee(kHost), m_c.Op(Wasm::Op::I32Eqz);
-			m_c.Op(Wasm::Op::If), m_c.Byte(Wasm::kBlockVoid);
-			m_c.Get(kM), m_c.I64(static_cast<int64_t>(insn_ip)), m_c.Mem(Wasm::Op::I64Store, m_l.ip);
-			m_c.I32(static_cast<int32_t>(index * 2 + 1)), m_c.Op(Wasm::Op::Return);
-			m_c.Op(Wasm::Op::End);
-		}
-		m_c.Op(Wasm::Op::End);
-	}
-
-	// Loads from kHost with the given width, zero-extended to i64.
-	void LoadHost(uint8_t width) {
-		m_c.Get(kHost);
-		switch (width) {
-			case 8: m_c.Mem(Wasm::Op::I64Load8U, 0); break;
-			case 16: m_c.Mem(Wasm::Op::I64Load16U, 0); break;
-			case 32: m_c.Mem(Wasm::Op::I64Load32U, 0); break;
-			default: m_c.Mem(Wasm::Op::I64Load, 0); break;
-		}
-	}
-
-	void StoreHost(uint8_t width, uint32_t v) {
-		m_c.Get(kHost), m_c.Get(v);
-		switch (width) {
-			case 8: m_c.Mem(Wasm::Op::I64Store8, 0); break;
-			case 16: m_c.Mem(Wasm::Op::I64Store16, 0); break;
-			case 32: m_c.Mem(Wasm::Op::I64Store32, 0); break;
-			default: m_c.Mem(Wasm::Op::I64Store, 0); break;
-		}
-	}
-
-	// Pushes an operand's value (zero-extended from `width`) onto the wasm stack. Memory operands
-	// must already be translated into kHost.
-	void Value(const X64::Operand& o, uint8_t width) {
-		switch (o.type) {
-			case X64::Operand::Type::Reg:
-				LoadReg(o.reg);
-				if (width != 64) {
-					m_c.I64(static_cast<int64_t>(Mask(width))), m_c.Op(Wasm::Op::I64And);
-				}
-				break;
-			case X64::Operand::Type::Imm:
-				m_c.I64(static_cast<int64_t>(static_cast<uint64_t>(o.imm) & Mask(width)));
-				break;
-			case X64::Operand::Type::Mem: LoadHost(width); break;
-			default: m_c.Op(Wasm::Op::Unreachable); break;
-		}
-	}
-
-	// Pushes the i32 value of condition code `cond` evaluated on the current flags.
-	void Condition(uint8_t cond) {
-		auto bit = [this](uint32_t n) {
-			m_c.Get(kM), m_c.Mem(Wasm::Op::I32Load, m_l.flags);
-			m_c.I32(static_cast<int32_t>(n)), m_c.Op(Wasm::Op::I32ShrU);
-			m_c.I32(1), m_c.Op(Wasm::Op::I32And);
-		};
-		switch (cond >> 1) {
-			case 0: bit(11); break;                                       // O
-			case 1: bit(0); break;                                        // B
-			case 2: bit(6); break;                                        // Z
-			case 3: bit(0), bit(6), m_c.Op(Wasm::Op::I32Or); break;       // BE
-			case 4: bit(7); break;                                        // S
-			case 5:                                                       // P
-				m_c.Get(kM), m_c.Mem(Wasm::Op::I32Load, m_l.flags);
-				m_c.I32(24), m_c.Op(Wasm::Op::I32ShrU), m_c.Op(Wasm::Op::I32Popcnt);
-				m_c.I32(1), m_c.Op(Wasm::Op::I32And), m_c.Op(Wasm::Op::I32Eqz);
-				break;
-			case 6: bit(7), bit(11), m_c.Op(Wasm::Op::I32Xor); break;     // L
-			case 7:                                                       // LE
-				bit(6), bit(7), bit(11), m_c.Op(Wasm::Op::I32Xor), m_c.Op(Wasm::Op::I32Or);
-				break;
-		}
-		if ((cond & 1) != 0) {
-			m_c.Op(Wasm::Op::I32Eqz);
-		}
-	}
-
-	// i32 of (local >> shift) & 1 for an i64 local.
-	void Bit64(uint32_t local, uint32_t shift) {
-		m_c.Get(local), m_c.I64(shift), m_c.Op(Wasm::Op::I64ShrU), m_c.Op(Wasm::Op::I32WrapI64);
-		m_c.I32(1), m_c.Op(Wasm::Op::I32And);
-	}
-
-	// Writes flags from kR (result, already masked to `width`) and kCf/kOf/kAf.
-	void StoreFlags(uint8_t width) {
-		m_c.Get(kM);
-		m_c.Get(kM), m_c.Mem(Wasm::Op::I32Load, m_l.flags);
-		m_c.I32(static_cast<int32_t>(~(kCF | kPF | kAF | kZF | kSF | kOF | kLazyParity)));
-		m_c.Op(Wasm::Op::I32And);
-		m_c.Get(kCf), m_c.Op(Wasm::Op::I32Or);
-		m_c.Get(kAf), m_c.I32(4), m_c.Op(Wasm::Op::I32Shl), m_c.Op(Wasm::Op::I32Or);
-		m_c.Get(kR), m_c.Op(Wasm::Op::I64Eqz), m_c.I32(6), m_c.Op(Wasm::Op::I32Shl);
-		m_c.Op(Wasm::Op::I32Or);
-		Bit64(kR, width - 1u), m_c.I32(7), m_c.Op(Wasm::Op::I32Shl), m_c.Op(Wasm::Op::I32Or);
-		m_c.Get(kOf), m_c.I32(11), m_c.Op(Wasm::Op::I32Shl), m_c.Op(Wasm::Op::I32Or);
-		m_c.Get(kR), m_c.Op(Wasm::Op::I32WrapI64), m_c.I32(24), m_c.Op(Wasm::Op::I32Shl);
-		m_c.Op(Wasm::Op::I32Or);
-		m_c.Mem(Wasm::Op::I32Store, m_l.flags);
-	}
-
-	void SetLocalI32Zero(uint32_t l) { m_c.I32(0), m_c.Set(l); }
-
-	void OldCarry() {
-		m_c.Get(kM), m_c.Mem(Wasm::Op::I32Load, m_l.flags), m_c.I32(1), m_c.Op(Wasm::Op::I32And);
-		m_c.Set(kCf);
-	}
-
-	// af = ((a ^ b ^ r) >> 4) & 1
-	void AuxCarry() {
-		m_c.Get(kA), m_c.Get(kB), m_c.Op(Wasm::Op::I64Xor), m_c.Get(kR), m_c.Op(Wasm::Op::I64Xor);
-		m_c.Set(kV);
-		Bit64(kV, 4), m_c.Set(kAf);
-	}
-
-	// Add/sub flags (cf, of, af) from kA, kB, kR.
-	void AddFlags(uint8_t width, bool keep_cf) {
-		if (keep_cf) {
-			OldCarry();
-		} else {
-			m_c.Get(kR), m_c.Get(kA), m_c.Op(Wasm::Op::I64LtU), m_c.Set(kCf);
-		}
-		m_c.Get(kA), m_c.Get(kR), m_c.Op(Wasm::Op::I64Xor);
-		m_c.Get(kB), m_c.Get(kR), m_c.Op(Wasm::Op::I64Xor), m_c.Op(Wasm::Op::I64And), m_c.Set(kV);
-		Bit64(kV, width - 1u), m_c.Set(kOf);
-		AuxCarry();
-	}
-
-	void SubFlags(uint8_t width, bool keep_cf) {
-		if (keep_cf) {
-			OldCarry();
-		} else {
-			m_c.Get(kA), m_c.Get(kB), m_c.Op(Wasm::Op::I64LtU), m_c.Set(kCf);
-		}
-		m_c.Get(kA), m_c.Get(kB), m_c.Op(Wasm::Op::I64Xor);
-		m_c.Get(kA), m_c.Get(kR), m_c.Op(Wasm::Op::I64Xor), m_c.Op(Wasm::Op::I64And), m_c.Set(kV);
-		Bit64(kV, width - 1u), m_c.Set(kOf);
-		AuxCarry();
-	}
-
-	void MaskR(uint8_t width) {
-		if (width != 64) {
-			m_c.Get(kR), m_c.I64(static_cast<int64_t>(Mask(width))), m_c.Op(Wasm::Op::I64And);
-			m_c.Set(kR);
-		}
-	}
-
-private:
-	const Layout& m_l;
-	Wasm::Code    m_c;
-};
+uint32_t g_max_block_insns = 64; // lowered by tests to find a bad instruction
 
 int Install(const std::vector<uint8_t>& bytes);
 
@@ -336,15 +49,19 @@ int Install(const std::vector<uint8_t>& bytes) {
 
 } // namespace
 
+extern "C" void kyty_jit_set_max_block(uint32_t n) {
+	g_max_block_insns = n < 1 ? 1 : (n > 64 ? 64 : n);
+}
+
 extern "C" int kyty_jit_compile(uint64_t start_ip) {
 	Layout l{};
-	kyty_jit_layout(&l.regs, &l.ip, &l.flags, &l.tlb);
+	kyty_jit_layout(&l.regs, &l.ip, &l.flags, &l.tlb, &l.xmm);
 
 	// Decode the block.
 	std::vector<X64::Insn> insns;
 	std::vector<uint64_t>  addrs;
 	uint64_t               ip = start_ip;
-	while (insns.size() < kMaxBlockInsns) {
+	while (insns.size() < g_max_block_insns) {
 		uint8_t buf[16] = {};
 		// Read as many of the next 15 bytes as are mapped.
 		uint32_t n = 0;
@@ -513,11 +230,8 @@ extern "C" int kyty_jit_compile(uint64_t start_ip) {
 						e.AddFlags(w, true);
 					} else {
 						e.SubFlags(w, in.kind == X64::Kind::Dec);
-						if (in.kind == X64::Kind::Neg) {
-							// CF = source != 0. Blink also reports AF = CF for neg; match it so
-							// the interpreter and translated code agree.
-							c.Get(kB), c.Op(Wasm::Op::I64Eqz), c.Op(Wasm::Op::I32Eqz), c.Tee(kCf);
-							c.Set(kAf);
+						if (in.kind == X64::Kind::Neg) { // CF = source != 0
+							c.Get(kB), c.Op(Wasm::Op::I64Eqz), c.Op(Wasm::Op::I32Eqz), c.Set(kCf);
 						}
 					}
 					e.StoreFlags(w);
@@ -659,6 +373,8 @@ extern "C" int kyty_jit_compile(uint64_t start_ip) {
 				break;
 
 			case X64::Kind::Jmp: e.ExitTo(in.target, idx + 1); break;
+
+			case X64::Kind::Sse: EmitSse(e, in, at, next, idx, flags); break;
 
 			default: c.Op(Wasm::Op::Unreachable); break;
 		}

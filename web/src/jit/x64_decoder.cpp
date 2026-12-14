@@ -30,6 +30,7 @@ struct Reader {
 
 struct Prefixes {
 	bool    osz = false;
+	uint8_t rep = 0; // 0xf2 or 0xf3
 	bool    rex = false;
 	uint8_t rex_w = 0, rex_r = 0, rex_x = 0, rex_b = 0;
 };
@@ -95,6 +96,213 @@ bool IsHighByteReg(const Operand& o, const Prefixes& px) {
 	return o.type == Operand::Type::Reg && !px.rex && o.reg >= 4 && o.reg < 8;
 }
 
+bool IsSseOpcode(uint8_t op2) {
+	switch (op2) {
+		case 0x10: case 0x11: case 0x14: case 0x15: case 0x28: case 0x29: case 0x2a: case 0x2c:
+		case 0x2d: case 0x2e: case 0x2f: case 0x51: case 0x54: case 0x55: case 0x56: case 0x57:
+		case 0x58: case 0x59: case 0x5a: case 0x5b: case 0x5c: case 0x5d: case 0x5e: case 0x5f:
+		case 0x62: case 0x66: case 0x6a: case 0x6c: case 0x6d: case 0x6e: case 0x6f: case 0x70:
+		case 0x72: case 0x73: case 0x76: case 0x7e: case 0x7f: case 0xc2: case 0xc6: case 0xd4:
+		case 0xd6: case 0xdb: case 0xdf: case 0xeb: case 0xef: case 0xfa: case 0xfb: case 0xfe:
+			return true;
+		default: return false;
+	}
+}
+
+// Decodes the SSE instruction after 0f `op2`. Returns false if it isn't supported.
+bool DecodeSse(Reader& r, const Prefixes& px, uint8_t op2, Insn& in) {
+	enum { kNone, k66, kF3, kF2 } pfx;
+	if (px.rep == 0xf3) {
+		pfx = kF3;
+	} else if (px.rep == 0xf2) {
+		pfx = kF2;
+	} else {
+		pfx = px.osz ? k66 : kNone;
+	}
+	if (px.rep != 0 && px.osz) {
+		return false;
+	}
+	ModRm m;
+	// Default shape: xmm dst (reg field), xmm/mem src (r/m field).
+	auto load_form = [&]() {
+		in.src = ReadModRm(r, px, m);
+		in.dst = RegOp(m.reg);
+	};
+	auto store_form = [&]() {
+		in.dst = ReadModRm(r, px, m);
+		in.src = RegOp(m.reg);
+	};
+	auto float_kind = [&]() { // ps / pd / ss / sd
+		in.fsize  = (pfx == k66 || pfx == kF2) ? 64 : 32;
+		in.scalar = pfx == kF3 || pfx == kF2;
+	};
+	const uint8_t gpr_width = px.rex_w != 0 ? 64 : 32;
+
+	switch (op2) {
+		case 0x10:
+		case 0x11:
+			if (pfx == kF3 || pfx == kF2) {
+				in.sse   = SseOp::MovScalar;
+				in.fsize = pfx == kF3 ? 32 : 64;
+			} else {
+				in.sse = SseOp::MovUnaligned;
+			}
+			op2 == 0x10 ? load_form() : store_form();
+			return true;
+		case 0x28:
+		case 0x29:
+			if (pfx != kNone && pfx != k66) return false;
+			in.sse = SseOp::MovAligned;
+			op2 == 0x28 ? load_form() : store_form();
+			return true;
+		case 0x6f:
+		case 0x7f:
+			if (pfx != k66 && pfx != kF3) return false;
+			in.sse = pfx == k66 ? SseOp::MovAligned : SseOp::MovUnaligned;
+			op2 == 0x6f ? load_form() : store_form();
+			return true;
+		case 0x6e:
+			if (pfx != k66) return false;
+			in.sse   = SseOp::MovdToXmm;
+			in.width = gpr_width;
+			load_form();
+			return true;
+		case 0x7e:
+			if (pfx == k66) {
+				in.sse   = SseOp::MovdFromXmm;
+				in.width = gpr_width;
+				store_form();
+				return true;
+			}
+			if (pfx == kF3) {
+				in.sse = SseOp::MovqLoad;
+				load_form();
+				return true;
+			}
+			return false;
+		case 0xd6:
+			if (pfx != k66) return false;
+			in.sse = SseOp::MovqStore;
+			store_form();
+			return true;
+		case 0x51: case 0x58: case 0x59: case 0x5c: case 0x5d: case 0x5e: case 0x5f:
+			float_kind();
+			in.sse = op2 == 0x51 ? SseOp::Sqrt
+			       : op2 == 0x58 ? SseOp::Add
+			       : op2 == 0x59 ? SseOp::Mul
+			       : op2 == 0x5c ? SseOp::Sub
+			       : op2 == 0x5d ? SseOp::Min
+			       : op2 == 0x5e ? SseOp::Div
+			                     : SseOp::Max;
+			load_form();
+			return true;
+		case 0x54: case 0x55: case 0x56: case 0x57:
+			if (pfx != kNone && pfx != k66) return false;
+			in.sse = op2 == 0x54 ? SseOp::And : op2 == 0x55 ? SseOp::AndN : op2 == 0x56 ? SseOp::Or : SseOp::Xor;
+			load_form();
+			return true;
+		case 0xdb: case 0xdf: case 0xeb: case 0xef:
+			if (pfx != k66) return false;
+			in.sse = op2 == 0xdb ? SseOp::And : op2 == 0xdf ? SseOp::AndN : op2 == 0xeb ? SseOp::Or : SseOp::Xor;
+			load_form();
+			return true;
+		case 0xfe: case 0xfa: case 0xd4: case 0xfb: case 0x76: case 0x66:
+			if (pfx != k66) return false;
+			in.sse = op2 == 0xfe ? SseOp::PAddD : op2 == 0xfa ? SseOp::PSubD : op2 == 0xd4 ? SseOp::PAddQ
+			       : op2 == 0xfb ? SseOp::PSubQ : op2 == 0x76 ? SseOp::PCmpEqD : SseOp::PCmpGtD;
+			load_form();
+			return true;
+		case 0xc2:
+			float_kind();
+			in.sse = SseOp::Cmp;
+			load_form();
+			in.imm8 = r.U8();
+			return in.imm8 < 8;
+		case 0xc6:
+			if (pfx != kNone) return false;
+			in.sse = SseOp::Shufps;
+			load_form();
+			in.imm8 = r.U8();
+			return true;
+		case 0x70:
+			if (pfx != k66) return false;
+			in.sse = SseOp::Pshufd;
+			load_form();
+			in.imm8 = r.U8();
+			return true;
+		case 0x14: case 0x15:
+			if (pfx == kNone) {
+				in.sse = op2 == 0x14 ? SseOp::UnpckLo32 : SseOp::UnpckHi32;
+			} else if (pfx == k66) {
+				in.sse = op2 == 0x14 ? SseOp::UnpckLo64 : SseOp::UnpckHi64;
+			} else {
+				return false;
+			}
+			load_form();
+			return true;
+		case 0x62: case 0x6a: case 0x6c: case 0x6d:
+			if (pfx != k66) return false;
+			in.sse = op2 == 0x62 ? SseOp::UnpckLo32 : op2 == 0x6a ? SseOp::UnpckHi32
+			       : op2 == 0x6c ? SseOp::UnpckLo64 : SseOp::UnpckHi64;
+			load_form();
+			return true;
+		case 0x72:
+		case 0x73: {
+			if (pfx != k66) return false;
+			in.dst    = ReadModRm(r, px, m);
+			uint8_t n = m.reg & 7;
+			if (in.dst.type != Operand::Type::Reg) return false;
+			if (n == 2) {
+				in.shift = ShiftOp::Shr;
+			} else if (n == 6) {
+				in.shift = ShiftOp::Shl;
+			} else if (n == 4 && op2 == 0x72) {
+				in.shift = ShiftOp::Sar;
+			} else {
+				return false; // psrldq/pslldq and friends
+			}
+			in.sse  = op2 == 0x72 ? SseOp::PShiftD : SseOp::PShiftQ;
+			in.imm8 = r.U8();
+			return true;
+		}
+		case 0x5b:
+			in.sse = pfx == kNone ? SseOp::CvtDq2Ps : pfx == k66 ? SseOp::CvtPs2Dq : SseOp::CvtTPs2Dq;
+			if (pfx == kF2) return false;
+			load_form();
+			return true;
+		case 0x2a:
+			if (pfx != kF3 && pfx != kF2) return false;
+			in.sse   = SseOp::CvtSi2F;
+			in.fsize = pfx == kF3 ? 32 : 64;
+			in.width = gpr_width;
+			load_form();
+			return true;
+		case 0x2c:
+		case 0x2d:
+			if (pfx != kF3 && pfx != kF2) return false;
+			in.sse   = SseOp::CvtF2Si;
+			in.fsize = pfx == kF3 ? 32 : 64;
+			in.width = gpr_width;
+			in.trunc = op2 == 0x2c;
+			load_form(); // dst is a general register here
+			return true;
+		case 0x5a:
+			if (pfx != kF3 && pfx != kF2) return false;
+			in.sse   = SseOp::CvtF2F;
+			in.fsize = pfx == kF3 ? 32 : 64;
+			load_form();
+			return true;
+		case 0x2e:
+		case 0x2f:
+			if (pfx != kNone && pfx != k66) return false;
+			in.sse   = SseOp::Comis;
+			in.fsize = pfx == k66 ? 64 : 32;
+			load_form();
+			return true;
+		default: return false;
+	}
+}
+
 } // namespace
 
 Insn Decode(const uint8_t* bytes, uint64_t ip) {
@@ -108,6 +316,9 @@ Insn Decode(const uint8_t* bytes, uint64_t ip) {
 		uint8_t b = r.p[r.pos];
 		if (b == 0x66) {
 			px.osz = true;
+			r.pos++;
+		} else if (b == 0xf2 || b == 0xf3) {
+			px.rep = b;
 			r.pos++;
 		} else {
 			break;
@@ -141,6 +352,15 @@ Insn Decode(const uint8_t* bytes, uint64_t ip) {
 
 	if (op == 0x0f) {
 		uint8_t op2 = r.U8();
+		if (IsSseOpcode(op2)) {
+			if (!DecodeSse(r, px, op2, in)) {
+				return Insn{};
+			}
+			return finish(Kind::Sse);
+		}
+		if (px.rep != 0) {
+			return in;
+		}
 		if (op2 == 0x1f) { // multi-byte nop
 			ReadModRm(r, px, m);
 			return finish(Kind::Nop);
@@ -191,7 +411,7 @@ Insn Decode(const uint8_t* bytes, uint64_t ip) {
 	}
 
 	// Everything below handles 32/64-bit operand sizes only, except the byte stores.
-	if (px.osz && op != 0x90) {
+	if (px.rep != 0 || (px.osz && op != 0x90)) {
 		return in;
 	}
 

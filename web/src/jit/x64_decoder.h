@@ -30,10 +30,34 @@ enum class Kind : uint8_t {
 	Jmp,
 	Call,
 	Ret,
+	Sse,     // see SseOp
 };
 
 enum class Alu : uint8_t { Add, Or, Adc, Sbb, And, Sub, Xor, Cmp, Test };
 enum class ShiftOp : uint8_t { Shl, Shr, Sar };
+
+// SSE/SSE2 operations. `fsize` is the float element size (32/64); `scalar` selects the ss/sd
+// forms, which only touch the low element.
+enum class SseOp : uint8_t {
+	MovAligned,   // movaps/movapd/movdqa (128-bit, 16-byte aligned memory)
+	MovUnaligned, // movups/movupd/movdqu
+	MovScalar,    // movss/movsd
+	MovdToXmm,    // movd/movq xmm, r/m (zero upper)
+	MovdFromXmm,  // movd/movq r/m, xmm
+	MovqLoad,     // movq xmm, xmm/m64 (zero upper)
+	MovqStore,    // movq xmm/m64, xmm
+	Add, Sub, Mul, Div, Min, Max, Sqrt,
+	And, AndN, Or, Xor,
+	PAddD, PSubD, PAddQ, PSubQ, PCmpEqD, PCmpGtD,
+	Cmp,          // cmpps/cmpss/... with predicate imm8
+	Shufps, Pshufd, UnpckLo32, UnpckHi32, UnpckLo64, UnpckHi64,
+	PShiftD, PShiftQ, // immediate count; `shift` gives the direction
+	CvtDq2Ps, CvtPs2Dq, CvtTPs2Dq,
+	CvtSi2F,      // cvtsi2ss/sd from r/m32/64
+	CvtF2Si,      // cvt(t)ss2si/cvt(t)sd2si to r32/64; `trunc` selects truncation
+	CvtF2F,       // cvtss2sd / cvtsd2ss (fsize = source size)
+	Comis,        // (u)comiss/(u)comisd
+};
 
 struct Operand {
 	enum class Type : uint8_t { None, Reg, Mem, Imm } type = Type::None;
@@ -60,6 +84,11 @@ struct Insn {
 	Operand  src;
 	Operand  src2;
 	uint64_t target = 0;     // Jcc/Jmp/Call absolute target
+	SseOp    sse    = SseOp::Add;
+	uint8_t  fsize  = 32;
+	bool     scalar = false;
+	bool     trunc  = false;
+	uint8_t  imm8   = 0;
 };
 
 // Decodes one instruction at guest address `ip` from `bytes` (at least 15 readable bytes).

@@ -5,9 +5,10 @@ run PS5 games.** It has two pages:
 
 - **`run.html` runs x86-64 guest code in the browser.** An ELF is parsed with KytyPS5's
   `Loader::Elf64`, its segments are loaded into the [Blink](https://github.com/jart/blink) x86-64
-  interpreter compiled to WebAssembly, and imported calls are serviced in JavaScript. It ships with
-  `guest/demo.elf`, a small test program that animates a framebuffer and moves a square with the
-  arrow keys or a gamepad.
+  interpreter compiled to WebAssembly, hot code is translated to WebAssembly, and imported calls
+  are serviced in JavaScript. It ships with two test programs: `guest/demo.elf` animates a
+  framebuffer with integer code and moves a square with the arrow keys or a gamepad, and
+  `guest/sse_demo.elf` renders an animated Julia set with SSE scalar and packed float math.
 - **`index.html` is an ELF inspector and PM4 decoder.** It uses `src/loader/elf.cpp` to show the
   entry point, segments and needed modules of an `eboot.bin`, `.elf` or `.prx`, and
   `src/graphics/guest_gpu/pm4.cpp` to decode a GPU command buffer.
@@ -79,19 +80,37 @@ into straight-line blocks that end at control flow, analyze liveness, and emit r
   that instruction, and the interpreter runs it, so faults stay precise.
 - **Flags** are only computed when a later instruction can observe them (backwards liveness over
   the block), in Blink's format, including lazy parity.
-- **Coverage.** `mov`, `movzx`/`movsx`/`movsxd`, `lea`, `add`/`or`/`and`/`sub`/`xor`/`cmp`/`test`,
-  `inc`/`dec`/`neg`/`not`, shifts by an immediate, `imul`, `cmovcc`, `setcc`, `push`/`pop`,
-  `jcc`/`jmp`/`call`/`ret` (direct), and nops, at 32 and 64 bits plus byte stores. Everything
-  else (SSE/AVX, 8/16-bit arithmetic, `adc`/`sbb`, string instructions, indirect branches)
-  ends the block and runs in the interpreter.
+- **Integer coverage.** `mov`, `movzx`/`movsx`/`movsxd`, `lea`,
+  `add`/`or`/`and`/`sub`/`xor`/`cmp`/`test`, `inc`/`dec`/`neg`/`not`, shifts by an immediate,
+  `imul`, `cmovcc`, `setcc`, `push`/`pop`, `jcc`/`jmp`/`call`/`ret` (direct), and nops, at 32 and
+  64 bits plus byte stores.
+- **SSE/SSE2 coverage** (`web/src/jit/sse.cpp`), using WebAssembly SIMD for packed operations:
+  `movaps`/`movups`/`movdqa`/`movdqu`/`movss`/`movsd`/`movd`/`movq`; `add`/`sub`/`mul`/`div`/
+  `min`/`max`/`sqrt` in ps/pd/ss/sd forms; `and`/`andn`/`or`/`xor` (ps/pd and `p*`);
+  `paddd`/`psubd`/`paddq`/`psubq`/`pcmpeqd`/`pcmpgtd`; `cmpps`/`cmpss`/`cmppd`/`cmpsd`;
+  `shufps`/`pshufd`/unpack low/high; `pslld`/`psrld`/`psrad`/`psllq`/`psrlq` by an immediate;
+  `cvtdq2ps`/`cvtps2dq`/`cvttps2dq`/`cvtsi2ss`/`cvtsi2sd`/`cvt(t)ss2si`/`cvt(t)sd2si`/
+  `cvtss2sd`/`cvtsd2ss`; `comiss`/`ucomiss`/`comisd`/`ucomisd`. Float-to-integer conversions
+  return 0x80000000 for out-of-range values as on x86, `min`/`max` follow x86 NaN rules, and
+  aligned 128-bit accesses check alignment. The MXCSR rounding mode is assumed to be the default
+  (round to nearest).
+- **Everything else** (AVX, 8/16-bit arithmetic, `adc`/`sbb`, string instructions, indirect
+  branches, other SSE) ends the block and runs in the interpreter.
 - **Each block is its own WebAssembly module** that imports the main module's memory and a
   translation helper, and is added to the function table.
 - **Not handled yet:** self-modifying code. Writes to code that has already been translated are
   not detected.
 
 `web/tests/jit_difftest.mjs` runs a guest twice in lockstep, translated and interpreted, and
-compares every register, `rip` and the flags after each translated block. On the demo it checks
-about 2.5 million instructions with no differences.
+compares every general register, `rip`, the flags and all 16 xmm registers after each translated
+block. `MAX_BLOCK=1` translates one instruction per block to pinpoint a wrong translation. On the
+integer demo it checks about 2.5 million instructions and on the SSE demo about 85 million, with
+no differences. AF is masked by default: the translator computes it as hardware does, while
+Blink's interpreter differs for `inc`/`dec`/`neg`, and 64-bit code never reads it.
+
+The lockstep test also found a bug in Blink itself: `cmpps`/`cmpss`/`cmppd`/`cmpsd` wrote the
+comparison result as the float -1.0 instead of an all-ones mask. `web/blink_overrides/ssefloat.c`
+is Blink's file with that fixed, and the build uses it in place of the original.
 
 ## Performance
 
@@ -104,8 +123,16 @@ Measured with Node 24 on the build machine, best of five runs of 300 demo frames
 | + full LTO (`-flto`) and `hlt` trap stubs | about 34 |
 | + x86-64 to WebAssembly translator | about 350 |
 
-With the translator the demo's CPU work runs at over 800 fps in Node; in the browser it is capped
-by the display refresh rate. WebAssembly SIMD (`-msimd128`) made no difference to the interpreter.
+With the translator the integer demo's CPU work runs at over 700 fps in Node; in the browser it is
+capped by the display refresh rate. WebAssembly SIMD (`-msimd128`) made no difference to the
+interpreter.
+
+The SSE demo needs about 21 million instructions per frame:
+
+| Build | Million instructions/s | fps |
+| --- | --- | --- |
+| Integer-only translator | 59 | 3 |
+| + SSE translation | about 570 (520 in Chromium) | about 27 (25 in Chromium) |
 
 The build uses WebAssembly exception handling, so it needs a browser from 2022 or later (Chrome 95,
 Firefox 100, Safari 15.2).
@@ -129,10 +156,10 @@ No files outside `web/` were changed, apart from `.gitmodules`.
 KytyPS5 is a translation layer. It loads the game's x86-64 code into memory and jumps straight into
 it on the host CPU. Running that in a browser needs:
 
-1. **A much faster CPU.** With the translator, simple integer code runs at about 350 million
-   instructions per second on one thread. A PS5 game runs billions per second on several cores,
-   mostly with SSE/AVX floating point and vector code that the translator doesn't cover yet, so
-   it is still on the order of 30 times or more too slow, before counting threads.
+1. **A much faster CPU.** With the translator, integer and SSE code runs at roughly 350 to 570
+   million instructions per second on one thread. A PS5 game runs billions per second on several
+   cores and uses AVX/AVX2, which isn't translated yet, so it is still well over ten times too
+   slow on one core, before counting threads.
 2. **A new memory model.** The desktop build reserves fixed host address ranges up to about 1 TB
    and relies on `mmap`, `mprotect` and fault signals to track GPU memory. WebAssembly has a flat
    heap of at most 4 to 16 GB and no page protection.
@@ -145,7 +172,8 @@ it on the host CPU. Running that in a browser needs:
    import hundreds of functions from system modules by NID. The HLE table here covers five
    functions for the demo.
 
-Possible next steps, in rough order of effort: translate SSE scalar and vector instructions, chain
-translated blocks directly instead of returning to the run loop, port `src/loader/runtimeLinker.cpp` so it resolves a
+Possible next steps, in rough order of effort: chain translated blocks directly instead of
+returning to the run loop, keep hot registers in WebAssembly locals within a block, translate AVX,
+port `src/loader/runtimeLinker.cpp` so it resolves a
 module's imports to trap stubs by NID, then hook a few HLE libraries such as `libKernel` and
 `libVideoOut`, then decode PS5 shaders with the shader recompiler and translate them to WGSL.

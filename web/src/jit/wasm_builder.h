@@ -8,7 +8,7 @@
 
 namespace Jit::Wasm {
 
-enum class Type : uint8_t { I32 = 0x7f, I64 = 0x7e };
+enum class Type : uint8_t { I32 = 0x7f, I64 = 0x7e, F32 = 0x7d, F64 = 0x7c, V128 = 0x7b };
 
 namespace Op {
 constexpr uint8_t Unreachable = 0x00;
@@ -73,7 +73,55 @@ constexpr uint8_t I32WrapI64  = 0xa7;
 constexpr uint8_t I64ExtendI32S = 0xac;
 constexpr uint8_t I64ExtendI32U = 0xad;
 constexpr uint8_t I64Extend32S  = 0xc4;
+constexpr uint8_t I32Mul        = 0x6c;
+constexpr uint8_t I64ExtendI32SOp = 0xac;
+constexpr uint8_t F32Load       = 0x2a;
+constexpr uint8_t F64Load       = 0x2b;
+constexpr uint8_t F32Store      = 0x38;
+constexpr uint8_t F64Store      = 0x39;
+constexpr uint8_t F32Const      = 0x43;
+constexpr uint8_t F64Const      = 0x44;
+constexpr uint8_t F32Eq = 0x5b, F32Ne = 0x5c, F32Lt = 0x5d, F32Gt = 0x5e, F32Le = 0x5f, F32Ge = 0x60;
+constexpr uint8_t F64Eq = 0x61, F64Ne = 0x62, F64Lt = 0x63, F64Gt = 0x64, F64Le = 0x65, F64Ge = 0x66;
+constexpr uint8_t F32Nearest = 0x90, F32Sqrt = 0x91, F32Add = 0x92, F32Sub = 0x93, F32Mul = 0x94,
+                  F32Div = 0x95;
+constexpr uint8_t F64Nearest = 0x9e, F64Sqrt = 0x9f, F64Add = 0xa0, F64Sub = 0xa1, F64Mul = 0xa2,
+                  F64Div = 0xa3;
+constexpr uint8_t F32ConvertI32S = 0xb2, F32ConvertI64S = 0xb4, F32DemoteF64 = 0xb6;
+constexpr uint8_t F64ConvertI32S = 0xb7, F64ConvertI64S = 0xb9, F64PromoteF32 = 0xbb;
+constexpr uint8_t I32ReinterpretF32 = 0xbc, I64ReinterpretF64 = 0xbd;
+constexpr uint8_t I64Load32SOp = 0x34;
+constexpr uint8_t I32Store8    = 0x3a;
+constexpr uint8_t I64Store32Op = 0x3e;
 } // namespace Op
+
+// 0xfc-prefixed saturating truncations.
+namespace Fc {
+constexpr uint32_t I32TruncSatF32S = 0, I32TruncSatF64S = 2, I64TruncSatF32S = 4, I64TruncSatF64S = 6;
+} // namespace Fc
+
+// 0xfd-prefixed SIMD opcodes (checked against binaryen's assembler).
+namespace Simd {
+constexpr uint32_t V128Load = 0x00, V128Store = 0x0b, V128Const = 0x0c, I8x16Shuffle = 0x0d;
+constexpr uint32_t I32x4Splat = 0x11, F32x4Splat = 0x13;
+constexpr uint32_t I32x4ExtractLane = 0x1b, I32x4ReplaceLane = 0x1c, I64x2ExtractLane = 0x1d,
+                   I64x2ReplaceLane = 0x1e, F32x4ExtractLane = 0x1f, F32x4ReplaceLane = 0x20,
+                   F64x2ExtractLane = 0x21, F64x2ReplaceLane = 0x22;
+constexpr uint32_t I32x4Eq = 0x37, I32x4GtS = 0x3b;
+constexpr uint32_t F32x4Eq = 0x41, F32x4Ne = 0x42, F32x4Lt = 0x43, F32x4Le = 0x45;
+constexpr uint32_t F64x2Eq = 0x47, F64x2Ne = 0x48, F64x2Lt = 0x49, F64x2Le = 0x4b;
+constexpr uint32_t V128Not = 0x4d, V128And = 0x4e, V128AndNot = 0x4f, V128Or = 0x50, V128Xor = 0x51,
+                   V128Bitselect = 0x52;
+constexpr uint32_t F32x4Nearest = 0x6a, F64x2Nearest = 0x94;
+constexpr uint32_t I32x4Shl = 0xab, I32x4ShrS = 0xac, I32x4ShrU = 0xad, I32x4Add = 0xae,
+                   I32x4Sub = 0xb1;
+constexpr uint32_t I64x2Shl = 0xcb, I64x2ShrU = 0xcd, I64x2Add = 0xce, I64x2Sub = 0xd1;
+constexpr uint32_t F32x4Sqrt = 0xe3, F32x4Add = 0xe4, F32x4Sub = 0xe5, F32x4Mul = 0xe6,
+                   F32x4Div = 0xe7, F32x4Pmin = 0xea, F32x4Pmax = 0xeb;
+constexpr uint32_t F64x2Sqrt = 0xef, F64x2Add = 0xf0, F64x2Sub = 0xf1, F64x2Mul = 0xf2,
+                   F64x2Div = 0xf3, F64x2Pmin = 0xf6, F64x2Pmax = 0xf7;
+constexpr uint32_t I32x4TruncSatF32x4S = 0xf8, F32x4ConvertI32x4S = 0xfa;
+} // namespace Simd
 
 constexpr uint8_t kBlockVoid = 0x40;
 
@@ -100,6 +148,38 @@ public:
 		}
 	}
 	void I32(int32_t v) { Op(Op::I32Const), S64(v); }
+	void F32(float v) {
+		uint32_t bits;
+		__builtin_memcpy(&bits, &v, 4);
+		Op(Op::F32Const);
+		for (int i = 0; i < 4; i++) {
+			Byte(static_cast<uint8_t>(bits >> (8 * i)));
+		}
+	}
+	void F64(double v) {
+		uint64_t bits;
+		__builtin_memcpy(&bits, &v, 8);
+		Op(Op::F64Const);
+		for (int i = 0; i < 8; i++) {
+			Byte(static_cast<uint8_t>(bits >> (8 * i)));
+		}
+	}
+	void Simd(uint32_t op) { Byte(0xfd), U32(op); }
+	void SimdMem(uint32_t op, uint32_t offset) { Simd(op), U32(0), U32(offset); }
+	void SimdLane(uint32_t op, uint8_t lane) { Simd(op), Byte(lane); }
+	void Shuffle(const uint8_t (&lanes)[16]) {
+		Simd(Simd::I8x16Shuffle);
+		for (uint8_t b : lanes) {
+			Byte(b);
+		}
+	}
+	void V128Zero() {
+		Simd(Simd::V128Const);
+		for (int i = 0; i < 16; i++) {
+			Byte(0);
+		}
+	}
+	void Fc(uint32_t op) { Byte(0xfc), U32(op); }
 	void I64(int64_t v) { Op(Op::I64Const), S64(v); }
 	void Get(uint32_t local) { Op(Op::LocalGet), U32(local); }
 	void Set(uint32_t local) { Op(Op::LocalSet), U32(local); }

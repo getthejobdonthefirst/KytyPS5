@@ -116,7 +116,9 @@ std::string LoadGuestImpl(const std::string& path) {
 	Check(kyty_cpu_map(kStackTop - kStackSize, kStackSize,
 	                   KYTY_CPU_PROT_READ | KYTY_CPU_PROT_WRITE) == 0,
 	      "failed to map the stack");
-	const uint64_t sp       = kStackTop - 64;
+	// At function entry the System V ABI expects rsp + 8 to be 16-byte aligned, as if the entry
+	// point had just been called; SSE code relies on it for aligned stack spills.
+	const uint64_t sp       = kStackTop - 64 - 8;
 	const uint64_t ret_addr = table[KYTY_WEB_HLE_EXIT];
 	Check(kyty_cpu_write(sp, &ret_addr, sizeof(ret_addr)) == 0, "stack write");
 
@@ -210,12 +212,12 @@ int JitBlocks() {
 	return static_cast<int>(kyty_cpu_jit_blocks());
 }
 
-// rax..r15, rip, flags as hex strings (for comparing the translator with the interpreter).
+// rax..r15, rip, flags, then xmm0..15 as low/high halves, as hex strings (for comparing the translator with the interpreter).
 emscripten::val GuestState() {
-	uint64_t s[18];
+	uint64_t s[50];
 	kyty_cpu_get_state(s);
 	auto arr = emscripten::val::array();
-	for (int i = 0; i < 18; i++) {
+	for (int i = 0; i < 50; i++) {
 		arr.call<void>("push", Hex(s[i]));
 	}
 	return arr;
@@ -223,6 +225,7 @@ emscripten::val GuestState() {
 
 EMSCRIPTEN_BINDINGS(kyty_web_guest) {
 	emscripten::function("setJit", &SetJit);
+	emscripten::function("setJitMaxBlock", &kyty_jit_set_max_block);
 	emscripten::function("jitBlocks", &JitBlocks);
 	emscripten::function("guestState", &GuestState);
 	emscripten::function("loadGuest", &LoadGuest);

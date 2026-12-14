@@ -34,7 +34,9 @@ list(REMOVE_ITEM BLINK_SOURCES
 	${BLINK_ROOT}/blink/blinkenlights.c
 	${BLINK_ROOT}/blink/oneoff.c
 	${BLINK_ROOT}/blink/compress.c  # zlib, only used by the blinkenlights debugger UI
+	${BLINK_ROOT}/blink/ssefloat.c  # replaced by blink_overrides/ssefloat.c (cmpps mask fix)
 )
+list(APPEND BLINK_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/blink_overrides/ssefloat.c)
 add_library(blink_cpu STATIC ${BLINK_SOURCES})
 target_include_directories(blink_cpu PUBLIC
 	${CMAKE_CURRENT_SOURCE_DIR}/blink_config
@@ -53,6 +55,7 @@ add_executable(kyty_web
 	src/guest_loader.cpp
 	src/guest_cpu.c
 	src/jit/translator.cpp
+	src/jit/sse.cpp
 	src/jit/x64_decoder.cpp
 	${KYTY_ROOT}/src/loader/elf.cpp
 	${KYTY_ROOT}/src/graphics/guest_gpu/pm4.cpp
@@ -89,6 +92,8 @@ target_link_options(kyty_web PRIVATE
 
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/index.html ${CMAKE_CURRENT_BINARY_DIR}/index.html COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/run.html ${CMAKE_CURRENT_BINARY_DIR}/run.html COPYONLY)
-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/guest/demo.elf)
-	configure_file(${CMAKE_CURRENT_SOURCE_DIR}/guest/demo.elf ${CMAKE_CURRENT_BINARY_DIR}/demo.elf COPYONLY)
-endif()
+foreach(guest demo.elf sse_demo.elf)
+	if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/guest/${guest})
+		configure_file(${CMAKE_CURRENT_SOURCE_DIR}/guest/${guest} ${CMAKE_CURRENT_BINARY_DIR}/${guest} COPYONLY)
+	endif()
+endforeach()

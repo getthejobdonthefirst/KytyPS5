@@ -30,6 +30,10 @@
 	<button id="pause">Pause</button>
 	<button id="restart">Restart</button>
 	<label><input type="checkbox" id="jit" checked> x86 → WebAssembly translator</label>
+	<select id="program">
+		<option value="demo.elf">Integer demo</option>
+		<option value="sse_demo.elf">SSE float demo (Julia set)</option>
+	</select>
 	Run your own: <input type="file" id="elf-file">
 </p>
 <pre id="log"></pre>
@@ -41,9 +45,10 @@ const $ = (id) => document.getElementById(id);
 const HLE = { PRINT: 0, PRESENT: 1, GET_TIME_US: 2, GET_BUTTONS: 3, EXIT: 4 };
 const STATUS = { BUDGET_USED: 0, HLE_CALL: 1, FAULT: 2 };
 const BUTTON = { UP: 1, DOWN: 2, LEFT: 4, RIGHT: 8, CROSS: 16 };
-// Instructions per animation frame before yielding to the browser, so a guest that never presents
-// can't freeze the tab.
-const BUDGET_PER_TICK = 4_000_000;
+// The guest runs in slices of this many instructions until it presents a frame or this tick has
+// used its time budget, so a guest that never presents can't freeze the tab.
+const SLICE = 2_000_000;
+const TICK_MS = 14;
 
 const canvas = $('screen');
 const ctx = canvas.getContext('2d');
@@ -100,18 +105,16 @@ function present(addr, width, height) {
 // Runs the guest until it presents a frame, exits, faults or uses up this tick's budget.
 function tick(gen) {
 	if (!running || gen !== generation) return;
-	let budget = BUDGET_PER_TICK;
+	const tickEnd = performance.now() + TICK_MS;
 	try {
-		while (budget > 0) {
-			const before = kyty.guestInstructions();
-			const status = kyty.runGuest(budget);
-			budget -= kyty.guestInstructions() - before;
+		while (performance.now() < tickEnd) {
+			const status = kyty.runGuest(SLICE);
 			if (status === STATUS.FAULT) {
 				log(`\nGuest crashed: ${kyty.faultInfo()}\n`);
 				running = false;
 				return;
 			}
-			if (status !== STATUS.HLE_CALL) break;
+			if (status !== STATUS.HLE_CALL) continue;
 			let result = 0;
 			let yieldFrame = false;
 			switch (kyty.hleIndex()) {
@@ -172,9 +175,10 @@ async function start(bytes, name) {
 }
 
 let current = { bytes: null, name: '' };
-async function loadDefault() {
-	const res = await fetch('demo.elf');
-	current = { bytes: new Uint8Array(await res.arrayBuffer()), name: 'demo.elf' };
+async function loadBundled(name) {
+	running = false;
+	const res = await fetch(name);
+	current = { bytes: new Uint8Array(await res.arrayBuffer()), name };
 	await start(current.bytes, current.name);
 }
 
@@ -197,7 +201,9 @@ $('elf-file').addEventListener('change', async (e) => {
 	await start(current.bytes, current.name);
 });
 
-loadDefault().catch((e) => log(`Error: ${e.message ?? e}\n`));
+$('program').addEventListener('change', () =>
+	loadBundled($('program').value).catch((e) => log(`Error: ${e.message ?? e}\n`)));
+loadBundled($('program').value).catch((e) => log(`Error: ${e.message ?? e}\n`));
 </script>
 </body>
 </html>
