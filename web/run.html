@@ -65,7 +65,8 @@
 import createKyty from './kyty_web.js';
 
 const $ = (id) => document.getElementById(id);
-const HLE = { PRINT: 0, PRESENT: 1, GET_TIME_US: 2, GET_BUTTONS: 3, EXIT: 4, FIRST_IMPORT: 5 };
+const HLE = { PRINT: 0, PRESENT: 1, GET_TIME_US: 2, GET_BUTTONS: 3, EXIT: 4 };
+let firstImport = 6; // from loadGuest's result
 const STATUS = { BUDGET_USED: 0, HLE_CALL: 1, FAULT: 2 };
 const BUTTON = { UP: 1, DOWN: 2, LEFT: 4, RIGHT: 8, CROSS: 16 };
 // The guest runs in slices of this many instructions until it presents a frame or this tick has
@@ -150,8 +151,8 @@ function tick(gen) {
 					running = false;
 					return;
 				default:
-					if (kyty.hleIndex() >= HLE.FIRST_IMPORT) {
-						reportImportCall(kyty.hleIndex() - HLE.FIRST_IMPORT);
+					if (kyty.hleIndex() >= firstImport) {
+						reportImportCall(kyty.hleIndex() - firstImport);
 						running = false;
 						updateStats(true);
 						return;
@@ -201,7 +202,7 @@ function reportImports(count) {
 	}
 	let known = 0;
 	for (const e of libs.values()) known += e.known;
-	log(`${count} imported functions from ${libs.size} libraries; KytyPS5 implements ${known} of them:\n`);
+	log(`${count} function${count === 1 ? ' is' : 's are'} still unresolved, from ${libs.size} librar${libs.size === 1 ? 'y' : 'ies'}; KytyPS5 implements ${known} of them:\n`);
 	for (const [lib, e] of [...libs].sort((a, b) => b[1].total - a[1].total)) {
 		log(`  ${lib.padEnd(28)} ${String(e.known).padStart(4)} / ${e.total}\n`);
 	}
@@ -241,6 +242,9 @@ async function start(bytes, name, keepModule = false) {
 		return;
 	}
 	log(`Loaded ${name}${result.self ? ' (SELF)' : ''} at ${result.base}, entry ${result.entry}\n`);
+	firstImport = result.firstImport;
+	for (const mod of result.modules.slice(1)) log(`Linked ${mod.path}${mod.self ? ' (SELF)' : ''} at ${mod.base}\n`);
+	if (result.resolvedImports) log(`${result.resolvedImports} import${result.resolvedImports === 1 ? ' was' : 's were'} linked to functions in the game's own modules\n`);
 	if (result.unsupportedRelocations) log(`${result.unsupportedRelocations} relocations of unsupported types were skipped\n`);
 	if (result.imports) {
 		await loadNidTable();

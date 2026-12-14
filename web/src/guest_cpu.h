@@ -38,6 +38,10 @@ uint64_t kyty_cpu_get_ip(void);
 void     kyty_cpu_set_sp(uint64_t sp);
 
 // System V argument registers (index 0..5 = rdi, rsi, rdx, rcx, r8, r9).
+// Sets the first three System V integer arguments (rdi, rsi, rdx).
+void kyty_cpu_set_args(uint64_t a0, uint64_t a1, uint64_t a2);
+// Sets the fs segment base, which guest code uses to reach its thread control block.
+void kyty_cpu_set_fs_base(uint64_t base);
 uint64_t kyty_cpu_arg(int index);
 
 // Completes an HLE call: sets rax to `result` and returns to the caller.

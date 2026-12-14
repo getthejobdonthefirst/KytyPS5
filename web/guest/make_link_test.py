@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Writes a tiny fake game folder that tests module linking, module start-up and TLS.
+
+    <out>/eboot.bin              main program (PS5-style ELF, linked at 0)
+    <out>/sce_module/libc.prx    a stand-in libc module with an initializer and one export
+
+libc.prx:
+    init:    mov dword [rip+flag], 1 ; ret                (DT_INIT, run before the entry point)
+    answer:  mov eax, [rip+flag] ; add rax, rdi ; ret     (exported as "answerNID00#A#A")
+
+eboot.bin:
+    entry:   mov edi, 41 ; call [GOT0]                    (answer -> 42 if init ran)
+             mov rcx, fs:[0]                              (TCB self pointer)
+             mov rdx, fs:[-8]                             (TLS variable, 0x1234 in the TLS image)
+             call [GOT1]                                  (sceKernelUsleep, unresolved -> stops)
+             ret
+
+The files are hand-made test data, not from any game. Usage: python3 make_link_test.py <out dir>
+"""
+
+import os
+import struct
+import sys
+
+DT = dict(INIT=0x0C, NEEDED_MODULE=0x6100000F, MODULE_INFO=0x6100000D, EXPORT_LIB=0x61000013,
+          IMPORT_LIB=0x61000015, JMPREL=0x61000029, PLTRELSZ=0x6100002D, RELA=0x6100002F,
+          RELASZ=0x61000031, STRTAB=0x61000035, STRSZ=0x61000037, SYMTAB=0x61000039,
+          SYMTABSZ=0x6100003F)
+R_JUMP_SLOT = 7
+CODE, DATA, DYNLIB, DYNAMIC, TLS = 0x1000, 0x2000, 0x3000, 0x3800, 0x2800
+LOAD_SIZE = 0x3000
+
+
+def write_elf(path, e_type, entry, code, data, libs, modules, symbols, jmprel, init=0, tls=None):
+    """symbols: list of (name, value, type); jmprel: list of (got vaddr, symbol index)."""
+    strtab = bytearray(b"\0")
+
+    def string(s):
+        off = len(strtab)
+        strtab.extend(s.encode() + b"\0")
+        return off
+
+    dyn = []
+    for tag, ident, name in libs:
+        dyn.append((DT[tag], (ident << 48) | string(name)))
+    for tag, ident, name in modules:
+        dyn.append((DT[tag], (ident << 48) | string(name)))
+    symtab = bytes(24)
+    for name, value, typ in symbols:
+        symtab += struct.pack("<IBBHQQ", string(name), (1 << 4) | typ, 0, 1 if value else 0, value, 0)
+    rela = b"".join(struct.pack("<QQq", got, (idx << 32) | R_JUMP_SLOT, 0) for got, idx in jmprel)
+
+    dynlib = bytearray()
+
+    def put(blob):
+        while len(dynlib) % 8:
+            dynlib.append(0)
+        off = len(dynlib)
+        dynlib.extend(blob)
+        return off
+
+    str_off, sym_off, rel_off = put(strtab), put(symtab), put(rela)
+    dyn += [(DT["STRTAB"], str_off), (DT["STRSZ"], len(strtab)), (DT["SYMTAB"], sym_off),
+            (DT["SYMTABSZ"], len(symtab)), (DT["JMPREL"], rel_off), (DT["PLTRELSZ"], len(rela)),
+            (DT["RELA"], rel_off), (DT["RELASZ"], 0)]
+    if init:
+        dyn.append((DT["INIT"], init))
+    dyn.append((0, 0))
+    dynamic = b"".join(struct.pack("<qQ", t, v) for t, v in dyn)
+
+    image = bytearray(DYNAMIC + len(dynamic))
+    image[CODE:CODE + len(code)] = code
+    image[DATA:DATA + len(data)] = data
+    image[DYNLIB:DYNLIB + len(dynlib)] = dynlib
+    image[DYNAMIC:DYNAMIC + len(dynamic)] = dynamic
+
+    phdrs = [(1, 7, 0, 0, 0, LOAD_SIZE, LOAD_SIZE, 0x1000),
+             (2, 4, DYNAMIC, 0, 0, len(dynamic), len(dynamic), 8),
+             (0x61000000, 4, DYNLIB, 0, 0, len(dynlib), len(dynlib), 16)]
+    if tls:
+        vaddr, filesz, memsz = tls
+        phdrs.append((7, 4, vaddr, vaddr, vaddr, filesz, memsz, 8))
+    ident = b"\x7fELF" + bytes([2, 1, 1, 9, 0]) + bytes(7)
+    image[0:64] = ident + struct.pack("<HHIQQQIHHHHHH", e_type, 0x3E, 1, entry, 64, 0, 0, 64, 56,
+                                      len(phdrs), 64, 0, 0)
+    for i, p in enumerate(phdrs):
+        image[64 + i * 56:64 + (i + 1) * 56] = struct.pack("<IIQQQQQQ", *p)
+    with open(path, "wb") as f:
+        f.write(image)
+
+
+def rel(insn_end, target):
+    return struct.pack("<i", target - insn_end)
+
+
+def main():
+    out = sys.argv[1]
+    os.makedirs(os.path.join(out, "sce_module"), exist_ok=True)
+
+    # libc.prx
+    flag = DATA
+    code = bytearray()
+    init = CODE + len(code)
+    code += b"\xc7\x05" + rel(CODE + len(code) + 10, flag) + struct.pack("<I", 1)  # mov [flag], 1
+    code += b"\xc3"
+    answer = CODE + len(code)
+    code += b"\x8b\x05" + rel(CODE + len(code) + 6, flag)                          # mov eax, [flag]
+    code += b"\x48\x01\xf8"                                                        # add rax, rdi
+    code += b"\xc3"
+    write_elf(os.path.join(out, "sce_module", "libc.prx"), 0xFE18, 0, code, bytes(8),
+              libs=[("EXPORT_LIB", 0, "libc")], modules=[("MODULE_INFO", 0, "libc")],
+              symbols=[("answerNID00#A#A", answer, 2)], jmprel=[], init=init)
+
+    # eboot.bin
+    got = DATA
+    code = bytearray()
+    code += b"\xbf" + struct.pack("<I", 41)                         # mov edi, 41
+    code += b"\xff\x15" + rel(CODE + len(code) + 6, got)            # call [GOT0]
+    code += b"\x64\x48\x8b\x0c\x25" + struct.pack("<i", 0)          # mov rcx, fs:[0]
+    code += b"\x64\x48\x8b\x14\x25" + struct.pack("<i", -8)         # mov rdx, fs:[-8]
+    code += b"\xff\x15" + rel(CODE + len(code) + 6, got + 8)        # call [GOT1]
+    code += b"\xc3"
+    data = bytearray(0x900)
+    data[TLS - DATA:TLS - DATA + 8] = struct.pack("<Q", 0x1234)     # TLS image
+    write_elf(os.path.join(out, "eboot.bin"), 0xFE10, CODE, code, data,
+              libs=[("IMPORT_LIB", 0, "libc"), ("IMPORT_LIB", 1, "libkernel")],
+              modules=[("NEEDED_MODULE", 0, "libc"), ("NEEDED_MODULE", 1, "libkernel")],
+              symbols=[("answerNID00#A#A", 0, 2), ("1jfXLRVzisc#B#B", 0, 2)],
+              jmprel=[(got, 1), (got + 8, 2)], tls=(TLS, 8, 8))
+
+
+if __name__ == "__main__":
+    main()

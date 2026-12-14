@@ -185,6 +185,16 @@ void kyty_cpu_set_sp(uint64_t sp) {
 	Put64(g_cpu->sp, sp);
 }
 
+void kyty_cpu_set_args(uint64_t a0, uint64_t a1, uint64_t a2) {
+	Put64(g_cpu->di, a0);
+	Put64(g_cpu->si, a1);
+	Put64(g_cpu->dx, a2);
+}
+
+void kyty_cpu_set_fs_base(uint64_t base) {
+	g_cpu->fs.base = base;
+}
+
 uint64_t kyty_cpu_arg(int index) {
 	switch (index) {
 		case 0: return Get64(g_cpu->di);

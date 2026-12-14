@@ -12,7 +12,11 @@
 #include <emscripten/bind.h>
 #include <emscripten/val.h>
 
+#include <algorithm>
 #include <cinttypes>
+#include <filesystem>
+#include <map>
+#include <memory>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -68,6 +72,15 @@ struct Import {
 
 std::vector<Import> g_imports;
 
+// Stub slots: KYTY_WEB_HLE_COUNT web HLE calls, then the internal "next" stub that starts the
+// next queued call (module initializers before the entry point), then one per import.
+constexpr uint32_t kNextStub        = KYTY_WEB_HLE_COUNT;
+constexpr uint32_t kFirstImportStub = KYTY_WEB_HLE_COUNT + 1;
+
+uint64_t StubAddress(uint64_t index) {
+	return KYTY_WEB_STUB_BASE + index * KYTY_WEB_STUB_STRIDE;
+}
+
 // Encodes a library/module id the way PS5 symbol names do (see EncodeId64 in runtimeLinker.cpp).
 std::string EncodeId(uint16_t id) {
 	static const char* kChars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-";
@@ -85,34 +98,40 @@ std::string EncodeId(uint16_t id) {
 	return out;
 }
 
-struct Relocator {
-	Loader::Elf64&                     elf;
-	uint64_t                           base;
-	const char*                        strtab   = nullptr;
-	const Loader::Elf64_Sym*           symtab   = nullptr;
-	uint64_t                           symcount = 0;
-	std::vector<std::pair<std::string, std::string>> libs;    // id -> name
-	std::vector<std::pair<std::string, std::string>> modules; // id -> name
-	std::vector<std::string>           import_keys;           // full "nid#lib#module" names
-	uint32_t                           unsupported = 0;
+using IdNames = std::vector<std::pair<std::string, std::string>>; // encoded id -> name
+
+// One loaded executable or .prx, with what the linker needs from its SCE dynamic info. Mirrors
+// Program in src/loader/runtimeLinker.cpp.
+struct Module {
+	std::string                    path;
+	std::unique_ptr<Loader::Elf64> elf;
+	uint64_t                       base     = 0;
+	uint64_t                       end      = 0;
+	uint64_t                       init     = 0; // DT_INIT, absolute
+	const char*                    strtab   = nullptr;
+	const Loader::Elf64_Sym*       symtab   = nullptr;
+	uint64_t                       symcount = 0;
+	IdNames                        libs;    // imported and exported libraries
+	IdNames                        modules; // needed modules and this module
+	// PT_TLS
+	uint64_t tls_image = 0, tls_init_size = 0, tls_size = 0, tls_align = 1;
 
 	template <class T>
-	T Data(Loader::Elf64_Sxword tag) {
-		const auto* d = elf.GetDynValue(tag);
-		return d == nullptr ? nullptr : elf.GetDynamicData<T>(d->d_un.d_ptr);
+	T Data(Loader::Elf64_Sxword tag) const {
+		const auto* d = elf->GetDynValue(tag);
+		return d == nullptr ? nullptr : elf->GetDynamicData<T>(d->d_un.d_ptr);
 	}
-	uint64_t Value(Loader::Elf64_Sxword tag) {
-		const auto* d = elf.GetDynValue(tag);
+	uint64_t Value(Loader::Elf64_Sxword tag) const {
+		const auto* d = elf->GetDynValue(tag);
 		return d == nullptr ? 0 : d->d_un.d_val;
 	}
-	void Ids(Loader::Elf64_Sxword tag, std::vector<std::pair<std::string, std::string>>* out) {
-		for (const auto* d: elf.GetDynList(tag)) {
+	void Ids(Loader::Elf64_Sxword tag, IdNames* out) const {
+		for (const auto* d: elf->GetDynList(tag)) {
 			const uint64_t v = d->d_un.d_val;
 			out->emplace_back(EncodeId(static_cast<uint16_t>(v >> 48u)), strtab + (v & 0xffffffffu));
 		}
 	}
-	static std::string Lookup(const std::vector<std::pair<std::string, std::string>>& v,
-	                          const std::string& id) {
+	static std::string Lookup(const IdNames& v, const std::string& id) {
 		for (const auto& [k, name]: v) {
 			if (k == id) {
 				return name;
@@ -121,48 +140,181 @@ struct Relocator {
 		return id;
 	}
 
-	// Returns the stub address for an imported symbol name, adding it if new.
-	uint64_t ImportStub(const std::string& name) {
-		for (size_t i = 0; i < import_keys.size(); i++) {
-			if (import_keys[i] == name) {
-				return KYTY_WEB_STUB_BASE + (KYTY_WEB_HLE_COUNT + i) * KYTY_WEB_STUB_STRIDE;
+	// Splits "NID#lib#module" into NID, library name and module name.
+	bool Split(const std::string& name, std::string* nid, std::string* lib, std::string* mod) const {
+		const auto a = name.find('#');
+		const auto b = a == std::string::npos ? a : name.find('#', a + 1);
+		if (b == std::string::npos) {
+			return false;
+		}
+		*nid = name.substr(0, a);
+		*lib = Lookup(libs, name.substr(a + 1, b - a - 1));
+		*mod = Lookup(modules, name.substr(b + 1));
+		return true;
+	}
+};
+
+struct Linker {
+	std::vector<std::unique_ptr<Module>>      modules;
+	std::map<std::string, uint64_t>           exports; // "nid#library#module" -> address
+	std::vector<std::string>                  import_keys;
+	uint32_t                                  unsupported = 0;
+	uint32_t                                  resolved    = 0;
+	uint64_t                                  next_base   = 0x0000000800000000ull;
+
+	static constexpr uint64_t kModuleAlign     = 0x100000;
+	static constexpr uint64_t kUnresolvedData  = 0x0000000010100000ull; // zero page for data imports
+	static constexpr uint64_t kUnresolvedSize  = 0x10000;
+
+	Module* Load(const std::string& path) {
+		auto m  = std::make_unique<Module>();
+		m->path = path;
+		m->elf  = std::make_unique<Loader::Elf64>();
+		m->elf->Open(path);
+		Check(m->elf->IsValid(), ("not a loadable PS5-style ELF: " + path).c_str());
+
+		const auto* ehdr = m->elf->GetEhdr();
+		const auto* phdr = m->elf->GetPhdr();
+
+		// PS5 executables and modules are position independent and linked at 0; load them high,
+		// one after another. Fixed-address programs (like the bundled demos) load where linked.
+		uint64_t lowest = ~0ull, highest = 0;
+		for (int i = 0; i < ehdr->e_phnum; i++) {
+			const auto& p = phdr[i];
+			if (p.p_type == kElfPtLoad && p.p_memsz != 0) {
+				lowest  = std::min(lowest, p.p_vaddr);
+				highest = std::max(highest, p.p_vaddr + p.p_memsz);
 			}
 		}
-		import_keys.push_back(name);
-		Import imp;
-		const auto a = name.find('#');
-		const auto b = name.find('#', a == std::string::npos ? a : a + 1);
-		imp.nid      = name.substr(0, a);
-		if (a != std::string::npos && b != std::string::npos) {
-			imp.library = Lookup(libs, name.substr(a + 1, b - a - 1));
-			imp.module  = Lookup(modules, name.substr(b + 1));
+		Check(lowest != ~0ull, "the file has no loadable segments");
+		m->base = lowest < 0x100000 ? next_base : 0;
+		m->end  = m->base + AlignUp(highest);
+		if (m->base != 0) {
+			next_base = (m->end + kModuleAlign - 1) & ~(kModuleAlign - 1);
 		}
-		g_imports.push_back(imp);
-		return KYTY_WEB_STUB_BASE + (KYTY_WEB_HLE_COUNT + import_keys.size() - 1) * KYTY_WEB_STUB_STRIDE;
+
+		// Map and fill every PT_LOAD segment. Elf64::LoadSegment reads plain ELF and decrypted,
+		// uncompressed SELF files.
+		for (int i = 0; i < ehdr->e_phnum; i++) {
+			const auto& p = phdr[i];
+			if (p.p_type == Loader::PT_TLS) {
+				m->tls_image     = m->base + p.p_vaddr;
+				m->tls_init_size = p.p_filesz;
+				m->tls_align     = std::max<uint64_t>(p.p_align, 1);
+				m->tls_size      = (p.p_memsz + m->tls_align - 1) & ~(m->tls_align - 1);
+			}
+			if (p.p_type != kElfPtLoad || p.p_memsz == 0) {
+				continue;
+			}
+			const uint64_t start = AlignDown(m->base + p.p_vaddr);
+			const uint64_t end   = AlignUp(m->base + p.p_vaddr + p.p_memsz);
+			int prot = KYTY_CPU_PROT_READ;
+			prot |= (p.p_flags & kElfFlagW) != 0 ? KYTY_CPU_PROT_WRITE : 0;
+			prot |= (p.p_flags & kElfFlagX) != 0 ? KYTY_CPU_PROT_EXEC : 0;
+			Check(kyty_cpu_map(start, end - start, prot) == 0, "failed to map a segment");
+			if (p.p_filesz != 0) {
+				std::vector<uint8_t> data(p.p_filesz);
+				m->elf->LoadSegment(reinterpret_cast<uint64_t>(data.data()), p.p_offset, p.p_filesz);
+				Check(kyty_cpu_write(m->base + p.p_vaddr, data.data(), data.size()) == 0,
+				      "failed to copy a segment");
+			}
+		}
+
+		m->strtab = m->Data<const char*>(Loader::DT_OS_STRTAB);
+		if (m->strtab != nullptr) {
+			m->symtab   = m->Data<const Loader::Elf64_Sym*>(Loader::DT_OS_SYMTAB);
+			m->symcount = m->Value(Loader::DT_OS_SYMTABSZ) / sizeof(Loader::Elf64_Sym);
+			for (auto tag: {Loader::DT_OS_IMPORT_LIB, Loader::DT_OS_IMPORT_LIB_1,
+			                Loader::DT_OS_EXPORT_LIB, Loader::DT_OS_EXPORT_LIB_1}) {
+				m->Ids(tag, &m->libs);
+			}
+			for (auto tag: {Loader::DT_OS_NEEDED_MODULE, Loader::DT_OS_NEEDED_MODULE_1,
+			                Loader::DT_OS_MODULE_INFO, Loader::DT_OS_MODULE_INFO_1}) {
+				m->Ids(tag, &m->modules);
+			}
+			// Exports: defined global or weak symbols named "NID#lib#module".
+			for (uint64_t i = 0; m->symtab != nullptr && i < m->symcount; i++) {
+				const auto& sym  = m->symtab[i];
+				const auto  bind = sym.st_info >> 4u;
+				std::string nid, lib, mod;
+				if (sym.st_value != 0 && (bind == Loader::STB_GLOBAL || bind == Loader::STB_WEAK) &&
+				    m->Split(m->strtab + sym.st_name, &nid, &lib, &mod)) {
+					exports.emplace(nid + "#" + lib + "#" + mod, m->base + sym.st_value);
+				}
+			}
+		}
+		if (m->elf->HasDynValue(Loader::DT_INIT)) {
+			m->init = m->base + m->Value(Loader::DT_INIT);
+		}
+
+		modules.push_back(std::move(m));
+		return modules.back().get();
 	}
 
-	void Apply(const Loader::Elf64_Rela* table, uint64_t bytes) {
+	// Returns the stub address for an imported symbol name, adding it if new.
+	uint64_t ImportStub(const Module& m, const std::string& name) {
+		std::string nid, lib, mod;
+		if (!m.Split(name, &nid, &lib, &mod)) {
+			nid = name;
+		}
+		const std::string key = nid + "#" + lib + "#" + mod;
+		for (size_t i = 0; i < import_keys.size(); i++) {
+			if (import_keys[i] == key) {
+				return StubAddress(kFirstImportStub + i);
+			}
+		}
+		import_keys.push_back(key);
+		g_imports.push_back({nid, lib, mod});
+		return StubAddress(kFirstImportStub + import_keys.size() - 1);
+	}
+
+	// Resolves an import against the loaded modules' exports, like RuntimeLinker::Resolve.
+	uint64_t Resolve(const Module& m, const std::string& name) {
+		std::string nid, lib, mod;
+		if (!m.Split(name, &nid, &lib, &mod)) {
+			return 0;
+		}
+		if (auto it = exports.find(nid + "#" + lib + "#" + mod); it != exports.end()) {
+			return it->second;
+		}
+		// libc serves libSceLibcInternal imports that nothing else exports.
+		if (lib == "libSceLibcInternal") {
+			if (auto it = exports.find(nid + "#libc#libc"); it != exports.end()) {
+				return it->second;
+			}
+		}
+		return 0;
+	}
+
+	void Relocate(const Module& m, const Loader::Elf64_Rela* table, uint64_t bytes) {
 		for (uint64_t i = 0; table != nullptr && i < bytes / sizeof(Loader::Elf64_Rela); i++) {
 			const auto& r     = table[i];
 			const auto  type  = r.GetType();
-			const auto  where = base + r.r_offset;
+			const auto  where = m.base + r.r_offset;
 			uint64_t    value = 0;
 			if (type == Loader::R_X86_64_RELATIVE) {
-				value = base + static_cast<uint64_t>(r.r_addend);
+				value = m.base + static_cast<uint64_t>(r.r_addend);
 			} else if (type == Loader::R_X86_64_DTPMOD64) {
-				value = 1; // the main program's TLS module id
+				value = 1; // only the main program's TLS block is set up
 			} else if (type == Loader::R_X86_64_64 || type == Loader::R_X86_64_GLOB_DAT ||
 			           type == Loader::R_X86_64_JUMP_SLOT) {
-				if (symtab == nullptr || r.GetSymbol() >= symcount) {
+				if (m.symtab == nullptr || r.GetSymbol() >= m.symcount) {
 					unsupported++;
 					continue;
 				}
-				const auto&   sym    = symtab[r.GetSymbol()];
-				const int64_t addend = type == Loader::R_X86_64_64 ? r.r_addend : 0;
-				if ((sym.st_info >> 4u) == 0 /* STB_LOCAL */ || sym.st_shndx != 0) {
-					value = base + sym.st_value + static_cast<uint64_t>(addend);
+				const auto&    sym    = m.symtab[r.GetSymbol()];
+				const uint64_t addend = type == Loader::R_X86_64_64 ? r.r_addend : 0;
+				if ((sym.st_info >> 4u) == Loader::STB_LOCAL) {
+					value = m.base + sym.st_value + addend;
+				} else if (uint64_t addr = Resolve(m, m.strtab + sym.st_name); addr != 0) {
+					value = addr + addend;
+					resolved++;
+				} else if (sym.st_value != 0) {
+					value = m.base + sym.st_value + addend;
+				} else if ((sym.st_info & 0xfu) == Loader::STT_OBJECT) {
+					value = kUnresolvedData; // like KytyPS5's invalid-memory placeholder
 				} else {
-					value = ImportStub(strtab + sym.st_name) + static_cast<uint64_t>(addend);
+					value = ImportStub(m, m.strtab + sym.st_name) + addend;
 				}
 			} else {
 				unsupported++;
@@ -171,78 +323,102 @@ struct Relocator {
 			Check(kyty_cpu_write(where, &value, sizeof(value)) == 0, "relocation target not mapped");
 		}
 	}
+
+	void RelocateAll() {
+		Check(kyty_cpu_map(kUnresolvedData, kUnresolvedSize,
+		                   KYTY_CPU_PROT_READ | KYTY_CPU_PROT_WRITE) == 0,
+		      "failed to map the unresolved-data page");
+		for (const auto& m: modules) {
+			if (m->strtab == nullptr) {
+				continue;
+			}
+			Relocate(*m, m->Data<const Loader::Elf64_Rela*>(Loader::DT_OS_RELA),
+			         m->Value(Loader::DT_OS_RELASZ));
+			Relocate(*m, m->Data<const Loader::Elf64_Rela*>(Loader::DT_OS_JMPREL),
+			         m->Value(Loader::DT_OS_PLTRELSZ));
+		}
+	}
 };
+
+// Calls still to make before the program's entry point: module initializers (libc's DT_INIT),
+// then the entry point itself. Each returns to the "next" stub, which starts the following one.
+struct StartCall {
+	uint64_t addr;
+	uint64_t args[3];
+};
+std::vector<StartCall> g_start_queue;
+
+void PushReturnAndJump(uint64_t addr, const uint64_t args[3], uint64_t ret) {
+	const uint64_t sp = kStackTop - 64 - 8 - 0x2000; // below the entry parameters
+	Check(kyty_cpu_write(sp, &ret, sizeof(ret)) == 0, "stack write");
+	kyty_cpu_set_sp(sp);
+	kyty_cpu_set_args(args[0], args[1], args[2]);
+	kyty_cpu_set_ip(addr);
+}
+
+// Starts the next queued call. Returns false when there is none left.
+bool StartNext() {
+	if (g_start_queue.empty()) {
+		return false;
+	}
+	const StartCall c = g_start_queue.front();
+	g_start_queue.erase(g_start_queue.begin());
+	const uint64_t ret = g_start_queue.empty() ? StubAddress(KYTY_WEB_HLE_EXIT) : StubAddress(kNextStub);
+	PushReturnAndJump(c.addr, c.args, ret);
+	return true;
+}
+
+// Thread-local storage for the main program, laid out like FreeBSD's x86-64 variant II (and
+// CreateThreadTls in runtimeLinker.cpp): the TLS block sits right below the thread control block,
+// fs points at the TCB, and the TCB's first qword points to itself.
+constexpr uint64_t kTlsArea = 0x0000000010200000ull;
+
+uint64_t SetupTls(const Module* main) {
+	const uint64_t image = main != nullptr ? main->tls_size : 0;
+	const uint64_t size  = AlignUp(image + 0x100);
+	Check(kyty_cpu_map(kTlsArea, size, KYTY_CPU_PROT_READ | KYTY_CPU_PROT_WRITE) == 0,
+	      "failed to map TLS");
+	const uint64_t tcb = kTlsArea + ((size - 0x100) & ~0xfull);
+	const uint64_t block = tcb - image;
+	if (main != nullptr && main->tls_init_size != 0) {
+		std::vector<uint8_t> init(main->tls_init_size);
+		Check(kyty_cpu_read(main->tls_image, init.data(), init.size()) == 0, "TLS image read");
+		Check(kyty_cpu_write(block, init.data(), init.size()) == 0, "TLS image write");
+	}
+	const uint64_t self[2] = {tcb, 0};
+	Check(kyty_cpu_write(tcb, self, sizeof(self)) == 0, "TCB write");
+	kyty_cpu_set_fs_base(tcb);
+	return tcb;
+}
 
 std::string LoadGuestImpl(const std::string& path) {
 	Check(kyty_cpu_init() == 0, "failed to create the guest CPU");
-
-	Loader::Elf64 elf;
-	elf.Open(path);
-	Check(elf.IsValid(), "not a loadable PS5-style ELF");
-
-	const auto* ehdr = elf.GetEhdr();
-	const auto* phdr = elf.GetPhdr();
-
-	// PS5 executables are position independent and usually linked at 0; load them high so the
-	// low addresses stay free for the HLE stubs and import table. Fixed-address programs (like
-	// the bundled demos) load where they were linked.
-	uint64_t lowest = ~0ull;
-	for (int i = 0; i < ehdr->e_phnum; i++) {
-		if (phdr[i].p_type == kElfPtLoad && phdr[i].p_memsz != 0 && phdr[i].p_vaddr < lowest) {
-			lowest = phdr[i].p_vaddr;
-		}
-	}
-	const uint64_t base = lowest < 0x100000 ? 0x0000000800000000ull : 0;
-
-	// Map and fill every PT_LOAD segment. Elf64::LoadSegment reads plain ELF and (unencrypted)
-	// SELF files, so both work.
-	for (int i = 0; i < ehdr->e_phnum; i++) {
-		const auto& p = phdr[i];
-		if (p.p_type != kElfPtLoad || p.p_memsz == 0) {
-			continue;
-		}
-		const uint64_t start = AlignDown(base + p.p_vaddr);
-		const uint64_t end   = AlignUp(base + p.p_vaddr + p.p_memsz);
-		int prot = KYTY_CPU_PROT_READ;
-		prot |= (p.p_flags & kElfFlagW) != 0 ? KYTY_CPU_PROT_WRITE : 0;
-		prot |= (p.p_flags & kElfFlagX) != 0 ? KYTY_CPU_PROT_EXEC : 0;
-		Check(kyty_cpu_map(start, end - start, prot) == 0, "failed to map a segment");
-		if (p.p_filesz != 0) {
-			std::vector<uint8_t> data(p.p_filesz);
-			elf.LoadSegment(reinterpret_cast<uint64_t>(data.data()), p.p_offset, p.p_filesz);
-			Check(kyty_cpu_write(base + p.p_vaddr, data.data(), data.size()) == 0,
-			      "failed to copy a segment");
-		}
-	}
-
-	// Relocations and imports (PS5 dynamic info lives in the SCE dynlib data).
 	g_imports.clear();
-	Relocator rel{elf, base};
-	rel.strtab = rel.Data<const char*>(Loader::DT_OS_STRTAB);
-	if (rel.strtab != nullptr) {
-		rel.symtab   = rel.Data<const Loader::Elf64_Sym*>(Loader::DT_OS_SYMTAB);
-		rel.symcount = rel.Value(Loader::DT_OS_SYMTABSZ) / sizeof(Loader::Elf64_Sym);
-		rel.Ids(Loader::DT_OS_IMPORT_LIB, &rel.libs);
-		rel.Ids(Loader::DT_OS_IMPORT_LIB_1, &rel.libs);
-		rel.Ids(Loader::DT_OS_NEEDED_MODULE, &rel.modules);
-		rel.Ids(Loader::DT_OS_NEEDED_MODULE_1, &rel.modules);
-		rel.Apply(rel.Data<const Loader::Elf64_Rela*>(Loader::DT_OS_RELA),
-		          rel.Value(Loader::DT_OS_RELASZ));
-		rel.Apply(rel.Data<const Loader::Elf64_Rela*>(Loader::DT_OS_JMPREL),
-		          rel.Value(Loader::DT_OS_PLTRELSZ));
+	g_start_queue.clear();
+
+	Linker linker;
+	Module* main = linker.Load(path);
+
+	// Like RuntimeLinker::Execute, also load the game's own libc.prx, which serves most of
+	// libc's functions; KytyPS5 implements the rest.
+	Module*    libc      = nullptr;
+	const char libc_path[] = "/app0/sce_module/libc.prx";
+	if (std::filesystem::exists(libc_path)) {
+		libc = linker.Load(libc_path);
 	}
+	linker.RelocateAll();
 
 	// Trap stubs: each slot starts with `hlt`, which faults in user mode and is caught by the run
-	// loop (see guest_cpu.c). The first KYTY_WEB_HLE_COUNT slots are the web HLE calls, then one
-	// per import.
-	const uint32_t stub_count = KYTY_WEB_HLE_COUNT + static_cast<uint32_t>(g_imports.size());
+	// loop (see guest_cpu.c). The first KYTY_WEB_HLE_COUNT slots are the web HLE calls, then the
+	// internal "next" stub, then one per unresolved import.
+	const uint32_t stub_count = kFirstImportStub + static_cast<uint32_t>(g_imports.size());
 	const uint64_t stubs_size = AlignUp(uint64_t{stub_count} * KYTY_WEB_STUB_STRIDE);
 	Check(kyty_cpu_map(KYTY_WEB_STUB_BASE, stubs_size, KYTY_CPU_PROT_READ | KYTY_CPU_PROT_EXEC) == 0,
 	      "failed to map HLE stubs");
 	std::vector<uint8_t>  stubs(stubs_size, 0xf4);
 	std::vector<uint64_t> table(KYTY_WEB_HLE_COUNT);
 	for (uint32_t i = 0; i < KYTY_WEB_HLE_COUNT; i++) {
-		table[i] = KYTY_WEB_STUB_BASE + uint64_t{i} * KYTY_WEB_STUB_STRIDE;
+		table[i] = StubAddress(i);
 	}
 	Check(kyty_cpu_write(KYTY_WEB_STUB_BASE, stubs.data(), stubs.size()) == 0, "stub write");
 	kyty_cpu_set_stubs(KYTY_WEB_STUB_BASE, KYTY_WEB_STUB_STRIDE, stub_count);
@@ -253,24 +429,53 @@ std::string LoadGuestImpl(const std::string& path) {
 	Check(kyty_cpu_write(KYTY_WEB_IMPORT_TABLE_ADDR, table.data(), table.size() * 8) == 0,
 	      "import table write");
 
-	// Stack, with the return address of the entry point pointing at the exit stub.
+	// Stack. The entry parameters (argc, argv) go at the top, as in RuntimeLinker::Execute.
 	Check(kyty_cpu_map(kStackTop - kStackSize, kStackSize,
 	                   KYTY_CPU_PROT_READ | KYTY_CPU_PROT_WRITE) == 0,
 	      "failed to map the stack");
-	// At function entry the System V ABI expects rsp + 8 to be 16-byte aligned, as if the entry
-	// point had just been called; SSE code relies on it for aligned stack spills.
-	const uint64_t sp       = kStackTop - 64 - 8;
-	const uint64_t ret_addr = table[KYTY_WEB_HLE_EXIT];
-	Check(kyty_cpu_write(sp, &ret_addr, sizeof(ret_addr)) == 0, "stack write");
+	const uint64_t params = kStackTop - 0x1000;
+	const uint64_t argv0  = params + 0x100;
+	const char     name[] = "/app0/eboot.bin";
+	const uint64_t entry_params[3] = {1, argv0, 0}; // argc, argv[0], argv[1]
+	Check(kyty_cpu_write(params, entry_params, sizeof(entry_params)) == 0, "params write");
+	Check(kyty_cpu_write(argv0, name, sizeof(name)) == 0, "argv write");
 
-	kyty_cpu_set_sp(sp);
-	kyty_cpu_set_ip(base + elf.GetEntry());
+	SetupTls(main);
+
+	if (libc != nullptr && libc->init != 0) {
+		g_start_queue.push_back({libc->init, {0, 0, 0}});
+	}
+	// Plain programs (the demos) are entered with the System V convention: rsp + 8 aligned to 16,
+	// and the return address pointing at the exit stub. PS5 programs also get the parameter
+	// block in rdi and an exit handler in rsi; the exit stub serves as that too.
+	const uint64_t entry = main->base + main->elf->GetEntry();
+	if (g_start_queue.empty()) {
+		const uint64_t sp       = kStackTop - 64 - 8 - 0x2000;
+		const uint64_t ret_addr = StubAddress(KYTY_WEB_HLE_EXIT);
+		Check(kyty_cpu_write(sp, &ret_addr, sizeof(ret_addr)) == 0, "stack write");
+		kyty_cpu_set_sp(sp);
+		kyty_cpu_set_args(params, StubAddress(KYTY_WEB_HLE_EXIT), 0);
+		kyty_cpu_set_ip(entry);
+	} else {
+		g_start_queue.push_back({entry, {params, StubAddress(KYTY_WEB_HLE_EXIT), 0}});
+		StartNext();
+	}
 	g_total_instructions = 0;
 
-	return std::string("{\"ok\":true,\"entry\":\"") + Hex(base + elf.GetEntry()) +
-	       "\",\"base\":\"" + Hex(base) + "\",\"self\":" + (elf.IsSelf() ? "true" : "false") +
+	std::string mods = "[";
+	for (const auto& m: linker.modules) {
+		mods += (mods.size() > 1 ? "," : "") + std::string("{\"path\":\"") + m->path +
+		        "\",\"base\":\"" + Hex(m->base) + "\",\"self\":" + (m->elf->IsSelf() ? "true" : "false") +
+		        ",\"tls\":" + std::to_string(m->tls_size) + "}";
+	}
+	mods += "]";
+	return std::string("{\"ok\":true,\"entry\":\"") + Hex(entry) + "\",\"base\":\"" + Hex(main->base) +
+	       "\",\"self\":" + (main->elf->IsSelf() ? "true" : "false") +
 	       ",\"imports\":" + std::to_string(g_imports.size()) +
-	       ",\"unsupportedRelocations\":" + std::to_string(rel.unsupported) + "}";
+	       ",\"resolvedImports\":" + std::to_string(linker.resolved) +
+	       ",\"firstImport\":" + std::to_string(kFirstImportStub) +
+	       ",\"unsupportedRelocations\":" + std::to_string(linker.unsupported) +
+	       ",\"modules\":" + mods + "}";
 }
 
 std::string JsonEscape(const std::string& s) {
@@ -296,10 +501,17 @@ std::string LoadGuest(const std::string& path) {
 
 // Runs up to `budget` instructions. Returns 0 (budget used), 1 (HLE call) or 2 (guest fault).
 int RunGuest(double budget) {
-	uint64_t executed = 0;
-	const int status  = kyty_cpu_run(static_cast<uint64_t>(budget), &executed);
-	g_total_instructions += executed;
-	return status;
+	for (;;) {
+		uint64_t executed = 0;
+		const int status  = kyty_cpu_run(static_cast<uint64_t>(budget), &executed);
+		g_total_instructions += executed;
+		// A module initializer returned: start the next queued call without involving JS.
+		if (status == KYTY_CPU_HLE_CALL && kyty_cpu_hle_index() == kNextStub && StartNext()) {
+			budget = std::max(1.0, budget - static_cast<double>(executed));
+			continue;
+		}
+		return status;
+	}
 }
 
 double GuestInstructions() {

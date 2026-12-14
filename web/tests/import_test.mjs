@@ -18,13 +18,13 @@ assert.strictEqual(r.unsupportedRelocations, 0);
 const base = BigInt(r.base);
 
 assert.strictEqual(m.runGuest(1000), 1);
-assert.strictEqual(m.hleIndex(), 5);
+assert.strictEqual(m.hleIndex(), r.firstImport);
 assert.deepStrictEqual(m.importInfo(0), ['1jfXLRVzisc', 'libkernel', 'libkernel']);
 assert.strictEqual(m.hleArg(0), 1000);
 m.hleReturn(0);
 
 assert.strictEqual(m.runGuest(1000), 1);
-assert.strictEqual(m.hleIndex(), 6);
+assert.strictEqual(m.hleIndex(), r.firstImport + 1);
 assert.deepStrictEqual(m.importInfo(1), ['AAAAAAAAAAA', 'libSceMadeUp', 'libkernel']);
 assert.strictEqual(BigInt(m.guestState()[0]), base + 0x1000n, 'rax should hold the relocated pointer');
 m.hleReturn(0);

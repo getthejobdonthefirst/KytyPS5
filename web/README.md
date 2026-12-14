@@ -166,23 +166,40 @@ KytyPS5's own `Elf64::LoadSegment`. It does not decrypt anything. Position-indep
 linked at 0, which is what PS5 executables are, are loaded at `0x800000000`.
 
 It then reads the SCE dynamic info the same way `src/loader/runtimeLinker.cpp` does: the string
-and symbol tables, the library and module ids (`DT_OS_IMPORT_LIB`, `DT_OS_NEEDED_MODULE`), and the
-`DT_OS_RELA` and `DT_OS_JMPREL` relocation tables. It applies `R_X86_64_RELATIVE`, `_64`,
-`_GLOB_DAT`, `_JUMP_SLOT` and `_DTPMOD64` relocations. Each imported symbol (`NID#library#module`)
-gets its own `hlt` trap stub after the five web HLE stubs, so a call to an import stops the run
-loop with the import's index.
+and symbol tables, the library and module ids (`DT_OS_IMPORT_LIB`/`EXPORT_LIB`,
+`DT_OS_NEEDED_MODULE`/`MODULE_INFO`), each module's exports, and the `DT_OS_RELA` and
+`DT_OS_JMPREL` relocation tables.
+
+Like `RuntimeLinker::Execute`, it also loads the game's own `/app0/sce_module/libc.prx` when it is
+there, at the next free address after the program. Imports (`NID#library#module`) are linked to
+the loaded modules' exports by NID, library and module, with the same `libSceLibcInternal` to
+`libc` fallback. Imports nothing exports get their own `hlt` trap stub, and unresolved data imports
+point at a zero page. It applies `R_X86_64_RELATIVE`, `_64`, `_GLOB_DAT`, `_JUMP_SLOT` and
+`_DTPMOD64` relocations.
+
+Thread-local storage follows `CreateThreadTls`: the main program's `PT_TLS` image is copied into a
+block right below the thread control block, `fs` points at the TCB, and the TCB's first qword
+points to itself. Blink handles `fs:` accesses (the translator leaves those instructions to the
+interpreter). Before the entry point, libc's `DT_INIT` runs; it returns to an internal stub that
+starts the next call. The entry point gets the parameter block (`argc`, `argv`) in `rdi` and an
+exit handler in `rsi`.
 
 At build time `tools/gen_nid_table.py` scans KytyPS5's `src/libs` for `LIB_NAME`/`LIB_FUNC` and
 writes `kyty_nids.json`, which maps the 1,765 NIDs KytyPS5 implements to their library and C++
-function. When a program loads, `run.html` lists its imports per library with how many KytyPS5
-implements. When the program calls an import, the page names the function and stops.
+function. When a program loads, `run.html` lists its unresolved imports per library with how many
+KytyPS5 implements. When the program calls an import, the page names the function and stops.
 
 `guest/make_import_test.py` writes `import_test.elf`, a small hand-assembled program laid out like a
 PS5 executable, with a RELATIVE relocation and two imports. `tests/import_test.mjs` checks that the
 loader applies the relocations and stops at each import with the right NID, library and module:
 
+`guest/make_link_test.py` writes a fake game folder (`eboot.bin` and `sce_module/libc.prx`) where
+the program calls a function exported by libc, libc's initializer has to run first, and the program
+reads a TLS variable through `fs`. `tests/link_test.mjs` checks all three:
+
 ```bash
 node web/tests/import_test.mjs
+python3 web/guest/make_link_test.py /tmp/linktest && node web/tests/link_test.mjs /tmp/linktest
 ```
 
 ## Why games don't run in the browser
@@ -205,11 +222,11 @@ it on the host CPU. Running that in a browser needs:
 5. **The system libraries.** The loader resolves a game's imports to traps, but KytyPS5's library
    code can't run behind them yet. It dereferences guest pointers directly, because on the desktop
    guest and host addresses are the same, and here guest memory lives in Blink's page table. Each
-   library function would need to copy its arguments in and out of guest memory. Games also need
-   `libc.prx` and other modules from `sce_module` linked in, thread-local storage through `fs`,
-   and several threads.
+   library function would need to copy its arguments in and out of guest memory. Games also load
+   more modules from `sce_module` at run time through `sceKernelLoadStartModule`, and use several
+   threads.
 
 Possible next steps, in rough order of effort: chain translated blocks directly instead of
 returning to the run loop, keep hot registers in WebAssembly locals within a block, translate AVX,
-load and link the game's `sce_module` libraries, set up TLS, then port a few HLE
+port a few HLE
 libraries such as `libKernel` and `libVideoOut` to copy through guest memory, then decode PS5 shaders with the shader recompiler and translate them to WGSL.
