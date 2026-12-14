@@ -2091,9 +2091,547 @@ HLE(AjmDecMp3ParseFrame) { // (const void* bitstream, size_t size, int parse_ofl
 	return Ret(r, WriteBytes(a[3], info, sizeof(info)) ? kOk : kAjmInvalidParameter);
 }
 
+
+// --- Audiodec (the Audiodec part of src/libs/libAudio.cpp) ---
+//
+// As in KytyPS5, ATRAC9 and MP3 decode to silence of a frame's length; AAC goes through the
+// decoder Ajm uses for it, which here finds the frames and makes silence (see SilentDecoder).
+
+constexpr uint64_t kAdecApiFail             = 0x807F0000u;
+constexpr uint64_t kAdecInvalidType         = 0x807F0001u;
+constexpr uint64_t kAdecArg                 = 0x807F0002u;
+constexpr uint64_t kAdecInvalidParamSize    = 0x807F0004u;
+constexpr uint64_t kAdecInvalidBsiInfoSize  = 0x807F0005u;
+constexpr uint64_t kAdecInvalidAuInfoSize   = 0x807F0006u;
+constexpr uint64_t kAdecInvalidPcmItemSize  = 0x807F0007u;
+constexpr uint64_t kAdecInvalidCtrlPointer  = 0x807F0008u;
+constexpr uint64_t kAdecInvalidParamPointer = 0x807F0009u;
+constexpr uint64_t kAdecInvalidBsiPointer   = 0x807F000Au;
+constexpr uint64_t kAdecInvalidAuInfoPtr    = 0x807F000Bu;
+constexpr uint64_t kAdecInvalidPcmItemPtr   = 0x807F000Cu;
+constexpr uint64_t kAdecInvalidAuPointer    = 0x807F000Du;
+constexpr uint64_t kAdecInvalidPcmPointer   = 0x807F000Eu;
+constexpr uint64_t kAdecInvalidHandle       = 0x807F000Fu;
+constexpr uint64_t kAdecInvalidWordLength   = 0x807F0010u;
+constexpr uint64_t kAdecInvalidAuSize       = 0x807F0011u;
+constexpr uint64_t kAdecInvalidPcmSize      = 0x807F0012u;
+
+constexpr uint32_t kAdecAt9   = 1;
+constexpr uint32_t kAdecMp3   = 2;
+constexpr uint32_t kAdecM4aac = 3;
+
+constexpr int32_t kAdecWord24 = 0, kAdecWord16 = 1, kAdecWordFloat = 2;
+
+constexpr uint32_t kAdecAt9FrameSize    = 2048;
+constexpr uint32_t kAdecAt9FrameSamples = 256;
+constexpr uint32_t kAdecMp3FrameSize    = 1441;
+constexpr uint32_t kAdecMp3FrameSamples = 1152;
+
+constexpr int32_t kAdecM4aacDecodeError      = -4;
+constexpr int32_t kAdecM4aacInsufficientData = -5;
+
+// The guest structs: AudiodecAuInfo and AudiodecPcmItem are {uint32_t size; void* addr; uint32_t
+// bytes} (24 bytes); the parameter and BSI structs start with their size.
+constexpr uint32_t kAdecItemSize       = 24;
+constexpr uint32_t kAdecParamAt9Size   = 12;
+constexpr uint32_t kAdecAt9InfoSize    = 36;
+constexpr uint32_t kAdecParamMp3Size   = 8;
+constexpr uint32_t kAdecMp3InfoSize    = 20;
+constexpr uint32_t kAdecParamM4aacSize = 24; // 28 with uiEnableNondelayOutput
+constexpr uint32_t kAdecM4aacInfoSize  = 20;
+
+struct AdecCtrl { // AudiodecCtrl
+	uint64_t param, bsi_info, au_info, pcm_item;
+};
+struct AdecItem { // AudiodecAuInfo, AudiodecPcmItem
+	uint32_t size;
+	uint32_t pad;
+	uint64_t addr;
+	uint32_t bytes;
+	uint32_t pad2;
+};
+static_assert(sizeof(AdecItem) == kAdecItemSize);
+
+struct AdecDecoder {
+	bool                         used          = false;
+	uint32_t                     codec_type    = 0;
+	int32_t                      word_size     = kAdecWord16;
+	uint32_t                     channels      = 2;
+	uint32_t                     sample_rate   = 48000;
+	uint32_t                     frame_bytes   = kAdecMp3FrameSize;
+	uint32_t                     frame_samples = kAdecMp3FrameSamples;
+	std::unique_ptr<SilentDecoder> aac;
+};
+std::array<uint32_t, 4>     g_adec_init_count {};
+std::array<AdecDecoder, 64> g_adec_decoders {};
+
+bool AdecValidType(uint32_t type) {
+	return type == kAdecAt9 || type == kAdecMp3 || type == kAdecM4aac;
+}
+uint32_t AdecWordBytes(int32_t word_size) {
+	switch (word_size) {
+		case kAdecWord24: return 4;
+		case kAdecWord16: return 2;
+		case kAdecWordFloat: return 4;
+		default: return 0;
+	}
+}
+
+// audiodec_validate_ctrl. `au` and `pcm` get the access unit and PCM items when decoding.
+uint64_t AdecValidate(uint64_t ctrl_addr, uint32_t type, bool decode, AdecCtrl* ctrl, AdecItem* au, AdecItem* pcm) {
+	if (ctrl_addr == 0 || !ReadStruct(ctrl_addr, ctrl)) {
+		return kAdecInvalidCtrlPointer;
+	}
+	if (ctrl->param == 0) {
+		return kAdecInvalidParamPointer;
+	}
+	if (ctrl->bsi_info == 0) {
+		return kAdecInvalidBsiPointer;
+	}
+	if (decode) {
+		if (ctrl->au_info == 0) {
+			return kAdecInvalidAuInfoPtr;
+		}
+		if (ctrl->pcm_item == 0) {
+			return kAdecInvalidPcmItemPtr;
+		}
+		ReadStruct(ctrl->au_info, au);
+		ReadStruct(ctrl->pcm_item, pcm);
+		if (au->size != kAdecItemSize) {
+			return kAdecInvalidAuInfoSize;
+		}
+		if (pcm->size != kAdecItemSize) {
+			return kAdecInvalidPcmItemSize;
+		}
+		if (au->addr == 0) {
+			return kAdecInvalidAuPointer;
+		}
+		if (pcm->addr == 0) {
+			return kAdecInvalidPcmPointer;
+		}
+	}
+	const uint32_t param_size = Read32(ctrl->param);
+	const uint32_t info_size  = Read32(ctrl->bsi_info);
+	const auto     word_size  = static_cast<int32_t>(Read32(ctrl->param + 4));
+	switch (type) {
+		case kAdecAt9:
+			if (param_size != kAdecParamAt9Size) {
+				return kAdecInvalidParamSize;
+			}
+			if (info_size != kAdecAt9InfoSize) {
+				return kAdecInvalidBsiInfoSize;
+			}
+			break;
+		case kAdecMp3:
+			if (param_size != kAdecParamMp3Size) {
+				return kAdecInvalidParamSize;
+			}
+			if (info_size != kAdecMp3InfoSize) {
+				return kAdecInvalidBsiInfoSize;
+			}
+			break;
+		case kAdecM4aac:
+			if (param_size < kAdecParamM4aacSize) {
+				return kAdecInvalidParamSize;
+			}
+			if (info_size != kAdecM4aacInfoSize) {
+				return kAdecInvalidBsiInfoSize;
+			}
+			break;
+		default: return kAdecInvalidType;
+	}
+	if (AdecWordBytes(word_size) == 0) {
+		return kAdecInvalidWordLength;
+	}
+	if (decode && au->bytes == 0) {
+		return kAdecInvalidAuSize;
+	}
+	if (decode && pcm->bytes == 0) {
+		return kAdecInvalidPcmSize;
+	}
+	return kOk;
+}
+
+// audiodec_fill_info: the codec's BSI struct, less its iResult for AAC (the caller sets it).
+void AdecFillInfo(uint64_t info, const AdecDecoder& d) {
+	switch (d.codec_type) {
+		case kAdecAt9: { // channels, bitrate, rate, superframe size, frames in it, next frame size, samples
+			const uint32_t v[8] = {d.channels, 0, d.sample_rate, d.frame_bytes, 1, d.frame_bytes, d.frame_samples, 0};
+			WriteBytes(info + 4, v, sizeof(v));
+			break;
+		}
+		case kAdecMp3: { // header, then crc, mode, mode extension, copyright, original, emphasis
+			uint8_t v[16] = {};
+			v[5]          = d.channels == 1 ? 3 : 0;
+			WriteBytes(info + 4, v, sizeof(v));
+			break;
+		}
+		case kAdecM4aac: { // sampling frequency, channels, HE-AAC
+			const auto     format = d.aac->GetFormat();
+			const uint32_t v[3]   = {format.sampling_frequency, format.channel_num, 0};
+			WriteBytes(info + 4, v, sizeof(v));
+			Write32(info + 16, 0);
+			break;
+		}
+		default: break;
+	}
+}
+
+HLE(AudiodecInitLibrary) { // (uint32_t codec type)
+	const auto type = static_cast<uint32_t>(a[0]);
+	if (!AdecValidType(type)) {
+		return Ret(r, kAdecInvalidType);
+	}
+	g_adec_init_count[type]++;
+	return Ret(r, kOk);
+}
+HLE(AudiodecTermLibrary) { // (uint32_t codec type)
+	const auto type = static_cast<uint32_t>(a[0]);
+	if (!AdecValidType(type)) {
+		return Ret(r, kAdecInvalidType);
+	}
+	if (g_adec_init_count[type] > 0) {
+		g_adec_init_count[type]--;
+	}
+	return Ret(r, kOk);
+}
+HLE(AudiodecCreateDecoder) { // (AudiodecCtrl*, uint32_t codec type): a handle from 1, or an error
+	const auto type = static_cast<uint32_t>(a[1]);
+	if (!AdecValidType(type)) {
+		return Ret(r, kAdecInvalidType);
+	}
+	AdecCtrl ctrl {};
+	AdecItem au {}, pcm {};
+	if (const uint64_t error = AdecValidate(a[0], type, false, &ctrl, &au, &pcm); error != kOk) {
+		return Ret(r, error);
+	}
+	if (g_adec_init_count[type] == 0) {
+		return Ret(r, kAdecArg);
+	}
+	for (uint32_t i = 0; i < g_adec_decoders.size(); i++) {
+		auto& d = g_adec_decoders[i];
+		if (d.used) {
+			continue;
+		}
+		d             = {};
+		d.used        = true;
+		d.codec_type  = type;
+		d.sample_rate = 48000;
+		d.word_size   = static_cast<int32_t>(Read32(ctrl.param + 4));
+		switch (type) {
+			case kAdecAt9:
+				d.channels      = 2;
+				d.frame_bytes   = kAdecAt9FrameSize;
+				d.frame_samples = kAdecAt9FrameSamples;
+				break;
+			case kAdecMp3:
+				d.channels      = 2;
+				d.frame_bytes   = kAdecMp3FrameSize;
+				d.frame_samples = kAdecMp3FrameSamples;
+				break;
+			default: { // AudiodecParamM4aac: size, word size, config number, frequency index, max channels, HE-AAC, (non-delay)
+				uint32_t p[7] = {};
+				kyty_cpu_read(ctrl.param, p, Read32(ctrl.param) >= 28 ? 28 : 24);
+				const uint32_t channels = std::min(p[4] == 0 ? 2u : p[4], 8u);
+				const auto     encoding = d.word_size == kAdecWord16      ? Ajm::AjmSampleEncoding::S16
+				                          : d.word_size == kAdecWordFloat ? Ajm::AjmSampleEncoding::Float
+				                                                          : Ajm::AjmSampleEncoding::S32;
+				uint64_t flags = p[5] != 0 ? 1ull << 32u : 0; // ENABLE_SBR_DECODE
+				if (p[0] >= 28 && p[6] != 0) {
+					flags |= 1ull << 33u; // ENABLE_NONDELAY_OUTPUT
+				}
+				d.aac                 = std::make_unique<SilentDecoder>(kCodecAac, channels, encoding, flags);
+				const uint32_t init[2] = {p[2], p[3]};
+				if (d.aac->Initialize(init, sizeof(init)).result != 0) {
+					d = {};
+					return Ret(r, kAdecApiFail);
+				}
+				break;
+			}
+		}
+		AdecFillInfo(ctrl.bsi_info, d);
+		return Ret(r, i + 1);
+	}
+	return Ret(r, kAdecArg);
+}
+AdecDecoder* AdecFind(uint64_t handle) {
+	const auto h = static_cast<int32_t>(handle);
+	if (h <= 0 || static_cast<uint32_t>(h) > g_adec_decoders.size()) {
+		return nullptr;
+	}
+	auto& d = g_adec_decoders[static_cast<uint32_t>(h - 1)];
+	return d.used ? &d : nullptr;
+}
+HLE(AudiodecDeleteDecoder) { // (int32_t handle)
+	AdecDecoder* d = AdecFind(a[0]);
+	if (d == nullptr) {
+		return Ret(r, kAdecInvalidHandle);
+	}
+	*d = {};
+	return Ret(r, kOk);
+}
+HLE(AudiodecDecode) { // (int32_t handle, AudiodecCtrl*)
+	AdecDecoder* d = AdecFind(a[0]);
+	if (d == nullptr) {
+		return Ret(r, kAdecInvalidHandle);
+	}
+	AdecCtrl ctrl {};
+	AdecItem au {}, pcm {};
+	if (const uint64_t error = AdecValidate(a[1], d->codec_type, true, &ctrl, &au, &pcm); error != kOk) {
+		return Ret(r, error);
+	}
+	if (d->aac) {
+		const auto           input = ReadGuest(au.addr, au.bytes);
+		std::vector<uint8_t> output(std::min<uint64_t>(pcm.bytes, 16u << 20));
+		const auto           result = d->aac->Decode(input.data(), input.size(), output.data(), output.size(), false, nullptr);
+		WriteBytes(pcm.addr, output.data(), result.output_written);
+		Write32(ctrl.au_info + 16, static_cast<uint32_t>(result.input_consumed));
+		Write32(ctrl.pcm_item + 16, static_cast<uint32_t>(result.output_written));
+		AdecFillInfo(ctrl.bsi_info, *d);
+		const int32_t status = (result.result & (Ajm::AJM_RESULT_CODEC_ERROR | Ajm::AJM_RESULT_TOO_MANY_CHANNELS)) != 0
+		                           ? kAdecM4aacDecodeError
+		                       : (result.result & Ajm::AJM_RESULT_PARTIAL_INPUT) != 0 ? kAdecM4aacInsufficientData
+		                                                                              : 0;
+		Write32(ctrl.bsi_info + 16, static_cast<uint32_t>(status));
+		if ((result.result & Ajm::AJM_RESULT_INVALID_PARAMETER) != 0) {
+			return Ret(r, kAdecArg);
+		}
+		if ((result.result & Ajm::AJM_RESULT_FATAL) != 0) {
+			return Ret(r, kAdecApiFail);
+		}
+		return Ret(r, (result.result & Ajm::AJM_RESULT_NOT_ENOUGH_ROOM) != 0 ? kAdecInvalidPcmSize : kOk);
+	}
+	const uint32_t wanted   = d->frame_samples * d->channels * AdecWordBytes(d->word_size);
+	const uint32_t produced = std::min(pcm.bytes, wanted);
+	const uint32_t consumed = std::min(au.bytes, d->frame_bytes);
+	ZeroGuest(pcm.addr, produced);
+	Write32(ctrl.pcm_item + 16, produced);
+	Write32(ctrl.au_info + 16, consumed);
+	AdecFillInfo(ctrl.bsi_info, *d);
+	return Ret(r, kOk);
+}
+HLE(AudiodecClearContext) { // (int32_t handle)
+	AdecDecoder* d = AdecFind(a[0]);
+	if (d == nullptr) {
+		return Ret(r, kAdecInvalidHandle);
+	}
+	if (d->aac) {
+		d->aac->Reset();
+	}
+	return Ret(r, kOk);
+}
+
+// --- Voice (src/libs/libVoice.cpp) ---
+//
+// As in KytyPS5, ports are kept with their type, bit rate, volume and connections, and no voice
+// goes in or out: reading a port gives nothing and writing one drops the data.
+
+constexpr uint64_t kVoiceNotInit     = 0x804E0801u;
+constexpr uint64_t kVoiceInitialized = 0x804E0802u;
+constexpr uint64_t kVoicePortInvalid = 0x804E0804u;
+constexpr uint64_t kVoiceArgInvalid  = 0x804E0805u;
+constexpr uint64_t kVoiceTopology    = 0x804E0807u;
+constexpr uint64_t kVoiceNoResource  = 0x804E0808u;
+
+constexpr uint32_t kVoicePortMax     = 128;
+constexpr uint32_t kVoiceInvalidPort = 0xff;
+
+struct VoicePort {
+	bool     used       = false;
+	int32_t  port_type  = -1;
+	uint32_t bitrate    = 48000;
+	uint16_t edge_count = 0;
+	float    volume     = 1.0f;
+};
+std::array<VoicePort, kVoicePortMax> g_voice_ports;
+uint32_t                             g_voice_next_port   = 0;
+bool                                 g_voice_initialized = false;
+bool                                 g_voice_started     = false;
+
+VoicePort* VoiceFind(uint64_t port_id) {
+	const auto id = static_cast<uint32_t>(port_id);
+	return id < kVoicePortMax && g_voice_ports[id].used ? &g_voice_ports[id] : nullptr;
+}
+
+HLE(VoiceInit) { // (VoiceInitParam*, int32_t version)
+	if (g_voice_initialized) {
+		return Ret(r, kVoiceInitialized);
+	}
+	if (a[0] == 0) {
+		return Ret(r, kVoiceArgInvalid);
+	}
+	g_voice_initialized = true;
+	return Ret(r, kOk);
+}
+HLE(VoiceReturnOk) { // VoiceSetThreadsParams
+	return Ret(r, kOk);
+}
+HLE(VoiceCreatePort) { // (uint32_t* port id, const VoicePortParam*)
+	if (!g_voice_initialized) {
+		return Ret(r, kVoiceNotInit);
+	}
+	if (a[0] == 0 || a[1] == 0) {
+		return Ret(r, kVoiceArgInvalid);
+	}
+	struct { // VoicePortParam: type, threshold, mute, volume, then the voice port's bit rate
+		int32_t  port_type;
+		uint16_t threshold, mute;
+		float    volume;
+		int32_t  bitrate;
+		uint32_t rest[2];
+	} param {};
+	static_assert(sizeof(param) == 24);
+	ReadStruct(a[1], &param);
+	for (uint32_t i = 0; i < kVoicePortMax; i++) {
+		const uint32_t id = g_voice_next_port;
+		g_voice_next_port = (id + 1) % kVoicePortMax;
+		auto& port        = g_voice_ports[id];
+		if (port.used) {
+			continue;
+		}
+		port.used      = true;
+		port.port_type = param.port_type;
+		port.volume    = param.volume > 0.0f ? param.volume : 1.0f;
+		if (param.port_type == 2 && param.bitrate > 0) {
+			port.bitrate = static_cast<uint32_t>(param.bitrate);
+		}
+		Write32(a[0], id);
+		return Ret(r, kOk);
+	}
+	return Ret(r, kVoiceNoResource);
+}
+HLE(VoiceConnectIPortToOPort) { // (uint32_t input port, uint32_t output port)
+	for (int i = 0; i < 2; i++) {
+		if (VoicePort* port = VoiceFind(a[i]); port != nullptr) {
+			port->edge_count = 1;
+		}
+	}
+	return Ret(r, kOk);
+}
+HLE(VoiceDisconnectIPortFromOPort) { // (uint32_t input port, uint32_t output port)
+	for (int i = 0; i < 2; i++) {
+		if (VoicePort* port = VoiceFind(a[i]); port != nullptr) {
+			port->edge_count = 0;
+		}
+	}
+	return Ret(r, kOk);
+}
+HLE(VoiceDeletePort) { // (uint32_t port id)
+	if (!g_voice_initialized) {
+		return Ret(r, kVoiceNotInit);
+	}
+	if (static_cast<uint32_t>(a[0]) >= kVoicePortMax) {
+		return Ret(r, kVoicePortInvalid);
+	}
+	VoicePort* port = VoiceFind(a[0]);
+	if (port == nullptr) {
+		return Ret(r, kVoiceTopology);
+	}
+	*port = {};
+	return Ret(r, kOk);
+}
+HLE(VoiceEnd) {
+	if (!g_voice_initialized) {
+		return Ret(r, kVoiceNotInit);
+	}
+	g_voice_ports       = {};
+	g_voice_next_port   = 0;
+	g_voice_initialized = false;
+	g_voice_started     = false;
+	return Ret(r, kOk);
+}
+HLE(VoiceStart) { // (const VoiceStartParam*): its memory container must be given
+	if (!g_voice_initialized) {
+		return Ret(r, kVoiceNotInit);
+	}
+	if (a[0] == 0 || Read64(a[0]) == 0) {
+		return Ret(r, kVoiceArgInvalid);
+	}
+	g_voice_started = true;
+	return Ret(r, kOk);
+}
+HLE(VoiceStop) {
+	g_voice_started = false;
+	return Ret(r, kOk);
+}
+HLE(VoiceReadFromOPort) { // (uint32_t output port, void* data, uint32_t* size): reads nothing
+	if (a[2] == 0) {
+		return Ret(r, kVoiceArgInvalid);
+	}
+	if (const uint32_t size = Read32(a[2]); a[1] != 0 && size != 0) {
+		ZeroGuest(a[1], size);
+	}
+	Write32(a[2], 0);
+	return Ret(r, kOk);
+}
+HLE(VoiceWriteToIPort) { // (uint32_t input port, const void* data, uint32_t* size, int16_t frame gaps)
+	return Ret(r, a[2] == 0 ? kVoiceArgInvalid : kOk);
+}
+HLE(VoiceGetPortInfo) { // (uint32_t port id, VoicePortInfo*): type, state, edge, byte count, frame size, edges
+	if (a[1] == 0) {
+		return Ret(r, kVoiceArgInvalid);
+	}
+	const VoicePort* port = VoiceFind(a[0]);
+	uint8_t          info[32] = {};
+	kyty_cpu_read(a[1] + 8, info + 8, 8); // the edge pointer stays
+	const int32_t  type       = port != nullptr ? port->port_type : -1;
+	const int32_t  state      = g_voice_started ? 1 : 0;
+	const uint32_t frame_size = 1;
+	const uint16_t edges      = port != nullptr ? port->edge_count : 0;
+	std::memcpy(info, &type, 4);
+	std::memcpy(info + 4, &state, 4);
+	std::memcpy(info + 20, &frame_size, 4);
+	std::memcpy(info + 24, &edges, 2);
+	return Ret(r, WriteBytes(a[1], info, sizeof(info)) ? kOk : kVoiceArgInvalid);
+}
+HLE(VoiceGetPortAttr) { // (uint32_t port id, int32_t attr, void* value, int32_t size)
+	const auto size = static_cast<int32_t>(a[3]);
+	if (a[2] == 0 || size <= 0) {
+		return Ret(r, kVoiceArgInvalid);
+	}
+	ZeroGuest(a[2], static_cast<uint64_t>(size));
+	if (static_cast<int32_t>(a[1]) == 1001) { // a bool, true; 1003 is a uint16_t, 0
+		const uint8_t yes = 1;
+		WriteBytes(a[2], &yes, 1);
+	}
+	return Ret(r, kOk);
+}
+HLE(VoiceGetBitRate) { // (uint32_t port id, uint32_t* bitrate)
+	if (!g_voice_initialized) {
+		return Ret(r, kVoiceNotInit);
+	}
+	if (static_cast<uint32_t>(a[0]) >= kVoicePortMax) {
+		return Ret(r, kVoicePortInvalid);
+	}
+	if (a[1] == 0) {
+		return Ret(r, kVoiceArgInvalid);
+	}
+	const VoicePort* port = VoiceFind(a[0]);
+	if (port == nullptr) {
+		return Ret(r, kVoiceTopology);
+	}
+	Write32(a[1], port->bitrate);
+	return Ret(r, kOk);
+}
+HLE(VoiceSetVolume) { // (uint32_t port id, float volume)
+	if (VoicePort* port = VoiceFind(a[0]); port != nullptr) {
+		port->volume = XmmFloat(0);
+	}
+	return Ret(r, kOk);
+}
+HLE(VoiceGetVolume) { // (uint32_t port id, float* volume)
+	if (a[1] == 0) {
+		return Ret(r, kVoiceArgInvalid);
+	}
+	const VoicePort* port   = VoiceFind(a[0]);
+	const float      volume = port != nullptr ? port->volume : 1.0f;
+	WriteBytes(a[1], &volume, sizeof(volume));
+	return Ret(r, kOk);
+}
+
 } // namespace
 
-// The NIDs, as KytyPS5 registers them (src/libs/libAudio.cpp).
+// The NIDs, as KytyPS5 registers them (src/libs/libAudio.cpp, src/libs/libVoice.cpp).
 const HandlerTable& AudioTable() {
 	static const HandlerTable table = {
 	    // AudioOut2
@@ -2160,6 +2698,31 @@ const HandlerTable& AudioTable() {
 	    {"Z9NVCesiP0Q", AjmBatchJobRunSplit},
 	    {"1t3ixYNXyuc", AjmDecAt9ParseConfigData},
 	    {"eDFeTyi+G3Y", AjmDecMp3ParseFrame},
+	    // Audiodec
+	    {"VjhsmxpcezI", AudiodecInitLibrary},
+	    {"h5jSB2QIDV0", AudiodecTermLibrary},
+	    {"O3f1sLMWRvs", AudiodecCreateDecoder},
+	    {"Tp+ZEy69mLk", AudiodecDeleteDecoder},
+	    {"KHXHMDLkILw", AudiodecDecode},
+	    {"6Vf9WTLDoss", AudiodecClearContext},
+	    // Voice (src/libs/libVoice.cpp)
+	    {"9TrhuGzberQ", VoiceInit},
+	    {"IPHvnM5+g04", VoiceInit},
+	    {"clyKUyi3RYU", VoiceReturnOk}, // SetThreadsParams
+	    {"nXpje5yNpaE", VoiceCreatePort},
+	    {"oV9GAdJ23Gw", VoiceConnectIPortToOPort},
+	    {"ajVj3QG2um4", VoiceDisconnectIPortFromOPort},
+	    {"b7kJI+nx2hg", VoiceDeletePort},
+	    {"Oo0S5PH7FIQ", VoiceEnd},
+	    {"54phPH2LZls", VoiceStart},
+	    {"Ao2YNSA7-Qo", VoiceStop},
+	    {"cQ6DGsQEjV4", VoiceReadFromOPort},
+	    {"YeJl6yDlhW0", VoiceWriteToIPort},
+	    {"CrLqDwWLoXM", VoiceGetPortInfo},
+	    {"elcxZTEfHZM", VoiceGetPortAttr},
+	    {"cJLufzou6bc", VoiceGetBitRate},
+	    {"QBFoAIjJoXQ", VoiceSetVolume},
+	    {"jjkCjneOYSs", VoiceGetVolume},
 	};
 	return table;
 }
@@ -2178,6 +2741,14 @@ void ResetAudio() {
 	g_ajm_string    = 0;
 	g_ajm_logged    = 0;
 	g_silent_logged = false;
+	g_adec_init_count = {};
+	for (auto& d: g_adec_decoders) {
+		d = {};
+	}
+	g_voice_ports       = {};
+	g_voice_next_port   = 0;
+	g_voice_initialized = false;
+	g_voice_started     = false;
 }
 
 } // namespace WebHle

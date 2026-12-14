@@ -12,6 +12,8 @@
 // runs); here each is one allocation, so a callback that moves to a new buffer can't split them.
 // Where KytyPS5 stops the emulator on an argument it doesn't handle, these return a null packet
 // or an error instead.
+//
+// Psml, the PS5 Pro's upscaling library, is here too (see the end).
 
 #include "hle_internal.h"
 
@@ -1738,6 +1740,26 @@ HLE(AgcDcbWaitUntilSafeForRendering) {
 }
 
 // The NIDs are libAgcDriver.cpp's. The submit functions hle_kernel.cpp serves aren't here.
+
+// --- Psml (src/libs/libPsml.cpp) ---
+//
+// PSSR and MFSR2, the PS5 Pro's upscalers, which run only in Trinity mode. Like KytyPS5 with its
+// PS5 Pro option off (the default), this build is a base PS5: Initialize fails, so every other
+// call fails as not initialized, each with its library's code.
+
+HLE(PsmlInitialize) {
+	return Ret(r, 0x8a810012u); // NOT_TRINITY_MODE
+}
+HLE(PsmlNotInitialized) {
+	return Ret(r, 0x8a810001u);
+}
+HLE(PsmlMfsr2Initialize) {
+	return Ret(r, 0x8a8a0012u); // NOT_AVAILABLE
+}
+HLE(PsmlMfsr2NotInitialized) {
+	return Ret(r, 0x8a8a0001u);
+}
+
 const HandlerTable kTable = {
     {"23LRUSvYu1M", AgcInit},
     {"2JtWUUiYBXs", AgcGetRegisterDefaults2},
@@ -1926,6 +1948,37 @@ const HandlerTable kTable = {
     {"ZLJk9r2+2Aw", AgcDriverNoResourceRegistration}, // sceAgcDriverUnregisterOwnerAndResources
     {"pWLG7WOpVcw", AgcDriverNoResourceRegistration}, // sceAgcDriverUnregisterResource
     {"3AyTaWcF-H8", AgcDriverRegisterWorkloadStream},
+    // Psml
+    {"3WVD91e12ZQ", PsmlInitialize},
+    {"+2KpvixvL6E", PsmlNotInitialized}, // GetSharedRequirements
+    {"eWoKNeB6V-k", PsmlNotInitialized}, // CreateSharedResources
+    {"jEevBXmagOQ", PsmlNotInitialized}, // ReleaseSharedResources
+    {"EO9YQXmJEN8", PsmlNotInitialized}, // GetContextRequirements
+    {"IMlj247LdTo", PsmlNotInitialized}, // GetContextRequirements
+    {"sjTyYheKTrU", PsmlNotInitialized}, // GetContextRequirements
+    {"ArakEpzsZo0", PsmlNotInitialized}, // GetContextRequirements
+    {"VGjrQa-WqdU", PsmlNotInitialized}, // GetContextRequirements
+    {"2ecEbQaf9VU", PsmlNotInitialized}, // CreateFixedContext
+    {"vUk2pWMx3KQ", PsmlNotInitialized}, // CreatePrivateContext
+    {"gxv3i+MTEzU", PsmlNotInitialized}, // CreateSharedContext
+    {"fccGInHrj8A", PsmlNotInitialized}, // CreateSharedContext
+    {"JaLBe0P3jSU", PsmlNotInitialized}, // ReleaseContext
+    {"AHalTX9wFZY", PsmlNotInitialized}, // GetPacketSize
+    {"RUNLFro+qok", PsmlNotInitialized}, // LegacyDispatch
+    {"94iBp3KvIuI", PsmlNotInitialized}, // Dispatch
+    {"GHna9-DvnUk", PsmlNotInitialized}, // GetMipmapBias
+    {"GJY0MvuTcs8", PsmlNotInitialized}, // ValidateContext
+    {"LXq+6mIxpCw", PsmlNotInitialized}, // ValidateContext
+    {"FSGaTQze0UY", PsmlNotInitialized}, // ValidateContext
+    {"o+NM86gEwFE", PsmlMfsr2Initialize},
+    {"1ic5q-kdOsc", PsmlMfsr2NotInitialized}, // GetSharedRequirements
+    {"gMduXCLYrNg", PsmlMfsr2NotInitialized}, // CreateSharedResources
+    {"0GAw7SmkwII", PsmlMfsr2NotInitialized}, // ReleaseSharedResources
+    {"5z2gBlqxJ+0", PsmlMfsr2NotInitialized}, // GetContextRequirements
+    {"m9JLPc3wOQw", PsmlMfsr2NotInitialized}, // CreateContext
+    {"Kyy1baXgaVU", PsmlMfsr2NotInitialized}, // ReleaseContext
+    {"ZLL31lzzxr4", PsmlMfsr2NotInitialized}, // GetDispatchDwords
+    {"lrJwpLjKXRc", PsmlMfsr2NotInitialized}, // GetDispatchPackets
 };
 
 } // namespace

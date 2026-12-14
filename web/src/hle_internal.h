@@ -169,7 +169,7 @@ void                ResetPad();
 const HandlerTable& AmprTable();
 void                ResetAmpr();
 
-// --- AudioOut2 and Ajm (hle_audio.cpp) ---
+// --- AudioOut2, Ajm, Audiodec and Voice (hle_audio.cpp) ---
 
 const HandlerTable& AudioTable();
 void                ResetAudio();
@@ -187,10 +187,15 @@ bool JsonStringMember(const std::string& doc, const std::string& key, std::strin
 const HandlerTable& NpTable();
 void                ResetNp();
 
-// --- The Agc command-buffer library (hle_agc.cpp) ---
+// --- The Agc command-buffer library and Psml (hle_agc.cpp) ---
 
 const HandlerTable& AgcTable();
 void                ResetAgc();
+
+// --- The video decoders, Vdecsw and Videodec2 (hle_videodec.cpp) ---
+
+const HandlerTable& VideoDecTable();
+void                ResetVideoDec();
 
 } // namespace WebHle
 

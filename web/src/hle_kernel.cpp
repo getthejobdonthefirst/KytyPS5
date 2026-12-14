@@ -4871,6 +4871,7 @@ void Reset(const Context& ctx) {
 	ResetAgc();
 	ResetVideoOut();
 	ResetPad();
+	ResetVideoDec();
 }
 
 void TakeDraws(std::vector<DrawRecord>* out) {
@@ -5082,7 +5083,7 @@ Handler Find(const std::string& nid) {
 		return it->second;
 	}
 	for (const HandlerTable* table: {&SystemTable(), &AmprTable(), &AudioTable(), &JsonTable(), &NpTable(), &AgcTable(), &VideoOutTable(),
-	                                  &PadTable()}) {
+	                                  &PadTable(), &VideoDecTable()}) {
 		if (auto it = table->find(nid); it != table->end()) {
 			return it->second;
 		}
