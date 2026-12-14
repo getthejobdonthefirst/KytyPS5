@@ -8,7 +8,7 @@ import fs from 'fs';
 import path from 'path';
 import assert from 'assert';
 import { loadSpirvToWgsl } from '../src/spirv_to_wgsl.mjs';
-import { exportTarget, fragmentOutputLocations, stencilState } from '../src/gpu_web.mjs';
+import { bindingKinds, exportTarget, fragmentOutputLocations, stencilState } from '../src/gpu_web.mjs';
 const here = new URL('.', import.meta.url).pathname;
 const dir = process.argv[2] || '/tmp/rastertest';
 const { default: factory } = await import(process.env.KYTY_WEB_JS || here + '../../_Build/web/kyty_web.js');
@@ -54,4 +54,18 @@ assert.deepStrictEqual([...fragmentOutputLocations(w.wgsl)].sort(), [0, 1]);
 const only1 = m.compileShader(code, 2, false, { userData: b.psUserData, shaderBase: b.psAddr,
 	pixel: { inputNum: 1, settings: b.psInputCntl, inputAddr: b.psInputAddr, shaderMask: 0xf0, colFormat: 0x99 } });
 assert.deepStrictEqual([...fragmentOutputLocations(toWgsl(only1.spirv, 500).wgsl)], [1]);
-console.log('OK: scissor, stencil and two colour targets recorded; MRT shader outputs at 0 and 1');
+
+// What WGSL bindings expect, as naga writes them.
+const kinds = bindingKinds(`
+@group(0) @binding(0) var global: texture_depth_2d;
+@group(0) @binding(1) var global_1: sampler_comparison;
+@group(0) @binding(2) var global_2: texture_2d_array<f32>;
+@group(0) @binding(3) var global_3: sampler;
+@group(0) @binding(4) var global_4: texture_2d<u32>;
+@group(0) @binding(5) var global_5: texture_2d<f32>;
+@group(0) @binding(6) var<storage, read_write> global_6: type_9;
+fn f() { let a = textureSampleCompareLevel(global, global_1, c, 0.5); let b = textureGather(1, global_2, global_3, c, 2);
+	let d = textureLoad(global_4, i, 0); let e = textureLoad(global_5, i, 0); }`);
+assert.deepStrictEqual([...kinds].map(([slot, k]) => [slot, k.kind, k.sampled]),
+	[[0, 'depth', true], [1, 'comparison', false], [2, 'f32', true], [3, 'sampler', false], [4, 'u32', false], [5, 'f32', false]]);
+console.log('OK: scissor, stencil and two colour targets recorded; MRT shader outputs at 0 and 1; WGSL binding kinds');

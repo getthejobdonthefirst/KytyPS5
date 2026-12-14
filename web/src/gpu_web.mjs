@@ -11,7 +11,8 @@ export class GpuWeb {
 		if (!navigator.gpu) throw new Error('This browser has no WebGPU (navigator.gpu is missing).');
 		const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'low-power' });
 		if (!adapter) throw new Error('WebGPU found no usable GPU adapter.');
-		const wanted = ['clip-distances', 'rg11b10ufloat-renderable', 'depth32float-stencil8'].filter((f) => adapter.features.has(f));
+		const wanted = ['clip-distances', 'rg11b10ufloat-renderable', 'depth32float-stencil8', 'float32-filterable']
+			.filter((f) => adapter.features.has(f));
 		const device = await adapter.requestDevice({ requiredFeatures: wanted });
 		const spirvToWgsl = await loadSpirvToWgsl(wasmUrl);
 		return new GpuWeb(kyty, adapter, device, spirvToWgsl);
@@ -71,7 +72,8 @@ export class GpuWeb {
 			let wgsl = out.wgsl;
 			if (!this.clipDistances) wgsl = dropClipDistances(wgsl);
 			const module = this.device.createShaderModule({ code: wgsl });
-			shader = { id: compiled.variant, wgsl, module, spirvWords: compiled.spirv.length, bindings: out.bindings };
+			shader = { id: compiled.variant, wgsl, module, spirvWords: compiled.spirv.length, bindings: out.bindings,
+				slots: bindingKinds(wgsl) };
 			this.cache.set(compiled.variant, shader);
 			this.stats.compiled++;
 		} else {
@@ -122,11 +124,11 @@ export class GpuWeb {
 				}
 			} else if (r.images.some((x) => x.binding === binding)) {
 				const image = r.images.find((x) => x.binding === binding && x.element === element);
-				entries.push({ binding: slot, resource: this.textureView(image) });
+				entries.push({ binding: slot, resource: this.textureView(image, stage.slots?.get(slot)) });
 				continue;
 			} else if (r.samplers.some((x) => x.binding === binding)) {
 				const sampler = r.samplers.find((x) => x.element === element);
-				entries.push({ binding: slot, resource: this.sampler(sampler) });
+				entries.push({ binding: slot, resource: this.sampler(sampler, stage.slots?.get(slot)) });
 				continue;
 			} else {
 				throw new Error(`binding ${binding} is not supported in the browser yet`);
@@ -176,8 +178,9 @@ export class GpuWeb {
 		let t = this.depthTargets.get(key);
 		if (!t || t.width !== width || t.height !== height || t.format !== format) {
 			t?.texture.destroy();
-			const texture = this.device.createTexture({ size: [width, height], format, usage: GPUTextureUsage.RENDER_ATTACHMENT });
-			t = { texture, width, height, format, address: key, fresh: true,
+			const texture = this.device.createTexture({ size: [width, height], format,
+				usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+			t = { texture, width, height, format, address: key, fresh: true, version: 0,
 				hasDepth: format !== 'stencil8', hasStencil: format.includes('stencil') };
 			this.depthTargets.set(key, t);
 		}
@@ -190,6 +193,7 @@ export class GpuWeb {
 		let drawn = 0;
 		this.batch++;
 		const encoder = this.device.createCommandEncoder();
+		this.encoder = encoder;
 		for (const d of records) {
 			try {
 				if (d.kind === 1) this.encodeDispatch(encoder, d);
@@ -200,6 +204,7 @@ export class GpuWeb {
 				this.drawErrors.set(key, (this.drawErrors.get(key) || 0) + 1);
 			}
 		}
+		this.encoder = null;
 		this.device.queue.submit([encoder.finish()]);
 		this.stats.drawn = (this.stats.drawn || 0) + drawn;
 		this.writeBack();
@@ -290,8 +295,10 @@ export class GpuWeb {
 			throw new Error('colour targets of different sizes not supported yet');
 		const depth = this.depthTarget(d, width, height);
 		if (!colors.length && !depth) return; // nothing this draw can change
+		if (depth) depth.version++; // what was read from it as a texture is out of date
 		if (!colors.length && !(width > 1 && height > 1)) throw new Error('depth-only draw without a depth size');
 		this.currentTargets = new Set(colors.map((c) => c.target));
+		this.currentDepth = depth;
 
 		// Scissor (KytyPS5's calc_final_scissor, worked out when the draw was recorded).
 		const [l, t, r, b] = d.scissor ?? [0, 0, 16384, 16384];
@@ -379,6 +386,7 @@ export class GpuWeb {
 		}
 		pass.end();
 		this.currentTargets = null;
+		this.currentDepth = null;
 		if (colors.length) this.lastTarget = (colors.find((c) => c.slot === 0) ?? colors[0]).target;
 	}
 
@@ -432,17 +440,30 @@ struct Out { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 	}
 
 	// A PS5 texture (T#) read from guest memory and detiled by kyty_web.wasm, with every level and
-	// layer it views, as a view of the dimension the shader declares.
-	textureView(image) {
+	// layer it views, as a view of the dimension the shader declares. `slot` is what the WGSL
+	// binding expects (bindingKinds): a depth texture, or float, uint or sint texels, and whether
+	// a sampler reads it (filtering) or only loads do.
+	textureView(image, slot = {}) {
 		const dim = image?.dimension; // Decoder::ImageDimension: 1 1D, 3 2D, 4 3D, 5 2D array
 		const viewDimension = dim === 1 ? '1d' : dim === 4 ? '3d' : dim === 5 ? '2d-array' : '2d';
-		if (!image) return this.missingTexture('no descriptor', viewDimension);
-		// A texture at a colour target's address is that target's WebGPU texture (post-processing
-		// reads what earlier draws rendered), as long as this draw isn't rendering into it.
+		const kind = slot.kind ?? 'f32';
+		if (!image) return this.missingTexture('no descriptor', viewDimension, kind);
 		const w = image.tsharp;
 		const address = (w[0] + (w[1] & 0xff) * 2 ** 32) * 256;
+		const flat = viewDimension === '2d' || viewDimension === '2d-array';
+		// A depth buffer the GPU rendered (shadow maps, depth read in post-processing): compare
+		// samples and loads read it as it is; filtered samples read a float copy of it.
+		const depth = this.depthTargets.get(address);
+		if (depth?.hasDepth && flat && kind !== 'u32' && kind !== 'i32') {
+			if (depth === this.currentDepth) return this.missingTexture('a depth buffer read while it is drawn to', viewDimension, kind);
+			if (kind === 'depth' || !slot.sampled) return depth.texture.createView({ dimension: viewDimension, aspect: 'depth-only' });
+			return this.depthAsColor(depth).createView({ dimension: viewDimension });
+		}
+		if (kind === 'depth') return this.missingTexture('a depth texture that the GPU did not render', viewDimension, kind);
+		// A texture at a colour target's address is that target's WebGPU texture (post-processing
+		// reads what earlier draws rendered), as long as this draw isn't rendering into it.
 		const rendered = this.targets.get(address);
-		if (rendered && !this.currentTargets?.has(rendered) && (viewDimension === '2d' || viewDimension === '2d-array')) {
+		if (rendered && !this.currentTargets?.has(rendered) && flat) {
 			return rendered.texture.createView({ dimension: viewDimension });
 		}
 		// Other textures are cached by T# and re-read only when their guest bytes change, checked
@@ -454,7 +475,7 @@ struct Out { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 			return cached.view;
 		}
 		const t = this.kyty.readTexture(w, dim);
-		if (!t.ok) return this.missingTexture(t.error, viewDimension);
+		if (!t.ok) return this.missingTexture(t.error, viewDimension, kind);
 		cached?.texture.destroy();
 		// Block-compressed textures are a whole number of 4x4 blocks in WebGPU.
 		const block = t.format.startsWith('bc') ? 4 : 1;
@@ -474,32 +495,104 @@ struct Out { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		return view;
 	}
 
-	// A 1x1 stand-in for a texture that can't be read, of the dimension the shader declares.
-	missingTexture(error, viewDimension = '2d') {
+	// A float copy of a depth buffer, for shaders that sample it with filtering (WebGPU can't
+	// filter depth formats): 32-bit where the device filters r32float, 16-bit otherwise. Made
+	// again only after the depth buffer was drawn to.
+	depthAsColor(depth) {
+		if (depth.copy?.version === depth.version) return depth.copy.texture;
+		const format = this.device.features.has('float32-filterable') ? 'r32float' : 'r16float';
+		if (!depth.copy || depth.copy.format !== format) {
+			depth.copy?.texture.destroy();
+			depth.copy = { format, texture: this.device.createTexture({ size: [depth.width, depth.height], format,
+				usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING }) };
+		}
+		this.depthCopy ??= {};
+		if (!this.depthCopy[format]) {
+			const module = this.device.createShaderModule({ code: `
+@group(0) @binding(0) var depth: texture_depth_2d;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+	let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+	return vec4f(p * 2.0 - 1.0, 0.0, 1.0);
+}
+@fragment fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {
+	return vec4f(textureLoad(depth, vec2i(at.xy), 0), 0.0, 0.0, 1.0);
+}` });
+			this.depthCopy[format] = this.device.createRenderPipeline({ layout: 'auto', vertex: { module, entryPoint: 'vs' },
+				fragment: { module, entryPoint: 'fs', targets: [{ format }] } });
+		}
+		const pipeline = this.depthCopy[format];
+		// Encoded where the batch has got to (bindings are made before a draw's pass begins), so
+		// the copy sees the draws before it.
+		const encoder = this.encoder ?? this.device.createCommandEncoder();
+		const pass = encoder.beginRenderPass({ colorAttachments: [{ view: depth.copy.texture.createView(), loadOp: 'clear',
+			clearValue: { r: 1, g: 0, b: 0, a: 1 }, storeOp: 'store' }] });
+		pass.setPipeline(pipeline);
+		pass.setBindGroup(0, this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0),
+			entries: [{ binding: 0, resource: depth.texture.createView({ aspect: 'depth-only' }) }] }));
+		pass.draw(3);
+		pass.end();
+		if (!this.encoder) this.device.queue.submit([encoder.finish()]);
+		depth.copy.version = depth.version;
+		this.stats.depthCopies = (this.stats.depthCopies || 0) + 1;
+		return depth.copy.texture;
+	}
+
+	// A 1x1 stand-in for a texture that can't be read, of the dimension and kind the shader
+	// declares: black for colour, 1.0 (farthest) for depth.
+	missingTexture(error, viewDimension = '2d', kind = 'f32') {
 		this.stats.textureErrors = (this.stats.textureErrors || 0) + 1;
 		this.lastTextureError = error;
 		this.missing ??= {};
-		if (!this.missing[viewDimension]) {
+		if (kind === 'depth' && viewDimension !== '2d-array') viewDimension = '2d';
+		const key = `${viewDimension}/${kind}`;
+		if (!this.missing[key]) {
 			const dimension = viewDimension === '3d' ? '3d' : viewDimension === '1d' ? '1d' : '2d';
-			const texture = this.device.createTexture({ size: [1, 1, 1], dimension, format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING });
-			this.missing[viewDimension] = texture.createView({ dimension: viewDimension });
+			const format = { depth: 'depth32float', u32: 'rgba8uint', i32: 'rgba8sint' }[kind] ?? 'rgba8unorm';
+			const texture = this.device.createTexture({ size: [1, 1, 1], dimension, format,
+				usage: GPUTextureUsage.TEXTURE_BINDING | (kind === 'depth' ? GPUTextureUsage.RENDER_ATTACHMENT : 0) });
+			if (kind === 'depth') {
+				const encoder = this.device.createCommandEncoder();
+				encoder.beginRenderPass({ colorAttachments: [], depthStencilAttachment: { view: texture.createView(),
+					depthLoadOp: 'clear', depthClearValue: 1, depthStoreOp: 'store' } }).end();
+				this.device.queue.submit([encoder.finish()]);
+			}
+			this.missing[key] = texture.createView({ dimension: viewDimension });
 		}
-		return this.missing[viewDimension];
+		return this.missing[key];
 	}
 
-	// A PS5 sampler (S#) as a WebGPU sampler.
-	sampler(entry) {
+	// A PS5 sampler (S#) as a WebGPU sampler, as KytyPS5's SamplerCache makes it: clamp modes,
+	// filters, the LOD range (none past level 0 without a mip filter), anisotropy and, for a
+	// shader that compares depth, DEPTH_COMPARE_FUNC. WebGPU has no border colours, LOD bias or
+	// unnormalized coordinates.
+	sampler(entry, slot = {}) {
 		const f = entry ? entry.ssharp : [0, 0, 0, 0];
+		const comparison = slot.kind === 'comparison';
+		const key = `${Array.prototype.join.call(f, ',')}/${entry?.pointFiltering ? 1 : 0}/${comparison ? 1 : 0}`;
+		this.samplers ??= new Map();
+		let sampler = this.samplers.get(key);
+		if (sampler) return sampler;
 		const address = (mode) => (mode === 0 ? 'repeat' : mode === 1 ? 'mirror-repeat' : 'clamp-to-edge');
 		const filter = (v) => (v === 1 || v === 3 ? 'linear' : 'nearest');
 		const point = entry && entry.pointFiltering;
 		const mip = (f[2] >>> 26) & 3;
-		return this.device.createSampler({
+		const desc = {
 			addressModeU: address(f[0] & 7), addressModeV: address((f[0] >>> 3) & 7), addressModeW: address((f[0] >>> 6) & 7),
 			magFilter: point ? 'nearest' : filter((f[2] >>> 20) & 3),
 			minFilter: point ? 'nearest' : filter((f[2] >>> 22) & 3),
 			mipmapFilter: mip === 2 ? 'linear' : 'nearest',
-		});
+			lodMinClamp: mip === 0 ? 0 : (f[1] & 0xfff) / 256,
+			lodMaxClamp: mip === 0 ? 0 : ((f[1] >>> 12) & 0xfff) / 256,
+		};
+		desc.lodMaxClamp = Math.max(desc.lodMinClamp, desc.lodMaxClamp);
+		const aniso = [(f[2] >>> 20) & 3, (f[2] >>> 22) & 3].some((v) => v >= 2);
+		if (aniso && desc.magFilter === 'linear' && desc.minFilter === 'linear' && desc.mipmapFilter === 'linear') {
+			desc.maxAnisotropy = [1, 2, 4, 8, 16][Math.min((f[0] >>> 9) & 7, 4)];
+		}
+		if (comparison) desc.compare = COMPARE[(f[0] >>> 12) & 7];
+		sampler = this.device.createSampler(desc);
+		this.samplers.set(key, sampler);
+		return sampler;
 	}
 
 	upload(bytes, extraUsage = 0) {
@@ -523,6 +616,26 @@ struct Out { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 }
 
 const COMPARE = ['never', 'less', 'equal', 'less-equal', 'greater', 'not-equal', 'greater-equal', 'always'];
+
+// What each WGSL binding of a shader expects, by @binding number: textures as 'depth', 'f32',
+// 'u32' or 'i32' with `sampled` when a textureSample/textureGather call reads them (WebGPU's
+// automatic layout then wants a filterable format), samplers as 'sampler' or 'comparison'.
+export function bindingKinds(wgsl) {
+	const slots = new Map();
+	for (const m of wgsl.matchAll(/@binding\((\d+)\)\s*var(?:<[^>]*>)?\s+(\w+)\s*:\s*([^;]+);/g)) {
+		const [, slot, name, type] = m;
+		let kind = null;
+		if (/^sampler_comparison\b/.test(type)) kind = 'comparison';
+		else if (/^sampler\b/.test(type)) kind = 'sampler';
+		else if (/^texture_depth/.test(type)) kind = 'depth';
+		else if (/^texture_(1d|2d|3d|cube|multisampled)/.test(type)) kind = /<\s*u32/.test(type) ? 'u32' : /<\s*i32/.test(type) ? 'i32' : 'f32';
+		if (!kind) continue;
+		const sampled = kind !== 'sampler' && kind !== 'comparison' &&
+			new RegExp(`\\btexture(?:Sample|Gather)\\w*\\(\\s*(?:[^,()]+,\\s*)?${name}\\b`).test(wgsl);
+		slots.set(Number(slot), { kind, name, sampled });
+	}
+	return slots;
+}
 
 // The colour target export e lands in: the e-th one CB_SHADER_MASK enables (KytyPS5's
 // ShaderPixelExportTarget), or 8 when there is none.

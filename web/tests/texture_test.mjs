@@ -151,4 +151,33 @@ const pixels = (level) => new Uint32Array(level.data.buffer, level.data.byteOffs
 	check(!kyty.readTexture(tsharp(base, 64, 8, 0, undefined, 56, { type: 10, depth: 4 }), 3).ok, 'a 3D texture bound as 2D is refused');
 	console.log('linear 3D 64x8x4: OK');
 }
+// Formats beyond 32-bit RGBA: 16-bit UNorm and SNorm become half floats, integers stay as they are.
+{
+	const half = (h) => { // IEEE half -> number
+		const e = (h >> 10) & 0x1f, m = h & 0x3ff, sign = h & 0x8000 ? -1 : 1;
+		return sign * (e === 0 ? m * 2 ** -24 : (1 + m / 1024) * 2 ** (e - 15));
+	};
+	const mem = new Uint16Array(64 * 4 * 4); // 64x4 texels of 4 channels
+	const unorm = [0, 65535, 32768, 16384], snorm = [0x8000, 0x7fff, 0xc000, 0];
+	for (let i = 0; i < 64 * 4; i++) for (let c = 0; c < 4; c++) mem[i * 4 + c] = unorm[c];
+	kyty.setShaderMemory(base, new Uint32Array(mem.buffer));
+	let t = kyty.readTexture(tsharp(base, 64, 4, 0, undefined, 65), 3); // k16_16_16_16UNorm
+	check(t.ok && t.format === 'rgba16float', '16-bit UNorm: ' + (t.error ?? t.format));
+	let h = new Uint16Array(t.levels[0].data.buffer, t.levels[0].data.byteOffset, 4);
+	const got = [...h].map(half);
+	check(Math.abs(got[0]) < 1e-6 && got[1] === 1 && Math.abs(got[2] - 0.5) < 1e-3 && Math.abs(got[3] - 0.25) < 1e-3, `16-bit UNorm values ${got}`);
+	for (let i = 0; i < 64 * 4; i++) for (let c = 0; c < 4; c++) mem[i * 4 + c] = snorm[c];
+	kyty.setShaderMemory(base, new Uint32Array(mem.buffer));
+	t = kyty.readTexture(tsharp(base, 64, 4, 0, undefined, 66), 3); // k16_16_16_16SNorm
+	h = new Uint16Array(t.levels[0].data.buffer, t.levels[0].data.byteOffset, 4);
+	const sgot = [...h].map(half);
+	check(t.ok && sgot[0] === -1 && sgot[1] === 1 && Math.abs(sgot[2] + 0.5) < 1e-3 && sgot[3] === 0, `16-bit SNorm values ${sgot}`);
+	const ints = new Uint32Array(64 * 4).map((_, i) => i * 1000003);
+	kyty.setShaderMemory(base, ints);
+	t = kyty.readTexture(tsharp(base, 64, 4, 0, undefined, 20), 3); // k32UInt
+	check(t.ok && t.format === 'r32uint', '32-bit UInt: ' + (t.error ?? t.format));
+	const px = new Uint32Array(t.levels[0].data.buffer, t.levels[0].data.byteOffset, 64 * 4);
+	check(px.every((v, i) => v === ints[i]), '32-bit UInt values');
+	console.log('16-bit UNorm/SNorm as half floats, 32-bit UInt: OK');
+}
 console.log('texture_test OK');

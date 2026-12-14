@@ -1,8 +1,9 @@
 // Runs the "GPU command buffer draw test" program in run.html in headless Chromium (WebGPU on
 // SwiftShader) and checks what reached the screen: draws 1-3 leave full red only if depth testing
 // and blending work, and draw 4 copies that target into a second one by sampling it as a texture,
-// which is the buffer the program flips to. Then the compute, raster and sound test programs, and
-// a program that calls a function the browser build doesn't have, with and without skipping it.
+// which is the buffer the program flips to. Then the compute and raster test programs, a depth
+// buffer read as a texture, the sound test program, and a program that calls a function the
+// browser build doesn't have, with and without skipping it.
 //
 // Usage (after building _Build/web): node web/tests/browser_draw_test.mjs
 // Needs Playwright and Chromium; set PLAYWRIGHT_CHROMIUM to use another browser binary.
@@ -91,6 +92,68 @@ try {
 	assert.deepStrictEqual(raster.rt0, { left: [255, 0, 0, 255], right: [0, 0, 0, 255] }, 'target 0: scissor then stencil');
 	assert.deepStrictEqual(raster.rt1, { left: [0, 255, 0, 255], right: [0, 0, 0, 255] }, 'target 1 written by MRT1');
 	console.log('OK: scissor, stencil and a second colour target');
+
+	// A depth buffer the GPU rendered, read back as a texture three ways: a compare sample through
+	// a comparison sampler made from an S# (DEPTH_COMPARE_FUNC less), a filtered sample (through
+	// the float copy) and a load. The buffer holds 0.25 everywhere.
+	const depthRead = await page.evaluate(async () => {
+		const g = window.kytyGpu, dev = g.device;
+		const base = 0x7000000;
+		const depth = g.depthTarget({ depthControl: 2, renderControl: 1, zInfo: 3, stencilInfo: 0, zWriteBase: base, zReadBase: base }, 4, 4);
+		const clear = dev.createCommandEncoder();
+		clear.beginRenderPass({ colorAttachments: [], depthStencilAttachment: { view: depth.texture.createView(),
+			depthLoadOp: 'clear', depthClearValue: 0.25, depthStoreOp: 'store' } }).end();
+		dev.queue.submit([clear.finish()]);
+		depth.version++;
+		dev.pushErrorScope('validation');
+		const image = { dimension: 3, tsharp: [base / 256, 0, 0, 0, 0, 0, 0, 0] };
+		const module = dev.createShaderModule({ code: `
+@group(0) @binding(0) var shadow: texture_depth_2d;
+@group(0) @binding(1) var cmp: sampler_comparison;
+@group(0) @binding(2) var filtered: texture_2d<f32>;
+@group(0) @binding(3) var smp: sampler;
+@group(0) @binding(4) var loaded: texture_2d<f32>;
+@group(0) @binding(5) var<storage, read_write> out: array<f32, 4>;
+@compute @workgroup_size(1) fn main() {
+	out[0] = textureSampleCompareLevel(shadow, cmp, vec2f(0.5), 0.2);
+	out[1] = textureSampleCompareLevel(shadow, cmp, vec2f(0.5), 0.3);
+	out[2] = textureSampleLevel(filtered, smp, vec2f(0.5), 0.0).x;
+	out[3] = textureLoad(loaded, vec2i(1, 1), 0).x;
+}` });
+		const pipeline = dev.createComputePipeline({ layout: 'auto', compute: { module, entryPoint: 'main' } });
+		const out = dev.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+		const staging = dev.createBuffer({ size: 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+		const encoder = dev.createCommandEncoder();
+		g.encoder = encoder; // as executeDraws has it, so the float copy lands in the same batch
+		const entries = [
+			{ binding: 0, resource: g.textureView(image, { kind: 'depth' }) },
+			{ binding: 1, resource: g.sampler({ ssharp: [1 << 12, 0, 0, 0] }, { kind: 'comparison' }) },
+			{ binding: 2, resource: g.textureView(image, { kind: 'f32', sampled: true }) },
+			{ binding: 3, resource: g.sampler({ ssharp: [2 | (2 << 3), 0, (1 << 20) | (1 << 22), 0] }, { kind: 'sampler' }) },
+			{ binding: 4, resource: g.textureView(image, { kind: 'f32', sampled: false }) },
+			{ binding: 5, resource: { buffer: out } },
+		];
+		g.encoder = null;
+		const pass = encoder.beginComputePass();
+		pass.setPipeline(pipeline);
+		pass.setBindGroup(0, dev.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries }));
+		pass.dispatchWorkgroups(1);
+		pass.end();
+		encoder.copyBufferToBuffer(out, 0, staging, 0, 16);
+		dev.queue.submit([encoder.finish()]);
+		const error = await dev.popErrorScope();
+		await staging.mapAsync(GPUMapMode.READ);
+		const values = [...new Float32Array(staging.getMappedRange().slice(0))];
+		g.depthTargets.delete(base);
+		return { error: error?.message ?? null, values, copies: g.stats.depthCopies,
+			copyFormat: depth.copy?.format, textureErrors: g.stats.textureErrors ?? 0 };
+	});
+	assert.strictEqual(depthRead.error, null, 'no WebGPU validation error');
+	assert.deepStrictEqual(depthRead.values.slice(0, 2), [1, 0], 'compare sample: 0.2 < 0.25 passes, 0.3 < 0.25 fails');
+	assert.ok(Math.abs(depthRead.values[2] - 0.25) < 1e-3, `filtered sample of the float copy: ${depthRead.values[2]}`);
+	assert.strictEqual(depthRead.values[3], 0.25, 'load');
+	assert.strictEqual(depthRead.copies, 1, 'one float copy');
+	console.log(`OK: a rendered depth buffer read as a texture (compare, filtered through ${depthRead.copyFormat}, load)`);
 
 	// Sound: the one-second tone the program outputs through sceAudioOut (188 outputs of 256
 	// frames) is scheduled on the page's AudioContext, and an analyser behind the volume control

@@ -613,8 +613,11 @@ recompiler, walker and naga steps in Node.
 
 Textures (`src/texture_web.cpp`): a T# is decoded, the texture is read from guest memory and
 detiled on the CPU with KytyPS5's own tiling tables (`graphics/guest_gpu/tile.cpp`), addressed the
-way KytyPS5's `gpu_tiler_*.comp` shaders do, then uploaded with WebGPU. RGBA8 (with DST_SEL
-swizzles), R8, RG8, 16/32-bit float, RGB10A2 and BC1 to BC7 formats. Whole mip chains are read,
+way KytyPS5's `gpu_tiler_*.comp` shaders do, then uploaded with WebGPU. The formats follow
+KytyPS5's Vulkan format table wherever WebGPU has the same one: 8, 16 and 32-bit channels as
+UNorm, SNorm, UInt, SInt or float (one, two or four of them), 11:11:10 and 9:9:9:5 float,
+10:10:10:2, sRGB, and BC1 to BC7, with DST_SEL swizzles applied to RGBA8. 16-bit UNorm and SNorm
+channels become half floats, since WebGPU needs an optional feature for them. Whole mip chains are read,
 laid out as KytyPS5's `TileGetTiledTextureLayout` and `TileGetTextureSize` describe them (each
 layer or slice holds the tail block first, then the levels from the smallest to level 0, linear
 rows padded to 256 bytes), and the view follows the T#'s `BASE_LEVEL`, `LAST_LEVEL`,
@@ -622,10 +625,13 @@ rows padded to 256 bytes), and the view follows the T#'s `BASE_LEVEL`, `LAST_LEV
 WebGPU 2D array textures (a cube has at least six faces and is sampled as an array, like
 KytyPS5's SPIR-V does), 3D textures keep their slices, and 1D textures are read as one row. A
 shader that samples one layer of an array as a plain 2D texture gets a view of that layer.
-S# samplers map to WebGPU samplers (wrap, mirror, clamp; point or linear filtering).
-`tests/texture_test.mjs` checks linear and tiled reads against the tiler's swizzle, a 256x256
-Standard4KB chain of 9 levels and 3 layers against offsets captured from KytyPS5's tiler, a
-cube, a linear mip chain and a linear 3D texture.
+S# samplers become WebGPU samplers as KytyPS5's `SamplerCache` makes them: wrap, mirror and
+clamp modes, point or linear filtering, the LOD range (level 0 only without a mip filter),
+anisotropy, and `DEPTH_COMPARE_FUNC` for shaders that compare depth. WebGPU has no border
+colours, LOD bias or unnormalized coordinates. `tests/texture_test.mjs` checks linear and tiled
+reads against the tiler's swizzle, a 256x256 Standard4KB chain of 9 levels and 3 layers against
+offsets captured from KytyPS5's tiler, a cube, a linear mip chain, a linear 3D texture, 16-bit
+normalized channels and 32-bit integers.
 
 Not done yet: storage images, 1D arrays, multisampled textures, resource arrays indexed at run
 time, and WebGPU's limit of 8 storage buffers per stage.
@@ -658,7 +664,12 @@ whose WebGPU canvas does not work (headless test runs).
 Textures are cached by T# and re-read (with one bulk read of guest memory, then detiled) only
 when an XXH3 hash of their guest bytes changes, checked at most once per batch of draws. A T#
 that points at a colour target the GPU rendered binds that WebGPU texture instead, so
-post-processing passes read what earlier draws produced.
+post-processing passes read what earlier draws produced. A T# that points at a depth buffer the
+GPU rendered (shadow maps, depth read by post-processing) binds that depth buffer: as it is for
+compare samples and loads, and through a float copy for filtered samples (WebGPU can't filter
+depth formats; the copy is 32-bit where the device filters `r32float`, 16-bit otherwise, and is
+made again only after the depth buffer was drawn to). What each binding of a shader expects is
+read from its WGSL. The browser test reads a rendered depth buffer all three ways.
 
 The "GPU command buffer draw test" program in `run.html` (from `guest/make_draw_test.py`)
 draws a triangle purely from its own command buffer three times, so that its red only reaches
@@ -688,8 +699,8 @@ stencil test into two targets; only the left half of its triangle may end up col
 
 Not done yet: colour targets of different sizes, separate back-face stencil masks, dual-source
 blending, colour targets with unusual channel orders, shaders that write integer targets, indirect dispatches,
-depth buffers used as textures, and copying render targets back to guest memory
-for games that read them on the CPU.
+depth buffer arrays, and copying render targets back to guest memory for games that read them
+on the CPU.
 
 Shaders are cached the way KytyPS5's shader cache works: `kyty_web.wasm` extracts a shader's
 resource plan once, re-materializes resources from each draw's user data, and compiles a new

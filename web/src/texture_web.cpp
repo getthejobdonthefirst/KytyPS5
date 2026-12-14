@@ -13,6 +13,7 @@
 #include <emscripten/bind.h>
 #include <emscripten/val.h>
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstring>
@@ -26,22 +27,63 @@ using Prospero::BufferFormat;
 
 namespace {
 
+// How texels change on upload: 16-bit UNorm and SNorm channels become half floats, since
+// WebGPU has no 16-bit normalized formats without an optional feature.
+enum class Convert : uint8_t { None, Unorm16, Snorm16 };
+
 struct WebFormat {
 	BufferFormat format;
 	const char*  name;   // WebGPU texture format
 	bool         swizzle; // 4-byte RGBA texels that the T#'s DST_SEL can reorder on upload
+	Convert      convert = Convert::None;
 };
 
+// As KytyPS5's Vulkan format table (host_gpu/vulkanCommon.cpp), where WebGPU has the format.
+// 8 and 8_8 sRGB are stored as UNorm there too: the recompiler decodes them in the shader.
 constexpr std::array kFormats {
     WebFormat {BufferFormat::k8_8_8_8UNorm, "rgba8unorm", true},
     WebFormat {BufferFormat::k8_8_8_8Srgb, "rgba8unorm-srgb", true},
     WebFormat {BufferFormat::k8_8_8_8UInt, "rgba8uint", false},
+    WebFormat {BufferFormat::k8_8_8_8SNorm, "rgba8snorm", false},
+    WebFormat {BufferFormat::k8_8_8_8SInt, "rgba8sint", false},
     WebFormat {BufferFormat::k8UNorm, "r8unorm", false},
+    WebFormat {BufferFormat::k8Srgb, "r8unorm", false},
+    WebFormat {BufferFormat::k8SNorm, "r8snorm", false},
+    WebFormat {BufferFormat::k8UInt, "r8uint", false},
+    WebFormat {BufferFormat::k8SInt, "r8sint", false},
     WebFormat {BufferFormat::k8_8UNorm, "rg8unorm", false},
+    WebFormat {BufferFormat::k8_8Srgb, "rg8unorm", false},
+    WebFormat {BufferFormat::k8_8SNorm, "rg8snorm", false},
+    WebFormat {BufferFormat::k8_8UInt, "rg8uint", false},
+    WebFormat {BufferFormat::k8_8SInt, "rg8sint", false},
     WebFormat {BufferFormat::k16Float, "r16float", false},
-    WebFormat {BufferFormat::k32Float, "r32float", false},
+    WebFormat {BufferFormat::k16UNorm, "r16float", false, Convert::Unorm16},
+    WebFormat {BufferFormat::k16SNorm, "r16float", false, Convert::Snorm16},
+    WebFormat {BufferFormat::k16UInt, "r16uint", false},
+    WebFormat {BufferFormat::k16SInt, "r16sint", false},
+    WebFormat {BufferFormat::k16_16Float, "rg16float", false},
+    WebFormat {BufferFormat::k16_16UNorm, "rg16float", false, Convert::Unorm16},
+    WebFormat {BufferFormat::k16_16SNorm, "rg16float", false, Convert::Snorm16},
+    WebFormat {BufferFormat::k16_16UInt, "rg16uint", false},
+    WebFormat {BufferFormat::k16_16SInt, "rg16sint", false},
     WebFormat {BufferFormat::k16_16_16_16Float, "rgba16float", false},
+    WebFormat {BufferFormat::k16_16_16_16UNorm, "rgba16float", false, Convert::Unorm16},
+    WebFormat {BufferFormat::k16_16_16_16SNorm, "rgba16float", false, Convert::Snorm16},
+    WebFormat {BufferFormat::k16_16_16_16UInt, "rgba16uint", false},
+    WebFormat {BufferFormat::k16_16_16_16SInt, "rgba16sint", false},
+    WebFormat {BufferFormat::k32Float, "r32float", false},
+    WebFormat {BufferFormat::k32UInt, "r32uint", false},
+    WebFormat {BufferFormat::k32SInt, "r32sint", false},
+    WebFormat {BufferFormat::k32_32Float, "rg32float", false},
+    WebFormat {BufferFormat::k32_32UInt, "rg32uint", false},
+    WebFormat {BufferFormat::k32_32SInt, "rg32sint", false},
     WebFormat {BufferFormat::k32_32_32_32Float, "rgba32float", false},
+    WebFormat {BufferFormat::k32_32_32_32UInt, "rgba32uint", false},
+    WebFormat {BufferFormat::k32_32_32_32SInt, "rgba32sint", false},
+    WebFormat {BufferFormat::k11_11_10Float, "rg11b10ufloat", false},
+    WebFormat {BufferFormat::k10_10_10_2UNorm, "rgb10a2unorm", false},
+    WebFormat {BufferFormat::k10_10_10_2UInt, "rgb10a2uint", false},
+    WebFormat {BufferFormat::k9_9_9_5Float, "rgb9e5ufloat", false},
     WebFormat {BufferFormat::k2_10_10_10UNorm, "rgb10a2unorm", false},
     WebFormat {BufferFormat::kBc1UNorm, "bc1-rgba-unorm", false},
     WebFormat {BufferFormat::kBc1Srgb, "bc1-rgba-unorm-srgb", false},
@@ -82,6 +124,28 @@ struct Source {
 void SetTextureGuestRead(GuestRead read) { g_read = read; }
 
 namespace {
+
+// IEEE half from a float in [-1, 1] (round to nearest even; no infinities or NaNs come in).
+uint16_t HalfFromFloat(float f) {
+	uint32_t x = 0;
+	std::memcpy(&x, &f, 4);
+	const uint16_t sign = static_cast<uint16_t>((x >> 16u) & 0x8000u);
+	const int32_t  exp  = static_cast<int32_t>((x >> 23u) & 0xffu) - 127 + 15;
+	uint32_t       mant = x & 0x7fffffu;
+	if (exp <= 0) { // subnormal or zero
+		if (exp < -10) return sign;
+		mant |= 0x800000u;
+		const uint32_t shift = static_cast<uint32_t>(14 - exp);
+		uint32_t       half  = mant >> shift;
+		const uint32_t rest  = mant & ((1u << shift) - 1u), middle = 1u << (shift - 1u);
+		if (rest > middle || (rest == middle && (half & 1u) != 0)) half++;
+		return static_cast<uint16_t>(sign | half);
+	}
+	uint32_t half = (static_cast<uint32_t>(exp) << 10u) | (mant >> 13u);
+	const uint32_t rest = mant & 0x1fffu;
+	if (rest > 0x1000u || (rest == 0x1000u && (half & 1u) != 0)) half++;
+	return static_cast<uint16_t>(sign | half);
+}
 
 uint32_t ShiftCeil(uint32_t value, uint32_t shift) {
 	return static_cast<uint32_t>((static_cast<uint64_t>(value) + (1ull << shift) - 1ull) >> shift);
@@ -276,6 +340,19 @@ bool ReadTexture(const uint32_t* words, TextureData& out, int shader_dimension) 
 			}
 		}
 		out.levels.push_back(std::move(lv));
+	}
+
+	if (web->convert != Convert::None) {
+		for (auto& lv: out.levels) {
+			for (size_t i = 0; i + 2 <= lv.data.size(); i += 2) {
+				uint16_t v = 0;
+				std::memcpy(&v, &lv.data[i], 2);
+				const float f = web->convert == Convert::Unorm16 ? static_cast<float>(v) / 65535.0f
+				                                                 : std::max(static_cast<float>(static_cast<int16_t>(v)) / 32767.0f, -1.0f);
+				const uint16_t h = HalfFromFloat(f);
+				std::memcpy(&lv.data[i], &h, 2);
+			}
+		}
 	}
 
 	if (web->swizzle) {
