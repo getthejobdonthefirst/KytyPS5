@@ -138,8 +138,11 @@ std::string ReadHostFile(const std::string& path) {
 	std::ifstream f(path, std::ios::binary);
 	return f ? std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()) : std::string();
 }
+std::string g_param_json; // the title's sce_sys/param.json, read at reset
+
 void LoadTitleInfo() {
 	g_title = {};
+	g_param_json = ReadHostFile("/app0/sce_sys/param.json");
 	const std::string json = ReadHostFile("/app0/sce_sys/param.json");
 	if (json.empty()) {
 		return;
@@ -3248,6 +3251,11 @@ const HandlerTable& SystemTable() {
 	    {"fFkhOgztiCA", Ok}, // UnregisterCoredumpHandler
 	};
 	return table;
+}
+
+int32_t TitleParamInt(const std::string& key, int32_t fallback) {
+	int64_t v = 0;
+	return JsonValue(g_param_json, key, nullptr, &v) ? static_cast<int32_t>(v) : fallback;
 }
 
 void ResetSystem() {

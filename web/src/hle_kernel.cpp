@@ -1528,8 +1528,6 @@ constexpr int16_t kEvfiltUser     = -11;
 constexpr int16_t kEvfiltVideoOut = -13;
 constexpr int16_t kEvfiltHrTimer  = -15;
 constexpr int16_t kEvfiltAmpr     = -25;
-constexpr uint64_t kVideoOutEventFlip   = 0;
-constexpr uint64_t kVideoOutEventVblank = 1;
 
 struct QueuedEvent {
 	uint64_t ident  = 0;
@@ -1537,29 +1535,22 @@ struct QueuedEvent {
 	uint64_t data   = 0;
 	uint64_t udata  = 0;
 	bool     triggered = false;
+	uint32_t fflags    = 0; // video-out events count their triggers here
 	// Timers: when it next fires, and the period (0 for a one-shot HR timer).
 	double deadline_ms = 0, interval_ms = 0;
 	// AMPR events fired again before the guest took the last one: their data, oldest first.
 	std::deque<uint64_t> pending;
 };
 std::map<uint64_t, std::vector<QueuedEvent>> g_equeues; // handle -> events
-double g_last_vblank_ms = 0;
-uint64_t g_vblank_count = 0;
 
-void TriggerEvents(int16_t filter, uint64_t ident, uint64_t data) {
-	for (auto& [h, events]: g_equeues) {
-		for (auto& e: events) {
-			if (e.filter == filter && e.ident == ident) {
-				e.triggered = true;
-				e.data      = data;
-			}
-		}
+// Video-out event data, as MakeVideoOutEventData builds it from the data before: the low bits of
+// the time stamp counter, a 4-bit counter that stops at 15, and the payload.
+uint64_t VideoOutEventData(uint64_t old_data, uint64_t payload) {
+	uint64_t counter = (old_data >> 12u) & 0xfu;
+	if (counter != 0xfu) {
+		counter++;
 	}
-}
-
-// Video out event data, as MakeVideoOutEventData builds it: time, a 4-bit counter and the payload.
-uint64_t VideoOutEventData(uint64_t counter, uint64_t payload) {
-	return (NowNs() / 1000 & 0xfffu) | ((counter & 0xfu) << 12u) | ((payload & 0x0000ffffffffffffull) << 16u);
+	return (NowNs() & 0xfffu) | (counter << 12u) | ((payload & 0x0000ffffffffffffull) << 16u);
 }
 
 // Timer events whose time has come (KernelEqueuePrivate::TriggerExpiredTimers). A periodic timer
@@ -1580,15 +1571,6 @@ void TriggerTimers() {
 			}
 			e.triggered = true;
 		}
-	}
-}
-
-void TickVblank() {
-	const double now = NowMs();
-	if (now - g_last_vblank_ms >= 1000.0 / 60.0) {
-		g_last_vblank_ms = now;
-		g_vblank_count++;
-		TriggerEvents(kEvfiltVideoOut, kVideoOutEventVblank, VideoOutEventData(g_vblank_count, 0));
 	}
 }
 
@@ -1731,7 +1713,7 @@ Action GetEventError(const uint64_t* a, uint64_t* r) { // data, if EV_ERROR is s
 
 // sceKernelWaitEqueue(eq, KernelEvent* out, int num, int* count, KernelUseconds* timeout)
 Action WaitEqueue(const uint64_t* a, uint64_t* r) {
-	TickVblank();
+	VideoOutTick();
 	TriggerTimers();
 	auto it = g_equeues.find(a[0]);
 	if (it == g_equeues.end()) {
@@ -1746,12 +1728,17 @@ Action WaitEqueue(const uint64_t* a, uint64_t* r) {
 		uint8_t ev[32] = {};
 		std::memcpy(ev, &e.ident, 8);
 		std::memcpy(ev + 8, &e.filter, 2);
+		std::memcpy(ev + 12, &e.fflags, 4);
 		std::memcpy(ev + 16, &e.data, 8);
 		std::memcpy(ev + 24, &e.udata, 8);
 		kyty_cpu_write(a[1] + 32ull * n, ev, sizeof(ev));
 		e.triggered = false; // all events here are edge/clear events
 		if (e.filter == kEvfiltTimer) {
 			e.data = 0; // EV_CLEAR: counts start again
+		}
+		if (e.filter == kEvfiltVideoOut) { // ResetVideoOutEvent
+			e.fflags = 0;
+			e.data   = 0;
 		}
 		if (!e.pending.empty()) { // the next AMPR event waits for the next call
 			e.data = e.pending.front();
@@ -1794,153 +1781,6 @@ Action GetEventFilter(const uint64_t* a, uint64_t* r) {
 }
 Action GetEventUserData(const uint64_t* a, uint64_t* r) {
 	*r = Read64(a[0] + 24);
-	return Action::Return;
-}
-
-// --- VideoOut (src/graphics/presentation/videoOut.cpp) ---
-//
-// Buffers the program registers are shown on the page's canvas when it submits a flip, read
-// straight from guest memory. That works for images the CPU drew in linear layout; GPU-rendered,
-// tiled images need the GPU emulation this build doesn't have.
-
-struct VideoBuffers {
-	uint64_t addr[16] = {};
-	uint32_t width = 0, height = 0, pitch = 0, tiling = 0;
-	uint64_t format = 0;
-};
-VideoBuffers g_video[4]; // per set index
-int          g_buffer_set[16] = {}; // buffer index -> set index
-uint64_t     g_flip_count     = 0;
-int64_t      g_flip_arg       = 0;
-int          g_current_buffer = -1;
-Frame        g_frame;
-bool         g_frame_pending = false;
-
-bool         g_video_open    = false;
-uint64_t     g_flip_labels   = 0; // 16 uint64_t labels for sceAgcDcbSetFlip (VideoOutGetBufferLabels)
-
-Action VideoOutOpen(const uint64_t* /*a*/, uint64_t* r) {
-	g_video_open = true;
-	*r = 1;
-	return Action::Return;
-}
-// (handle, set_index, start, VideoOutBuffers*, num, attribute*, category, option)
-Action VideoOutRegisterBuffers2(const uint64_t* a, uint64_t* r) {
-	const uint32_t set = static_cast<uint32_t>(a[1]) & 3u, start = static_cast<uint32_t>(a[2]);
-	const uint32_t num = static_cast<uint32_t>(a[4]);
-	auto&          v   = g_video[set];
-	const uint64_t attr = a[5];
-	v.tiling = Read32(attr + 4);
-	v.width  = Read32(attr + 12);
-	v.height = Read32(attr + 16);
-	v.pitch  = Read32(attr + 20);
-	v.format = Read64(attr + 32);
-	for (uint32_t i = 0; i < num && start + i < 16; i++) {
-		v.addr[start + i]         = Read64(a[3] + 32ull * i);
-		g_buffer_set[start + i] = static_cast<int>(set);
-	}
-	*r = static_cast<uint32_t>(a[1]);
-	return Action::Return;
-}
-// Shows display buffer `index` (-1 and -2 show none) and signals the flip events, for
-// sceVideoOutSubmitFlip and the flips command buffers carry.
-void ShowFlip(int index, int64_t arg) {
-	g_flip_count++;
-	g_flip_arg = arg;
-	if (index >= 0 && index < 16) {
-		const auto& v = g_video[g_buffer_set[index]];
-		g_current_buffer = index;
-		g_frame          = {v.addr[index], v.width, v.height, v.pitch, v.format, v.tiling};
-		g_frame_pending  = v.addr[index] != 0;
-	}
-	TriggerEvents(kEvfiltVideoOut, kVideoOutEventFlip, VideoOutEventData(g_flip_count, static_cast<uint64_t>(arg)));
-}
-Action VideoOutSubmitFlip(const uint64_t* a, uint64_t* r) { // (handle, index, mode, arg)
-	ShowFlip(static_cast<int>(a[1]), static_cast<int64_t>(a[3]));
-	*r = kOk;
-	return Action::Return;
-}
-Action VideoOutGetFlipStatus(const uint64_t* a, uint64_t* r) { // (handle, VideoOutFlipStatus*)
-	uint8_t st[128] = {};
-	const uint64_t now = NowNs() / 1000;
-	std::memcpy(st + 0, &g_flip_count, 8);
-	std::memcpy(st + 8, &now, 8);
-	std::memcpy(st + 24, &g_flip_arg, 8);
-	std::memcpy(st + 56, &g_current_buffer, 4);
-	*r = kyty_cpu_write(a[1], st, sizeof(st)) == 0 ? kOk : kErrInval;
-	return Action::Return;
-}
-Action VideoOutGetVblankStatus(const uint64_t* a, uint64_t* r) { // (handle, status*)
-	TickVblank();
-	uint8_t st[32] = {};
-	const uint64_t now = NowNs() / 1000;
-	std::memcpy(st, &g_vblank_count, 8);
-	std::memcpy(st + 8, &now, 8);
-	*r = kyty_cpu_write(a[1], st, sizeof(st)) == 0 ? kOk : kErrInval;
-	return Action::Return;
-}
-Action VideoOutAddFlipEvent(const uint64_t* a, uint64_t* r) { // (eq, handle, udata)
-	AddEvent(a[0], kEvfiltVideoOut, kVideoOutEventFlip, a[2]);
-	*r = kOk;
-	return Action::Return;
-}
-Action VideoOutAddVblankEvent(const uint64_t* a, uint64_t* r) {
-	AddEvent(a[0], kEvfiltVideoOut, kVideoOutEventVblank, a[2]);
-	*r = kOk;
-	return Action::Return;
-}
-Action VideoOutWaitVblank(const uint64_t* /*a*/, uint64_t* r) {
-	const double next = g_last_vblank_ms + 1000.0 / 60.0;
-	*r = 0;
-	Cur().wake_ms = next;
-	return Action::Yield;
-}
-Action VideoOutGetEventData(const uint64_t* a, uint64_t* r) { // (KernelEvent*, int64_t* data)
-	const uint64_t raw = Read64(a[0] + 16);
-	uint64_t       d   = raw >> 16u;
-	if (Read64(a[0]) == kVideoOutEventFlip && (raw & 0x8000000000000000ull) != 0) {
-		d |= 0xffff000000000000ull;
-	}
-	*r = Write64(a[1], d) ? kOk : kErrInval;
-	return Action::Return;
-}
-Action VideoOutGetEventId(const uint64_t* a, uint64_t* r) {
-	*r = Read64(a[0]);
-	return Action::Return;
-}
-
-// --- Pad (src/libs/controller.cpp); UserService is in hle_system.cpp ---
-
-PadState g_pad;
-
-Action PadOpen(const uint64_t* /*a*/, uint64_t* r) {
-	*r = 1;
-	return Action::Return;
-}
-// ScePadData, 120 bytes (src/libs/padData.h).
-bool WritePadData(uint64_t out) {
-	uint8_t d[120] = {};
-	std::memcpy(d, &g_pad.buttons, 4);
-	d[4] = g_pad.lx;
-	d[5] = g_pad.ly;
-	d[6] = g_pad.rx;
-	d[7] = g_pad.ry;
-	d[8] = g_pad.l2;
-	d[9] = g_pad.r2;
-	const float w = 1.0f;
-	std::memcpy(d + 24, &w, 4);     // orientation_w
-	d[76]               = 1;        // connected
-	const uint64_t ts   = NowNs() / 1000;
-	std::memcpy(d + 80, &ts, 8);    // timestamp
-	d[104]              = 1;        // connected_count
-	return kyty_cpu_write(out, d, sizeof(d)) == 0;
-}
-Action PadReadState(const uint64_t* a, uint64_t* r) { // (handle, ScePadData*)
-	*r = WritePadData(a[1]) ? kOk : kErrInval;
-	return Action::Return;
-}
-Action PadRead(const uint64_t* a, uint64_t* r) { // (handle, ScePadData*, num) -> count
-	*r = a[2] > 0 && WritePadData(a[1]) ? 1 : 0;
 	return Action::Return;
 }
 
@@ -2451,14 +2291,21 @@ void GpuRecordDispatch(const uint32_t* b) {
 	g_draws.push_back(d);
 }
 
-// A flip a command buffer carries (sceAgcDcbSetFlip): shown once the draws before it are drawn.
-void GpuFlip(int index, int64_t arg) {
+}  // namespace
+
+// A flip VideoOut reserved (sceVideoOutSubmitFlip, or a command buffer's sceAgcDcbSetFlip): shown
+// once the draws before it are drawn. A held flip keeps its port in int_sel (bit 31: from the
+// GPU), its buffer index in data_sel, its argument in data and the port's generation in addr.
+void QueueFlip(int handle, int index, int64_t arg, uint64_t generation, bool gpu) {
 	if (g_defer_fences && (!g_draws.empty() || !g_deferred.empty())) {
-		g_deferred.push_back({static_cast<uint32_t>(index), 0, 0, static_cast<uint64_t>(arg), 0, true});
+		g_deferred.push_back({static_cast<uint32_t>(index), static_cast<uint32_t>(handle) | (gpu ? 0x80000000u : 0u), generation,
+		                      static_cast<uint64_t>(arg), 0, true});
 		return;
 	}
-	ShowFlip(index, arg);
+	VideoOutShowFlip(handle, index, arg, generation, gpu);
 }
+
+namespace {
 
 // The context registers sceAgcDcbContextStateOp and the queue reset save (CommandProcessor's
 // ApplyContextStateOperation and ResetQueue in src/graphics/guest_gpu/graphicsRun.cpp).
@@ -2501,8 +2348,9 @@ uint32_t GpuUserDataOp(uint32_t header, const uint32_t* b, uint32_t avail) {
 		case P::USERDATA_TAG_FLIP:
 			if (avail + 1 < P::FLIP_PACKET_DW) return 0;
 			// The tag holds the buffer index (bits 3..7, signed) and the flip mode; the WRITE_DATA
-			// after it the flip argument; the RELEASE_MEM the port.
-			GpuFlip(static_cast<int32_t>(tag << 24u) >> 27, static_cast<int64_t>(b[7] | (static_cast<uint64_t>(b[8]) << 32u)));
+			// after it the flip argument; the RELEASE_MEM the port (CpFlip).
+			VideoOutFlipFromGpu(static_cast<int>(b[16] & 0x0fffffffu), static_cast<int32_t>(tag << 24u) >> 27,
+			                    static_cast<int>((tag >> 8u) & 0xfu), static_cast<int64_t>(b[7] | (static_cast<uint64_t>(b[8]) << 32u)));
 			return P::FLIP_PACKET_DW;
 		case P::USERDATA_TAG_WAIT_FLIP_DONE:
 			// Flips here are done as soon as they are shown.
@@ -4294,25 +4142,6 @@ const std::map<std::string, Handler>& Table() {
 	    {"mJ7aghmgvfc", GetEventId},               // sceKernelGetEventId
 	    {"23CPPI1tyBY", GetEventFilter},           // sceKernelGetEventFilter
 	    {"vz+pg2zdopI", GetEventUserData},         // sceKernelGetEventUserData
-	    // VideoOut
-	    {"Up36PTk687E", VideoOutOpen},             // sceVideoOutOpen
-	    {"uquVH4-Du78", ReturnZero},               // sceVideoOutClose
-	    {"rKBUtgRrtbk", VideoOutRegisterBuffers2}, // sceVideoOutRegisterBuffers2
-	    {"N5KDtkIjjJ4", ReturnZero},               // sceVideoOutUnregisterBuffers
-	    {"U46NwOiJpys", VideoOutSubmitFlip},       // sceVideoOutSubmitFlip
-	    {"SbU3dwp80lQ", VideoOutGetFlipStatus},    // sceVideoOutGetFlipStatus
-	    {"1FZBKy8HeNU", VideoOutGetVblankStatus},  // sceVideoOutGetVblankStatus
-	    {"zgXifHT9ErY", ReturnZero},               // sceVideoOutIsFlipPending
-	    {"CBiu4mCE1DA", ReturnZero},               // sceVideoOutSetFlipRate
-	    {"HXzjK9yI30k", VideoOutAddFlipEvent},     // sceVideoOutAddFlipEvent
-	    {"Xru92wHJRmg", VideoOutAddVblankEvent},   // sceVideoOutAddVblankEvent
-	    {"j6RaAUlaLv0", VideoOutWaitVblank},       // sceVideoOutWaitVblank
-	    {"rWUTcKdkUzQ", VideoOutGetEventData},     // sceVideoOutGetEventData
-	    {"U2JJtSqNKZI", VideoOutGetEventId},       // sceVideoOutGetEventId
-	    {"WkYtyOg30do", ReturnZero},               // sceVideoOutSetFlipMaster
-	    {"MTxxrOCeSig", ReturnZero},               // sceVideoOutSetWindowModeMargins
-	    {"pv9CI5VC+R0", ReturnZero},               // sceVideoOutAdjustColor
-	    {"DYhhWbJSeRg", ReturnZero},               // sceVideoOutColorSettingsSetGamma
 	    // AGC driver (GPU submits)
 	    {"UglJIZjGssM", AgcDriverSubmitDcb},                 // sceAgcDriverSubmitDcb
 	    {"6UzEidRZwkg", AgcDriverSubmitMultiDcbs},           // sceAgcDriverSubmitMultiDcbs
@@ -4323,20 +4152,6 @@ const std::map<std::string, Handler>& Table() {
 	    {"5CdQTZIQPxM", AgcDriverGetEqEventType},            // sceAgcDriverGetEqEventType
 	    {"DL2RXaXOy88", ReturnZero},                         // sceAgcDriverDeleteEqEvent
 	    {"Ddwk4gLT5j0", ReturnZero},                         // sceAgcDriverIsCaptureInProgress
-	    // Pad
-	    {"hv1luiJrqQM", ReturnZero},               // scePadInit
-	    {"xk0AcarP3V4", PadOpen},                  // scePadOpen
-	    {"WFIiSfXGUq8", PadOpen},                  // scePadOpenExt
-	    {"u1GRHp+oWoY", PadOpen},                  // scePadGetHandle
-	    {"6ncge5+l5Qs", ReturnZero},               // scePadClose
-	    {"YndgXqQVV7c", PadReadState},             // scePadReadState
-	    {"q1cHNfGycLI", PadRead},                  // scePadRead
-	    {"RR4novUEENY", ReturnZero},               // scePadSetLightBar
-	    {"DscD1i9HX1w", ReturnZero},               // scePadResetLightBar
-	    {"yFVnOdGxvZY", ReturnZero},               // scePadSetVibration
-	    {"clVvL4ZDntw", ReturnZero},               // scePadSetMotionSensorState
-	    {"rIZnR6eSpvk", ReturnZero},               // scePadResetOrientation
-	    {"2JgFB2n9oUM", ReturnZero},               // scePadSetTriggerEffect
 	    // AudioOut
 	    {"JfEPXVxhFqA", ReturnZero},               // sceAudioOutInit
 	    {"ekNvsT22rsY", AudioOutOpen},             // sceAudioOutOpen
@@ -4646,17 +4461,7 @@ void Reset(const Context& ctx) {
 	g_draws.clear();
 	g_deferred.clear();
 	g_draw_batch = 0;
-	g_flip_count     = 0;
-	g_video_open     = false;
-	g_flip_labels    = 0;
 	g_saved_cx.reset();
-	g_vblank_count   = 0;
-	g_current_buffer = -1;
-	g_frame_pending  = false;
-	g_pad            = {};
-	for (auto& v: g_video) {
-		v = {};
-	}
 	for (auto& p: g_audio) {
 		p = {};
 	}
@@ -4741,6 +4546,8 @@ void Reset(const Context& ctx) {
 	ResetJson();
 	ResetNp();
 	ResetAgc();
+	ResetVideoOut();
+	ResetPad();
 }
 
 void TakeDraws(std::vector<DrawRecord>* out) {
@@ -4763,7 +4570,8 @@ void CompleteDrawBatch(uint32_t batch) {
 	while (done < g_deferred.size() && g_deferred[done].batch != 0 && g_deferred[done].batch <= batch) {
 		const auto& r = g_deferred[done++];
 		if (r.flip) {
-			ShowFlip(static_cast<int32_t>(r.data_sel), static_cast<int64_t>(r.data));
+			VideoOutShowFlip(static_cast<int>(r.int_sel & 0x7fffffffu), static_cast<int32_t>(r.data_sel), static_cast<int64_t>(r.data), r.addr,
+			                 (r.int_sel & 0x80000000u) != 0);
 		} else {
 			GpuReleaseMemNow(r.data_sel, r.int_sel, r.addr, r.data);
 		}
@@ -4773,19 +4581,6 @@ void CompleteDrawBatch(uint32_t batch) {
 
 GpuStats GetGpuStats() {
 	return {g_gpu_submits, g_gpu_packets, g_gpu_draws, g_gpu_dispatches, g_gpu_labels};
-}
-
-bool TakeFrame(Frame* out) {
-	if (!g_frame_pending) {
-		return false;
-	}
-	g_frame_pending = false;
-	*out            = g_frame;
-	return true;
-}
-
-void SetPad(const PadState& state) {
-	g_pad = state;
 }
 
 void TakeAudio(std::vector<AudioChunk>* out) {
@@ -4919,7 +4714,8 @@ Handler Find(const std::string& nid) {
 	if (auto it = t.find(nid); it != t.end()) {
 		return it->second;
 	}
-	for (const HandlerTable* table: {&SystemTable(), &AmprTable(), &AudioTable(), &JsonTable(), &NpTable(), &AgcTable()}) {
+	for (const HandlerTable* table: {&SystemTable(), &AmprTable(), &AudioTable(), &JsonTable(), &NpTable(), &AgcTable(), &VideoOutTable(),
+	                                  &PadTable()}) {
 		if (auto it = table->find(nid); it != table->end()) {
 			return it->second;
 		}
@@ -5000,15 +4796,6 @@ void GpuSubmit(uint64_t addr, uint32_t num_dw, bool compute) {
 	g_gpu_submits++;
 	GpuProcess(addr, num_dw, 0, compute);
 }
-uint64_t VideoOutLabels(int handle) {
-	if (handle != 1 || !g_video_open) {
-		return 0;
-	}
-	if (g_flip_labels == 0) {
-		g_flip_labels = NewObject(16 * 8);
-	}
-	return g_flip_labels;
-}
 uint64_t PosixResult(uint64_t v) {
 	return ToPosix(v);
 }
@@ -5050,6 +4837,57 @@ uint64_t TriggerAmprEvent(uint64_t eq, uint64_t ident, uint64_t data) {
 		}
 	}
 	return kErrNoent;
+}
+
+int AddVideoOutEvent(uint64_t eq, uint64_t ident, uint64_t udata, bool triggered, uint64_t payload) {
+	auto it = g_equeues.find(eq);
+	if (it == g_equeues.end()) {
+		return -1;
+	}
+	for (auto& e: it->second) {
+		if (e.filter == kEvfiltVideoOut && e.ident == ident) {
+			e.udata = udata; // KernelEqueuePrivate::AddEvent keeps the rest
+			return 0;
+		}
+	}
+	QueuedEvent e;
+	e.ident  = ident;
+	e.filter = kEvfiltVideoOut;
+	e.udata  = udata;
+	if (triggered) {
+		e.triggered = true;
+		e.fflags    = 1;
+		e.data      = VideoOutEventData(0, payload);
+	}
+	it->second.push_back(e);
+	return 0;
+}
+int TriggerVideoOutEvent(uint64_t eq, uint64_t ident, uint64_t payload) {
+	auto it = g_equeues.find(eq);
+	if (it == g_equeues.end()) {
+		return -1;
+	}
+	for (auto& e: it->second) {
+		if (e.filter == kEvfiltVideoOut && e.ident == ident) { // TriggerVideoOutEvent
+			e.fflags    = std::min(e.fflags + 1u, 0xfu);
+			e.data      = VideoOutEventData(e.data, payload);
+			e.triggered = true;
+			return 0;
+		}
+	}
+	return -2;
+}
+int DeleteKernelEvent(uint64_t eq, int16_t filter, uint64_t ident) {
+	auto it = g_equeues.find(eq);
+	if (it == g_equeues.end()) {
+		return -1;
+	}
+	auto&      events = it->second;
+	const auto before = events.size();
+	events.erase(std::remove_if(events.begin(), events.end(),
+	                            [&](const QueuedEvent& e) { return e.filter == filter && e.ident == ident; }),
+	             events.end());
+	return events.size() != before ? 0 : -2;
 }
 
 void SleepUntilUs(uint64_t elapsed_us) {

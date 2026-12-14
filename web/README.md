@@ -399,10 +399,16 @@ arrays (with float arguments), and Ajm: a real ATRAC9 superframe whose decoded s
 LibAtrac9's on the desktop, MP3 and Opus frames, gapless decoding and sideband results;
 `tests/kernel_test.mjs` then checks the grains the ports played. `guest/json_test.c` (491 checks)
 parses, builds, copies, serializes and iterates Json2 values, `guest/np_test.c` (211 checks)
-drives the PSN libraries signed out, and `guest/agc_test.c` (610 checks) compares every packet the
+drives the PSN libraries signed out, and `guest/agc_test.c` (612 checks) compares every packet the
 Agc builders write with the encodings in KytyPS5's `agc.cpp`, patches packets, creates and fuses
 shaders, grows command buffers through guest callbacks (one of them nested in another) and runs
 command buffers with writes, branches, `COND_EXEC`, the driver's blocks and flips on both queues.
+`guest/videoout_test.c` (178 checks) opens ports on each bus, registers and changes buffer sets,
+flips (with masters and slaves) and checks the flip and vblank status, the four kinds of events
+with their counts and data, and the output modes. `guest/pad_test.c` (228 checks) opens the
+controller ports of each player, reads samples while `tests/kernel_test.mjs` moves the controller
+(the program prints `@pad` lines for it), sets trigger effects and follows their states as the
+triggers move, and calls the Sense controller, mouse and keyboard functions.
 `tests/module_test.mjs` also checks that a
 program can call a function in a module it loads at run time, and that the function's
 `__tls_get_addr` gets the module's own TLS rather than the program's.
@@ -421,6 +427,8 @@ node web/tests/kernel_test.mjs audio2_test.elf
 node web/tests/kernel_test.mjs json_test.elf
 node web/tests/kernel_test.mjs np_test.elf
 node web/tests/kernel_test.mjs agc_test.elf
+node web/tests/kernel_test.mjs videoout_test.elf
+node web/tests/kernel_test.mjs pad_test.elf
 python3 web/guest/make_video_test.py /tmp/videotest && node web/tests/video_test.mjs /tmp/videotest
 python3 web/guest/make_gpu_test.py /tmp/gputest && node web/tests/gpu_test.mjs /tmp/gputest
 python3 web/guest/make_audio_test.py /tmp/audiotest && node web/tests/audio_test.mjs /tmp/audiotest
@@ -431,15 +439,25 @@ python3 web/guest/make_audio_test.py /tmp/audiotest && node web/tests/audio_test
 Event queues (`sceKernelCreateEqueue`, `WaitEqueue` with timeouts, user events), VideoOut and
 the controller run in the browser too:
 
-- **VideoOut:** `sceVideoOutOpen`, `RegisterBuffers2`, `SubmitFlip`, flip status, flip and vblank
-  events (vblank at 60 Hz) and `WaitVblank`. On a flip, `runGuest` returns status 4 (`PRESENT`);
-  `getFrame()` converts the flipped buffer (A8R8G8B8 or A8B8G8R8) to RGBA and `run.html` draws it
-  on the canvas, one frame per animation frame. This shows images the CPU drew in linear layout.
-  Games draw with the GPU into tiled buffers, which needs GPU emulation (see below).
-- **Controller:** `scePadOpen`, `ReadState` and `Read` return a full `ScePadData` from the
-  keyboard (arrows, Z/X/A/S = Cross/Circle/Square/Triangle, Q/W = L1/R1, 1/2 = L2/R2, Enter =
-  Options, I/J/K/L = left stick) or any gamepad through the Gamepad API.
-- **UserService:** one signed-in user (id 1, "Player").
+- **VideoOut:** `src/hle_videoout.cpp` ports KytyPS5's `videoOut.cpp` and VideoOutVrrStatus: the
+  main, overlay, sub and headset ports, buffer sets and their attributes, flips (from
+  `sceVideoOutSubmitFlip` or a command buffer's flip packet) with their status, flip masters, flip,
+  vblank (60 Hz), pre-vblank and output-mode events with KytyPS5's counts and data, and output
+  modes, all with its checks and error codes. A flip is shown once the draws submitted before it
+  are drawn, rather than at the next vblank, and there is no Hmd2 library for the headset's own
+  buffers. On a flip of the main port, `runGuest` returns status 4 (`PRESENT`); `getFrame()`
+  converts the flipped buffer (A8R8G8B8 or A8B8G8R8) to RGBA and `run.html` draws it on the
+  canvas, one frame per animation frame. This shows images the CPU drew in linear layout; games
+  draw with the GPU into tiled buffers (see "GPU command buffers" below).
+- **Controller:** `src/hle_pad.cpp` ports KytyPS5's `controller.cpp`, `padVr.cpp` and `libPad.cpp`:
+  standard and special ports for four players (user ids 1000 to 1768), samples read with
+  `scePadRead` (the unread ones, up to 64) and `ReadState`, controller information, trigger effects
+  and their states, device classes, and the Mouse and Keyboard libraries, with KytyPS5's checks and
+  error codes. Player 1 is the keyboard (arrows, Z/X/A/S = Cross/Circle/Square/Triangle, Q/W =
+  L1/R1, 1/2 = L2/R2, Enter = Options, I/J/K/L = left stick) and any gamepad, through the Gamepad
+  API, sent once a frame. There is no motion sensor or touch pad, light bar and vibration aren't
+  shown, and without a virtual headset the Sense controller ports don't open, as in KytyPS5.
+- **UserService:** one signed-in user (id 1000, "Player").
 - **Sound:** `sceAudioOutInit`, `Open`, `Output`, `Outputs`, `SetVolume`, `GetPortState`,
   `GetSystemState` and `Close`, following KytyPS5's `src/libs/audio.cpp`: 32 ports, all eight
   sample formats (16-bit and float; mono, stereo and 7.1), per-channel volume. Each output is
@@ -605,8 +623,9 @@ pipeline (`tests/draw_test.mjs` checks this).
 ## Status
 
 What runs in the browser today: loading decrypted PS5 executables and the game's own modules,
-linking (including modules loaded at run time), TLS, about 1,270 system functions (all of
-KytyPS5's libkernel and POSIX ones except `sceKernelAio*`, VideoOut, AGC and its command builders, Pad, AudioOut, AudioOut2,
+linking (including modules loaded at run time), TLS, about 1,310 system functions (all of
+KytyPS5's libkernel and POSIX ones except `sceKernelAio*`, VideoOut and VideoOutVrrStatus, AGC
+and its command builders, Pad, Mouse and Keyboard, AudioOut, AudioOut2,
 Ajm, Ampr, Json2, and the services, PlayGo, Rtc, offline network and PSN, save data and dialog
 libraries), threads
 taking turns on one core, game files read on demand, CPU-drawn frames on the canvas, GPU draws and

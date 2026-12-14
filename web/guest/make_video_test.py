@@ -2,7 +2,8 @@
 """Writes a fake game that draws frames with the CPU and shows them through VideoOut.
 
 eboot.bin: sceUserServiceGetInitialUser, sceVideoOutOpen, two 320x180 linear A8R8G8B8 buffers in
-flexible memory, sceVideoOutRegisterBuffers2, an event queue with a flip event, scePadOpen. Then
+flexible memory, sceVideoOutRegisterBuffers2, an event queue with a flip event, scePadInit and
+scePadOpen. Then
 120 frames: scePadReadState; fill the back buffer with blue = frame * 4, red = 0x40 and green = 255
 while Cross is held; sceVideoOutSubmitFlip; sceKernelWaitEqueue for the flip.
 
@@ -26,6 +27,7 @@ IMPORTS = [  # (nid, library id)
     ("rKBUtgRrtbk", 1),  # sceVideoOutRegisterBuffers2
     ("D0OdFMjp46I", 0),  # sceKernelCreateEqueue
     ("HXzjK9yI30k", 1),  # sceVideoOutAddFlipEvent
+    ("hv1luiJrqQM", 2),  # scePadInit
     ("xk0AcarP3V4", 2),  # scePadOpen
     ("YndgXqQVV7c", 2),  # scePadReadState
     ("U46NwOiJpys", 1),  # sceVideoOutSubmitFlip
@@ -75,6 +77,7 @@ def main():
     a.rip(b"\x4c\x8b\x2d", EQ)                                   # mov r13, [eq]
     a.emit(b"\x4c\x89\xef\x44\x89\xe6\x31\xd2")                  # mov rdi, r13; mov esi, r12d; xor edx
     a.rip(call, GOT["HXzjK9yI30k"])
+    a.rip(call, GOT["hv1luiJrqQM"])
     a.rip(b"\x8b\x3d", UID)
     a.emit(zero_args)
     a.rip(call, GOT["xk0AcarP3V4"])

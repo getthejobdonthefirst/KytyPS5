@@ -1693,7 +1693,8 @@ HLE(AgcPopMarker) { // (buf)
 Action SetFlip(const uint64_t* a, uint64_t* r, bool compute) {
 	const uint32_t handle = U32(a[1]), mode = U32(a[3]);
 	const int32_t  index  = static_cast<int32_t>(a[2]);
-	const uint64_t labels = VideoOutLabels(static_cast<int>(handle));
+	int            bus    = 0;
+	const uint64_t labels = VideoOutLabels(static_cast<int>(handle), &bus);
 	if (a[0] == 0 || labels == 0 || index < -2 || index > 15) return Ret(r, 0);
 	const bool     shown  = index >= 0;
 	const uint64_t label  = shown ? labels + 8ull * static_cast<uint32_t>(index) : 0;
@@ -1702,7 +1703,7 @@ Action SetFlip(const uint64_t* a, uint64_t* r, bool compute) {
 	return Emit(a,
 	            {Pm4Header(4, Pm4::IT_SET_UCONFIG_REG, user_r), Pm4::SQ_THREAD_TRACE_USERDATA_2,
 	             Pm4::USERDATA_TAG_FLIP | 0x10000u | ((mode & 0xfu) << 8u) | ((static_cast<uint32_t>(index) & 0x1fu) << 3u) | 0x7u,
-	             0 /* bus */,
+	             static_cast<uint32_t>(bus),
 	             // WRITE_DATA puts both flip-argument dwords into SQ_THREAD_TRACE_USERDATA_3.
 	             Pm4Header(6, Pm4::IT_WRITE_DATA, user_r), 0x06010000u, 0xc343u, 0, Lo(arg), Hi(arg),
 	             // An end-of-pipe release writes 1 to a shown buffer's label, then interrupts with
@@ -1718,7 +1719,7 @@ HLE(AgcAcbSetFlip) { return SetFlip(a, r, true); }
 // (buf, video_out_handle, display_buffer_index): waits until the buffer's label is 0 again.
 HLE(AgcDcbWaitUntilSafeForRendering) {
 	const int32_t  index  = static_cast<int32_t>(a[2]);
-	const uint64_t labels = VideoOutLabels(static_cast<int>(U32(a[1])));
+	const uint64_t labels = VideoOutLabels(static_cast<int>(U32(a[1])), nullptr);
 	const bool     shown  = index >= 0;
 	if (a[0] == 0 || (shown && labels == 0) || index < -2 || index > 15) return Ret(r, 0);
 	const uint32_t        tag_index = static_cast<uint32_t>(index) & 0x1fu;

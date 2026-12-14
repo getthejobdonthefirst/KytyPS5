@@ -90,6 +90,15 @@ bool IsLazyDirectory(const std::string& host_path);
 uint64_t StatHostPath(const std::string& host_path, uint64_t out);
 // Fires the AMPR event `ident` on the event queue `eq` (sceKernelAddAmprEvent) with `data`.
 uint64_t TriggerAmprEvent(uint64_t eq, uint64_t ident, uint64_t data);
+// Video-out events (filter EVFILT_VIDEO_OUT, ident their kind) on the event queue `eq`, as
+// KytyPS5's videoOut.cpp makes them: each trigger counts in fflags (up to 15) and puts a counter
+// and the payload in data (MakeVideoOutEventData); delivering the event clears both. Adding one
+// that is there only changes its udata; `triggered` adds it fired once with `payload`.
+// 0, -1 when there is no such queue, -2 when there is no such event.
+int AddVideoOutEvent(uint64_t eq, uint64_t ident, uint64_t udata, bool triggered, uint64_t payload);
+int TriggerVideoOutEvent(uint64_t eq, uint64_t ident, uint64_t payload);
+// Removes an event of any kind (KernelDeleteEvent): 0, -1 or -2 as above.
+int DeleteKernelEvent(uint64_t eq, int16_t filter, uint64_t ident);
 // AMM mappings in the extended address range (src/kernel/memory.cpp MapAutomaticMemory,
 // MapPrtMemory, RemapIntoPrtMemory, KernelMapDirectMemory2 with MAP_FIXED, UnmapAmmMemory).
 constexpr uint64_t kAmmBase = 0x080000000000ull;
@@ -117,14 +126,36 @@ void     CloseAudioPort(uint64_t handle);
 // Runs a command buffer as AgcDriver's submit functions do; `compute` for an asynchronous
 // compute queue (an ACB).
 void GpuSubmit(uint64_t addr, uint32_t num_dw, bool compute);
-// The 16 flip labels (uint64_t each) of the VideoOut port `handle`, 0 if it isn't open.
-uint64_t VideoOutLabels(int handle);
+// A flip VideoOut has reserved: shown with VideoOutShowFlip once the draws submitted before it
+// are drawn, which is at once when there are none. `gpu` for a flip a command buffer carries.
+void QueueFlip(int handle, int index, int64_t arg, uint64_t generation, bool gpu);
 
 // --- The system libraries (hle_system.cpp) ---
 
 using HandlerTable = std::unordered_map<std::string, Handler>;
 const HandlerTable& SystemTable();
 void                ResetSystem();
+// An integer field of the title's sce_sys/param.json (like "attribute3"), or `fallback`.
+int32_t TitleParamInt(const std::string& key, int32_t fallback);
+
+// --- VideoOut (hle_videoout.cpp) ---
+
+const HandlerTable& VideoOutTable();
+void                ResetVideoOut();
+// Runs the vblanks that are due on the page's clock, with their events.
+void VideoOutTick();
+// A flip a command buffer carries (Agc's flip block): reserved now, shown by QueueFlip.
+void VideoOutFlipFromGpu(int handle, int index, int flip_mode, int64_t arg);
+// Shows a flip QueueFlip held: the flip status, the flip events and, on the main port, the page.
+void VideoOutShowFlip(int handle, int index, int64_t arg, uint64_t generation, bool gpu);
+// The 16 flip labels (uint64_t each) of the VideoOut port `handle` and its bus type, or 0 if the
+// port isn't open.
+uint64_t VideoOutLabels(int handle, int* bus);
+
+// --- Pad, Mouse and Keyboard (hle_pad.cpp); SetPad in hle_kernel.h feeds the Pad ---
+
+const HandlerTable& PadTable();
+void                ResetPad();
 
 // --- Ampr and the libkernel Apr functions (hle_ampr.cpp) ---
 

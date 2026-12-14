@@ -332,6 +332,8 @@ static Fn K(const char* nid) {
 // VideoOut
 #define VIDEO_OUT_OPEN                "Up36PTk687E"
 #define VIDEO_OUT_GET_FLIP_STATUS     "SbU3dwp80lQ"
+#define SET_BUFFER_ATTRIBUTE2         "PjS5uASwcV8"
+#define REGISTER_BUFFERS2             "rKBUtgRrtbk"
 
 #define AGC_ERROR_INVALID_SHADER_PROGRAM 0x8a6c0005
 #define AGC_ERROR_INVALID_SHADER_HALVES  0x8a6c0008
@@ -1280,6 +1282,9 @@ struct Packet {
 	u32  flags;
 };
 static u32 g_t[16];
+static u8  g_attr[80];         // a VideoOutBufferAttribute2
+static u64 g_bufs[16];         // four VideoOutBuffers: data, metadata, reserved[2]
+static u32 g_fb[4][64 * 64];   // what they show
 static u64 g_value;
 static u32 g_cond;
 static u32 g_run[1024], g_then[64], g_else[64];
@@ -1360,12 +1365,16 @@ static void TestRun(void) {
 	Submit(&cb);
 	EXPECT_EQ("after the driver's blocks", g_t[8], 0xc0de);
 
-	// Flips, on both queues.
+	// Flips, on both queues, to buffers registered on the main port.
 	u64 count0 = 0, count = 0;
 	i64 arg    = 0;
 	int buffer = -5;
-	FlipStatus(&count0, &arg, &buffer);
 	EXPECT_INT("video out", C4(VIDEO_OUT_OPEN, 255, 0, 0, 0), 1);
+	C8(SET_BUFFER_ATTRIBUTE2, g_attr, 0x80000000u, 0, 64, 64, 0, 0, 0);
+	for (u32 i = 0; i < 4; i++) g_bufs[i * 4] = (u64)g_fb[i];
+	EXPECT_INT("display buffers", C8(REGISTER_BUFFERS2, 1, 0, 0, g_bufs, 4, g_attr, 0, 0), 0);
+	FlipStatus(&count0, &arg, &buffer);
+	EXPECT("no flips yet", count0 == 0 && arg == -1 && buffer == -1);
 	CbInit(&cb, g_run, 1024);
 	u32* flip = cb.up;
 	EXPECT_EQ("flip", C5(DCB_SET_FLIP, &cb, 1, 2, 1, 0xf11f), (u64)flip);
@@ -1382,7 +1391,7 @@ static void TestRun(void) {
 	             USERDATA_2, 0xcb000022, PM4(17, IT_NOP, 0));
 	EXPECT_EQ("wait until safe size", Used(&cb), 96);
 	u32* flip3 = cb.up;
-	C5(DCB_SET_FLIP, &cb, 1, 3, 0, -2);
+	C5(DCB_SET_FLIP, &cb, 1, 3, 1, -2);
 	EXPECT_EQ("buffer 3's label", flip3[13] | ((u64)flip3[14] << 32), label + 8);
 	C8(DCB_WRITE_DATA, &cb, 5, 0, &g_t[9], code, 1, 0, 0);
 	EXPECT_EQ("flip 16", C5(DCB_SET_FLIP, &cb, 1, 16, 0, 0), 0);
@@ -1396,7 +1405,7 @@ static void TestRun(void) {
 	EXPECT_EQ("and what follows runs", g_t[9], 0xc0de);
 
 	CbInit(&cb, g_run, 1024);
-	EXPECT_WORDS("compute flip", C5(ACB_SET_FLIP, &cb, 1, -1, 0, 7), PM4(4, IT_SET_UCONFIG_REG, 0), USERDATA_2, 0xc70100ff,
+	EXPECT_WORDS("compute flip", C5(ACB_SET_FLIP, &cb, 1, -1, 1, 7), PM4(4, IT_SET_UCONFIG_REG, 0), USERDATA_2, 0xc70101ff,
 	             0, PM4(6, IT_WRITE_DATA, 0), 0x06010000, 0xc343, 0, 7, 0, PM4(8, IT_RELEASE_MEM, 0), 0x0620062f, 0x02010000,
 	             0, 0, 0, 0, 1, PM4(46, IT_NOP, 0));
 	C8(ACB_WRITE_DATA, &cb, 5, 0, &g_t[10], code, 1, 0, 0);
@@ -1405,7 +1414,7 @@ static void TestRun(void) {
 	FlipStatus(&count, &arg, &buffer);
 	EXPECT_EQ("compute flip shown", count, count0 + 3);
 	EXPECT_EQ("its argument", (u64)arg, 7);
-	EXPECT_INT("no buffer changes", buffer, 3);
+	EXPECT_INT("showing none", buffer, -1);
 	EXPECT_EQ("compute write", g_t[10], 0xc0de);
 	u64 acbs[1]  = {(u64)cb.bottom};
 	u32 sizes[1] = {Used(&cb)};
