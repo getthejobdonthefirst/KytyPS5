@@ -74,12 +74,41 @@ void CallGuestThenReturn(uint64_t fn, uint64_t a0, uint64_t a1, uint64_t a2, uin
 // to the caller (Action::Jumped), or returns an error right away (Action::Return).
 Action LoadModuleThenReturn(const std::string& guest_path, uint64_t ret, uint64_t* result);
 const Context& HleContext();
+// -1 with the guest's errno set for an SCE error code (0x8002xxxx), else `v` (the POSIX flavour).
+uint64_t PosixResult(uint64_t v);
+// A game file that stays in the picked folder and is read on demand: its size, if `host_path`
+// names one (see AddLazyFile), and whether `host_path` is a directory holding such files.
+bool LazyFileSize(const std::string& host_path, uint64_t* size);
+bool IsLazyDirectory(const std::string& host_path);
+// Writes a FreeBSD struct stat for `host_path` (a lazy file, or one in the browser's file
+// system). kOk or an SCE error.
+uint64_t StatHostPath(const std::string& host_path, uint64_t out);
+// Fires the AMPR event `ident` on the event queue `eq` (sceKernelAddAmprEvent) with `data`.
+uint64_t TriggerAmprEvent(uint64_t eq, uint64_t ident, uint64_t data);
+// AMM mappings in the extended address range (src/kernel/memory.cpp MapAutomaticMemory,
+// MapPrtMemory, RemapIntoPrtMemory, KernelMapDirectMemory2 with MAP_FIXED, UnmapAmmMemory).
+constexpr uint64_t kAmmBase = 0x080000000000ull;
+constexpr uint64_t kAmmSize = 512ull << 30;
+bool     IsAmmRange(uint64_t va, uint64_t size);
+uint64_t AmmMapAutomatic(uint64_t va, uint64_t size, int type, int prot, bool into_prt);
+uint64_t AmmMapDirect(uint64_t va, uint64_t dmem_offset, uint64_t size, int type, int prot);
+uint64_t AmmMapPrt(uint64_t va, uint64_t size);
+uint64_t AmmRemapIntoPrt(uint64_t va, uint64_t old_va, uint64_t size, int prot);
+uint64_t AmmUnmap(uint64_t va, uint64_t size);
+// sceKernelAllocateDirectMemory: the offset goes to the guest address `out`.
+uint64_t AllocateDirect(uint64_t search_start, uint64_t search_end, uint64_t len, uint64_t align,
+                        int type, uint64_t out);
 
 // --- The system libraries (hle_system.cpp) ---
 
 using HandlerTable = std::unordered_map<std::string, Handler>;
 const HandlerTable& SystemTable();
 void                ResetSystem();
+
+// --- Ampr and the libkernel Apr functions (hle_ampr.cpp) ---
+
+const HandlerTable& AmprTable();
+void                ResetAmpr();
 
 } // namespace WebHle
 

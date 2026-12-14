@@ -12,6 +12,7 @@
 #include <cerrno>
 #include <algorithm>
 #include <array>
+#include <deque>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -306,6 +307,11 @@ struct Thread {
 	uint64_t sync_addr  = 0;
 	bool     sync_woken = false;
 	std::string name;
+	// __cxa_thread_atexit destructors (function, object), run last first when the thread ends;
+	// while they run, the value the thread ends with and the stack they use.
+	std::vector<std::pair<uint64_t, uint64_t>> atexit;
+	bool     exiting   = false;
+	uint64_t exit_value = 0, exit_sp = 0;
 	// What scePthreadAttrGet reports.
 	uint64_t stack_addr = 0, stack_size = 0, guard_size = 0x1000, affinity = 0;
 	uint32_t prio = 700, policy = 1, detached = 0;
@@ -697,9 +703,8 @@ Action PthreadJoin(const uint64_t* a, uint64_t* r) {
 	return Action::Return;
 }
 Action PthreadExit(const uint64_t* a, uint64_t* /*r*/) {
-	Cur().finished = true;
-	Cur().retval   = a[0];
-	return Action::Jumped; // the loader switches to another thread
+	ExitCurrentThread(a[0]); // runs the thread's destructors first, if it has any
+	return Action::Jumped;   // the loader switches to another thread
 }
 Action PthreadSelf(const uint64_t* /*a*/, uint64_t* r) {
 	*r = Cur().handle;
@@ -1512,6 +1517,7 @@ constexpr int16_t kEvfiltTimer    = -7;
 constexpr int16_t kEvfiltUser     = -11;
 constexpr int16_t kEvfiltVideoOut = -13;
 constexpr int16_t kEvfiltHrTimer  = -15;
+constexpr int16_t kEvfiltAmpr     = -25;
 constexpr uint64_t kVideoOutEventFlip   = 0;
 constexpr uint64_t kVideoOutEventVblank = 1;
 
@@ -1523,6 +1529,8 @@ struct QueuedEvent {
 	bool     triggered = false;
 	// Timers: when it next fires, and the period (0 for a one-shot HR timer).
 	double deadline_ms = 0, interval_ms = 0;
+	// AMPR events fired again before the guest took the last one: their data, oldest first.
+	std::deque<uint64_t> pending;
 };
 std::map<uint64_t, std::vector<QueuedEvent>> g_equeues; // handle -> events
 double g_last_vblank_ms = 0;
@@ -1620,6 +1628,27 @@ Action DeleteUserEvent(const uint64_t* a, uint64_t* r) {
 	*r = kOk;
 	return Action::Return;
 }
+// sceKernelAddAmprEvent(eq, id, udata) and the System variant: Ampr command buffers fire them
+// (WriteKernelEventQueue), with their data.
+Action AddAmprEvent(const uint64_t* a, uint64_t* r) {
+	if (a[0] != 0) {
+		AddEvent(a[0], kEvfiltAmpr, static_cast<uint32_t>(a[1]), a[2]);
+	}
+	*r = kOk;
+	return Action::Return;
+}
+Action DeleteAmprEvent(const uint64_t* a, uint64_t* r) { // (eq, id)
+	if (auto it = g_equeues.find(a[0]); it != g_equeues.end()) {
+		auto& events = it->second;
+		events.erase(std::remove_if(events.begin(), events.end(),
+		                            [&](const QueuedEvent& e) {
+			                            return e.filter == kEvfiltAmpr && e.ident == static_cast<uint32_t>(a[1]);
+		                            }),
+		             events.end());
+	}
+	*r = kOk;
+	return Action::Return;
+}
 // sceKernelAddTimerEvent(eq, id, usec, udata): fires every `usec`.
 // sceKernelAddHRTimerEvent(eq, id, const timespec*, udata): fires once.
 Action AddTimer(uint64_t eq, uint64_t id, double ms, bool periodic, uint64_t udata, uint64_t* r) {
@@ -1713,6 +1742,11 @@ Action WaitEqueue(const uint64_t* a, uint64_t* r) {
 		e.triggered = false; // all events here are edge/clear events
 		if (e.filter == kEvfiltTimer) {
 			e.data = 0; // EV_CLEAR: counts start again
+		}
+		if (!e.pending.empty()) { // the next AMPR event waits for the next call
+			e.data = e.pending.front();
+			e.pending.pop_front();
+			e.triggered = true;
 		}
 		n++;
 	}
@@ -2558,6 +2592,7 @@ struct Vma {
 	VmaKind     kind   = VmaKind::Reserved;
 	uint64_t    offset = 0; // direct memory offset of the first byte
 	int         mtype  = 0;
+	bool        prt    = false; // AMM partially resident range: addresses without memory yet
 	std::string name;
 };
 std::map<uint64_t, Vma> g_vmas;          // by start address; never overlapping
@@ -3185,6 +3220,13 @@ Action LibcHeapGetTraceInfo(const uint64_t* a, uint64_t* r) {
 	*r = a[0] != 0 && Write64(a[0] + 16, g_heap_trace_mask) && Write64(a[0] + 24, g_heap_trace_table)
 	         ? kOk
 	         : kErrInval;
+	return Action::Return;
+}
+
+// LibcInternalExtCxaThreadAtexit(destructor, object, module_id): runs when the thread ends.
+Action CxaThreadAtexit(const uint64_t* a, uint64_t* r) {
+	Cur().atexit.emplace_back(a[0], a[1]);
+	*r = kOk;
 	return Action::Return;
 }
 
@@ -4288,10 +4330,10 @@ const std::map<std::string, Handler>& Table() {
 	    {"J+LF6LwObXU", DeleteHrTimerEvent},       // sceKernelDeleteHRTimerEvent
 	    {"Uu-iDFC9aUc", GetEventError},            // sceKernelGetEventError
 	    {"Q0qr9AyqJSk", GetEventFflags},           // sceKernelGetEventFflags
-	    {"bBfz7kMF2Ho", ReturnZero},               // sceKernelAddAmprEvent (no AMPR here)
-	    {"vuae5JPNt9A", ReturnZero},               // sceKernelAddAmprSystemEvent
-	    {"bMmid3pfyjo", ReturnZero},               // sceKernelDeleteAmprEvent
-	    {"Ij+ryuEClXQ", ReturnZero},               // sceKernelDeleteAmprSystemEvent
+	    {"bBfz7kMF2Ho", AddAmprEvent},             // sceKernelAddAmprEvent
+	    {"vuae5JPNt9A", AddAmprEvent},             // sceKernelAddAmprSystemEvent
+	    {"bMmid3pfyjo", DeleteAmprEvent},          // sceKernelDeleteAmprEvent
+	    {"Ij+ryuEClXQ", DeleteAmprEvent},          // sceKernelDeleteAmprSystemEvent
 	    // process, time zone, CPU, exceptions (src/libs/libKernel.cpp)
 	    {"wRYVA5Zolso", ClockGetres},              // sceKernelClockGetres
 	    {"smIj7eqzZE8", PosixFile<ClockGetres>},   // clock_getres
@@ -4334,7 +4376,7 @@ const std::map<std::string, Handler>& Table() {
 	    {"ZzzC3ZGVAkc", GetModuleList},            // sceKernelGetModuleList2
 	    {"YFC3dBBipj8", ReturnZero},               // write throttling stub
 	    {"al3JzFI9MQ0", ReturnZero},               // LibcHeapErrorReportForGame
-	    {"qBS714-Jr3g", ReturnZero},               // LibcInternalExtCxaThreadAtexit (destructors don't run)
+	    {"qBS714-Jr3g", CxaThreadAtexit},          // LibcInternalExtCxaThreadAtexit
 	    {"BPE9s9vQQXo", PosixMmap},                // mmap
 	    // network: none in the browser
 	    {"TU-d9PfIHPM", PosixSocket},              // socket
@@ -4512,6 +4554,7 @@ void Reset(const Context& ctx) {
 		std::filesystem::create_directories(dir, ec);
 	}
 	ResetSystem();
+	ResetAmpr();
 }
 
 void TakeDraws(std::vector<DrawRecord>* out) {
@@ -4594,8 +4637,27 @@ void Rotate() {
 }
 
 void ExitCurrentThread(uint64_t retval) {
-	Cur().finished = true;
-	Cur().retval   = retval;
+	Thread& t = Cur();
+	if (!t.exiting) {
+		t.exiting    = true;
+		t.exit_value = retval;
+		// Below whatever the thread was doing (and its red zone), aligned as after a call.
+		t.exit_sp = ((kyty_cpu_get_sp() - 256) & ~15ull) - 8;
+	}
+	// The next __cxa_thread_atexit destructor (LibcInternalExt::RunThreadAtexitDestructors):
+	// it returns to the exit stub, which comes back here. The main thread's end is the
+	// program's, which doesn't run them.
+	if (!t.atexit.empty() && g_cur != 0) {
+		const auto [fn, object] = t.atexit.back();
+		t.atexit.pop_back();
+		Write64(t.exit_sp, g_ctx.thread_exit_stub);
+		kyty_cpu_set_sp(t.exit_sp);
+		kyty_cpu_set_args(object, 0, 0);
+		kyty_cpu_set_ip(fn);
+		return;
+	}
+	t.finished = true;
+	t.retval   = t.exit_value;
 }
 
 bool CurrentIsMain() {
@@ -4667,9 +4729,12 @@ Handler Find(const std::string& nid) {
 	if (auto it = t.find(nid); it != t.end()) {
 		return it->second;
 	}
-	const auto& sys = SystemTable();
-	auto        it  = sys.find(nid);
-	return it == sys.end() ? nullptr : it->second;
+	for (const HandlerTable* table: {&SystemTable(), &AmprTable()}) {
+		if (auto it = table->find(nid); it != table->end()) {
+			return it->second;
+		}
+	}
+	return nullptr;
 }
 
 // --- For hle_system.cpp (hle_internal.h) ---
@@ -4709,6 +4774,157 @@ Action LoadModuleThenReturn(const std::string& guest_path, uint64_t ret, uint64_
 }
 const Context& HleContext() {
 	return g_ctx;
+}
+uint64_t PosixResult(uint64_t v) {
+	return ToPosix(v);
+}
+bool LazyFileSize(const std::string& host_path, uint64_t* size) {
+	auto it = g_lazy.find(host_path);
+	if (it == g_lazy.end()) {
+		return false;
+	}
+	*size = it->second;
+	return true;
+}
+bool IsLazyDirectory(const std::string& host_path) {
+	return IsLazyDir(host_path);
+}
+uint64_t StatHostPath(const std::string& host_path, uint64_t out) {
+	struct stat st {};
+	if (auto it = g_lazy.find(host_path); it != g_lazy.end()) {
+		return WriteStat(false, static_cast<int64_t>(it->second), out);
+	}
+	if (::stat(host_path.c_str(), &st) == 0) {
+		return WriteStat(S_ISDIR(st.st_mode), st.st_size, out);
+	}
+	return IsLazyDir(host_path) ? WriteStat(true, 0, out) : kErrNoent;
+}
+uint64_t TriggerAmprEvent(uint64_t eq, uint64_t ident, uint64_t data) {
+	auto it = g_equeues.find(eq);
+	if (it == g_equeues.end()) {
+		return kErrBadf;
+	}
+	for (auto& e: it->second) {
+		if (e.filter == kEvfiltAmpr && e.ident == ident) {
+			if (e.triggered) {
+				e.pending.push_back(data); // AmprEventTriggerFunc keeps each one
+			} else {
+				e.triggered = true;
+				e.data      = data;
+			}
+			return kOk;
+		}
+	}
+	return kErrNoent;
+}
+
+// --- AMM mappings (src/kernel/memory.cpp) ---
+
+constexpr uint64_t kAmmErrRegionNotFullyMapped = 0x81912011u;
+
+bool IsAmmRange(uint64_t va, uint64_t size) {
+	return size != 0 && ((va | size) & (kPage16k - 1)) == 0 && va >= kAmmBase && va < kAmmBase + kAmmSize &&
+	       size <= kAmmBase + kAmmSize - va;
+}
+namespace {
+// Fresh memory at `va`, replacing whatever was mapped there.
+uint64_t MapFixedAt(uint64_t va, uint64_t size, int prot, uint64_t offset, int mtype) {
+	if (kyty_cpu_map(va, size, CpuProt(prot)) != 0) {
+		return kErrNomem;
+	}
+	Vma v;
+	v.prot   = prot;
+	v.kind   = VmaKind::Direct;
+	v.offset = offset;
+	v.mtype  = mtype;
+	v.name   = "anon";
+	VmaAdd(va, size, std::move(v));
+	return kOk;
+}
+// Whether [va, va + size) is covered by mappings that all pass `ok`.
+template <class F>
+bool Covered(uint64_t va, uint64_t size, F ok) {
+	uint64_t at = va;
+	while (at < va + size) {
+		const auto* v = VmaFind(at);
+		if (v == nullptr || !ok(v->second)) {
+			return false;
+		}
+		at = v->first + v->second.size;
+	}
+	return true;
+}
+} // namespace
+uint64_t AmmMapAutomatic(uint64_t va, uint64_t size, int type, int prot, bool into_prt) {
+	if (!IsAmmRange(va, size)) {
+		return kErrInval;
+	}
+	if ((prot & 4) != 0) {
+		return kErrAcces; // no CPU execute
+	}
+	if (into_prt && !Covered(va, size, [](const Vma& v) { return v.prt; })) {
+		return kErrAcces;
+	}
+	return MapFixedAt(va, size, prot, 0, type);
+}
+uint64_t AmmMapDirect(uint64_t va, uint64_t dmem_offset, uint64_t size, int type, int prot) {
+	if ((va & (kPage16k - 1)) != 0 || (size & (kPage16k - 1)) != 0 || size == 0 ||
+	    (dmem_offset & (kPage16k - 1)) != 0) {
+		return kErrInval;
+	}
+	return MapFixedAt(va, size, prot, dmem_offset, type);
+}
+uint64_t AmmMapPrt(uint64_t va, uint64_t size) {
+	if (!IsAmmRange(va, size)) {
+		return kErrInval;
+	}
+	if (kyty_cpu_map(va, size, 0) != 0) {
+		return kErrNomem;
+	}
+	Vma v;
+	v.kind = VmaKind::Reserved;
+	v.prt  = true;
+	v.name = "anon";
+	VmaAdd(va, size, std::move(v));
+	return kOk;
+}
+// The pages move: copied to the PRT addresses, then unmapped at the old ones.
+uint64_t AmmRemapIntoPrt(uint64_t va, uint64_t old_va, uint64_t size, int prot) {
+	if (!IsAmmRange(va, size) || !IsAmmRange(old_va, size)) {
+		return kErrInval;
+	}
+	if (!Covered(va, size, [](const Vma& v) { return v.prt; })) {
+		return kErrAcces;
+	}
+	if (!Covered(old_va, size, [](const Vma& v) { return v.kind == VmaKind::Direct; })) {
+		return kAmmErrRegionNotFullyMapped;
+	}
+	const auto* old    = VmaFind(old_va);
+	const uint64_t err = MapFixedAt(va, size, prot, old->second.offset, old->second.mtype);
+	if (err != kOk) {
+		return err;
+	}
+	std::vector<uint8_t> buf(std::min<uint64_t>(size, 1u << 20));
+	for (uint64_t done = 0; done < size; done += buf.size()) {
+		const uint64_t n = std::min<uint64_t>(buf.size(), size - done);
+		kyty_cpu_read(old_va + done, buf.data(), n);
+		kyty_cpu_write(va + done, buf.data(), n);
+	}
+	VmaRemove(old_va, size);
+	kyty_cpu_unmap(old_va, size);
+	return kOk;
+}
+uint64_t AmmUnmap(uint64_t va, uint64_t size) {
+	if (!IsAmmRange(va, size)) {
+		return kErrInval;
+	}
+	VmaRemove(va, size); // holes are fine, even a range with nothing mapped
+	kyty_cpu_unmap(va, size);
+	return kOk;
+}
+uint64_t AllocateDirect(uint64_t search_start, uint64_t search_end, uint64_t len, uint64_t align, int type,
+                        uint64_t out) {
+	return AllocatePhysical(search_start, search_end, len, align, type, out);
 }
 
 uint64_t CallCount() {

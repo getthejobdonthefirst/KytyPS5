@@ -853,6 +853,7 @@ uint64_t ResolveForTest(const std::string& nid) {
 int RunGuest(double budget) {
 	int idle_blocks = 0; // calls that blocked in a row, without any thread making progress
 	for (;;) {
+		WebHle::PumpBackground(); // command buffers waiting on what the guest writes
 		if (!WebHle::EnsureRunnable()) {
 			return KYTY_CPU_BUDGET_USED; // every thread sleeps or waits: try again next frame
 		}
@@ -1103,6 +1104,32 @@ bool CompleteRead(double size) {
 	return ok;
 }
 
+// [id, path, offset, length] of a read that doesn't hold up a guest call (an Ampr command
+// buffer's) for JavaScript to start, or null. Each one is handed out once.
+emscripten::val TakeBackgroundRead() {
+	uint32_t    id = 0;
+	std::string path;
+	uint64_t    offset = 0, length = 0;
+	if (!WebHle::TakeBackgroundRead(&id, &path, &offset, &length)) {
+		return emscripten::val::null();
+	}
+	auto arr = emscripten::val::array();
+	arr.call<void>("push", static_cast<double>(id));
+	arr.call<void>("push", path);
+	arr.call<void>("push", static_cast<double>(offset));
+	arr.call<void>("push", static_cast<double>(length));
+	return arr;
+}
+
+// The data of background read `id`, put in ioBuffer first; a negative size says it failed.
+bool CompleteBackgroundRead(double id, double size) {
+	const bool ok = size >= 0;
+	const auto n  = ok ? std::min<uint64_t>(static_cast<uint64_t>(size), g_io_buffer.size()) : 0;
+	const bool known = WebHle::CompleteBackgroundRead(static_cast<uint32_t>(id), g_io_buffer.data(), n, ok);
+	std::vector<uint8_t>().swap(g_io_buffer);
+	return known;
+}
+
 // "running/blocked/sleeping/finished" guest thread counts.
 std::string ThreadStats() {
 	const auto st = WebHle::GetThreadStats();
@@ -1351,6 +1378,8 @@ EMSCRIPTEN_BINDINGS(kyty_web_guest) {
 	emscripten::function("pendingRead", &PendingRead);
 	emscripten::function("ioBuffer", &IoBuffer);
 	emscripten::function("completeRead", &CompleteRead);
+	emscripten::function("takeBackgroundRead", &TakeBackgroundRead);
+	emscripten::function("completeBackgroundRead", &CompleteBackgroundRead);
 	emscripten::function("setJitMaxBlock", &kyty_jit_set_max_block);
 	emscripten::function("jitBlocks", &JitBlocks);
 	emscripten::function("guestState", &GuestState);

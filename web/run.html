@@ -301,6 +301,7 @@ function tickGuest(gen) {
 		while (performance.now() < tickEnd) {
 			const before = kyty.guestInstructions();
 			const status = kyty.runGuest(SLICE);
+			startBackgroundReads(gen);
 			// Every thread sleeps or waits (on time, a GPU fence, a file): try again next frame
 			// instead of spinning.
 			if (status === STATUS.BUDGET_USED && kyty.guestInstructions() === before) break;
@@ -491,15 +492,20 @@ function reportImportCall(i) {
 		: `KytyPS5 doesn't implement this function either, so it stops here.\n`);
 }
 
+// A slice of a game file that stayed in the picked folder.
+async function readGameSlice(path, offset, length) {
+	const entry = gameData.get(path.replace(/^\/app0\//, ''));
+	if (!entry) throw new Error(`${path} is not in the game folder`);
+	const file = await entry.file();
+	return new Uint8Array(await file.slice(offset, offset + length).arrayBuffer());
+}
+
 // The guest is reading a game file that stayed in the picked folder: read that slice, hand it
 // over, and carry on.
 async function serveRead(gen) {
 	const [path, offset, length] = kyty.pendingRead();
 	try {
-		const entry = gameData.get(path.replace(/^\/app0\//, ''));
-		if (!entry) throw new Error(`${path} is not in the game folder`);
-		const file = await entry.file();
-		const bytes = new Uint8Array(await file.slice(offset, offset + length).arrayBuffer());
+		const bytes = await readGameSlice(path, offset, length);
 		if (gen !== generation) return;
 		kyty.ioBuffer(bytes.length).set(bytes);
 		kyty.completeRead(bytes.length);
@@ -512,6 +518,26 @@ async function serveRead(gen) {
 	requestAnimationFrame(() => tick(gen));
 }
 let bytesRead = 0;
+
+// Reads that Ampr command buffers ask for. They run while the guest goes on; each one that
+// finishes lets its command buffer carry on, which may ask for the next.
+function startBackgroundReads(gen) {
+	for (let r; (r = kyty.takeBackgroundRead()); ) {
+		const [id, path, offset, length] = r;
+		readGameSlice(path, offset, length).then((bytes) => {
+			if (gen !== generation) return;
+			kyty.ioBuffer(bytes.length).set(bytes);
+			kyty.completeBackgroundRead(id, bytes.length);
+			bytesRead += bytes.length;
+			startBackgroundReads(gen);
+		}, (e) => {
+			if (gen !== generation) return;
+			log(`\nCould not read ${path}: ${e.message ?? e}\n`);
+			kyty.completeBackgroundRead(id, -1);
+			startBackgroundReads(gen);
+		});
+	}
+}
 
 function describeGpu() {
 	const [submits, packets, draws, dispatches] = kyty.gpuStats().split('/').map(Number);

@@ -179,6 +179,16 @@ bool PendingRead(std::string* path, uint64_t* offset, uint64_t* length);
 // Gives the pending read its data (at most the length asked for) and returns from the guest call.
 bool CompleteRead(const uint8_t* data, uint64_t size);
 
+// Reads from lazy files that don't hold up a guest call (Ampr command buffers): JavaScript takes
+// each one, reads the slice and hands it back by id. Several can be in flight at once.
+bool TakeBackgroundRead(uint32_t* id, std::string* path, uint64_t* offset, uint64_t* length);
+// The data for read `id` (at most the length asked for), or with `ok` false, that the read
+// failed. False for an id that is no longer waited for (the program was reset meanwhile).
+bool CompleteBackgroundRead(uint32_t id, const uint8_t* data, uint64_t size, bool ok);
+// Lets work that runs apart from the guest threads go on (Ampr command buffers waiting on an
+// address or a counter). Called before each slice.
+void PumpBackground();
+
 // Number of calls the handlers have served since Reset, and counting one more.
 uint64_t CallCount();
 void     CountCall();

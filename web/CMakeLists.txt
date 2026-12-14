@@ -127,6 +127,7 @@ add_executable(kyty_web
 	src/guest_loader.cpp
 	src/hle_kernel.cpp
 	src/hle_system.cpp
+	src/hle_ampr.cpp
 	src/shader_web.cpp
 	src/texture_web.cpp
 	${KYTY_ROOT}/src/graphics/guest_gpu/tile.cpp

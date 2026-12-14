@@ -4,10 +4,13 @@
 // then "N checks, F failed" and "done". Runs once with the translator and once with the
 // interpreter alone.
 //
-// Usage: node web/tests/kernel_test.mjs [system_test.elf]
+// Usage: node web/tests/kernel_test.mjs [system_test.elf | ampr_test.elf]
 //
 // With an argument it runs that program from web/guest instead: system_test.elf checks the system
-// libraries the same way.
+// libraries the same way, ampr_test.elf the Ampr command buffers. Every program gets two game
+// files, as the page would: /app0/mem.bin in the file system and /app0/lazy.bin, which stays
+// "in the picked folder" and is read on demand. Reads the guest waits for are served right away;
+// background reads (Ampr's) a slice later, so the guest runs on meanwhile.
 
 import fs from 'fs';
 import assert from 'assert';
@@ -15,9 +18,29 @@ const here = new URL('.', import.meta.url).pathname;
 const { default: factory } = await import(process.env.KYTY_WEB_JS || here + '../../_Build/web/kyty_web.js');
 const elf = fs.readFileSync(here + '../guest/' + (process.argv[2] || 'kernel_test.elf'));
 
+// Byte i of either game file.
+const content = (offset, length) => {
+  const out = new Uint8Array(length);
+  for (let i = 0; i < length; i++) {
+    const at = offset + i;
+    out[i] = (at * 131 + Math.floor(at / 256)) & 0xff;
+  }
+  return out;
+};
+const MEM_SIZE = 100000;
+const LAZY_SIZE = (5 << 20) + 4321;
+
 for (const jit of [true, false]) {
   const m = await factory();
   m.FS.writeFile('/t.elf', elf);
+  m.FS.mkdirTree('/app0');
+  m.FS.writeFile('/app0/mem.bin', content(0, MEM_SIZE));
+  m.addLazyFile('/app0/lazy.bin', LAZY_SIZE);
+  const lazyRead = (path, offset, length) => {
+    assert.strictEqual(path, '/app0/lazy.bin');
+    return content(offset, Math.max(0, Math.min(length, LAZY_SIZE - offset)));
+  };
+  let taken = [];
   const r = JSON.parse(m.loadGuest('/t.elf'));
   assert.ok(r.ok, r.error);
   m.setJit(jit);
@@ -25,8 +48,23 @@ for (const jit of [true, false]) {
   const start = Date.now();
   while (code === null) {
     assert.ok(Date.now() - start < 120000, `timed out; output so far:\n${out}`);
+    // Background reads taken after the last slice get their data now.
+    for (const [id, path, offset, length] of taken) {
+      const bytes = lazyRead(path, offset, length);
+      m.ioBuffer(bytes.length).set(bytes);
+      assert.ok(m.completeBackgroundRead(id, bytes.length));
+    }
+    taken = [];
     const status = m.runGuest(20e6);
+    for (let rd; (rd = m.takeBackgroundRead()); ) taken.push(rd);
     if (status === 2) assert.fail(`guest crashed: ${m.faultInfo()}\noutput so far:\n${out}`);
+    if (status === 3) { // a read the guest waits for
+      const [path, offset, length] = m.pendingRead();
+      const bytes = lazyRead(path, offset, length);
+      m.ioBuffer(bytes.length).set(bytes);
+      m.completeRead(bytes.length);
+      continue;
+    }
     if (status !== 1) continue;
     const index = m.hleIndex();
     if (index === 0) {
