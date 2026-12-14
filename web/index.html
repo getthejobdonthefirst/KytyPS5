@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KytyPS5 Web PoC</title>
+<style>
+	:root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+	body { max-width: 960px; margin: 0 auto; padding: 1rem; line-height: 1.4; }
+	h1 { font-size: 1.4rem; margin-bottom: .25rem; }
+	.note { opacity: .75; font-size: .9rem; }
+	section { border: 1px solid #8884; border-radius: 8px; padding: 1rem; margin: 1rem 0; }
+	#drop { border: 2px dashed #8888; border-radius: 8px; padding: 1.5rem; text-align: center; }
+	#drop.over { border-color: #3b82f6; }
+	pre { overflow: auto; max-height: 420px; background: #8881; padding: .75rem; border-radius: 6px; font-size: .8rem; }
+	table { border-collapse: collapse; width: 100%; font-size: .85rem; }
+	th, td { text-align: left; padding: 2px 8px; border-bottom: 1px solid #8883; font-family: ui-monospace, monospace; }
+	textarea { width: 100%; min-height: 6rem; font-family: ui-monospace, monospace; }
+	button { padding: .4rem .9rem; }
+	#status { font-size: .85rem; }
+</style>
+</head>
+<body>
+<h1>KytyPS5 Web PoC</h1>
+<p class="note">
+	Runs pieces of KytyPS5 compiled to WebAssembly: the ELF/SELF parser and the PM4 GPU command
+	decoder. It does not execute game code. Files stay in your browser and are never uploaded.
+	Use only files you dumped legally yourself.
+</p>
+<p id="status">Loading WebAssembly module…</p>
+
+<section>
+	<h2>1. Inspect an executable</h2>
+	<div id="drop">
+		Drop an <code>eboot.bin</code>, <code>.elf</code> or <code>.prx</code> here, or
+		<input type="file" id="elf-file">
+	</div>
+	<div id="elf-out"></div>
+</section>
+
+<section>
+	<h2>2. Decode a PM4 command buffer</h2>
+	<p class="note">Paste dwords as hex (spaces or newlines between them), or load a raw binary dump.</p>
+	<textarea id="pm4-text">c0001000 00000000
+c0017600 0000000c 00001234
+c0012d00 00000003 00000002</textarea>
+	<p><button id="pm4-run">Decode</button> <input type="file" id="pm4-file"></p>
+	<pre id="pm4-out"></pre>
+</section>
+
+<script type="module">
+import createKyty from './kyty_web.js';
+
+const $ = (id) => document.getElementById(id);
+const kyty = await createKyty();
+$('status').textContent = 'WebAssembly module ready.';
+
+function escapeHtml(s) {
+	return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+}
+
+async function inspect(file) {
+	const bytes = new Uint8Array(await file.arrayBuffer());
+	const path = '/input.bin';
+	kyty.FS.writeFile(path, bytes);
+	let info;
+	try {
+		info = JSON.parse(kyty.inspectElf(path));
+	} finally {
+		kyty.FS.unlink(path);
+	}
+	const out = $('elf-out');
+	if (!info.valid) {
+		out.innerHTML = `<p><b>${escapeHtml(file.name)}</b>: not a loadable PS5 executable.` +
+			(info.error ? ` <code>${escapeHtml(info.error)}</code>` : '') + '</p>';
+		return;
+	}
+	const rows = info.segments.map((s) =>
+		`<tr><td>${s.type}</td><td>${s.vaddr}</td><td>${s.fileSize}</td><td>${s.memSize}</td><td>${s.flags}</td></tr>`).join('');
+	out.innerHTML = `
+		<p><b>${escapeHtml(file.name)}</b> (${bytes.length.toLocaleString()} bytes)</p>
+		<ul>
+			<li>Container: ${info.self ? 'SELF' : 'plain ELF'}${info.nextGen ? ' (PS5)' : ''}</li>
+			<li>Kind: ${info.shared ? 'shared module (.prx)' : 'executable'}, e_type ${info.type}, machine ${info.machine}</li>
+			<li>Entry point: <code>${info.entry}</code></li>
+			<li>Needed modules: ${info.needed.length ? info.needed.map(escapeHtml).join(', ') : 'none listed'}</li>
+		</ul>
+		<table><tr><th>Segment</th><th>vaddr</th><th>file size</th><th>mem size</th><th>flags</th></tr>${rows}</table>`;
+}
+
+$('elf-file').addEventListener('change', (e) => e.target.files[0] && inspect(e.target.files[0]));
+const drop = $('drop');
+drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('over'); });
+drop.addEventListener('dragleave', () => drop.classList.remove('over'));
+drop.addEventListener('drop', (e) => {
+	e.preventDefault();
+	drop.classList.remove('over');
+	if (e.dataTransfer.files[0]) inspect(e.dataTransfer.files[0]);
+});
+
+function decodePm4(bytes) {
+	$('pm4-out').textContent = kyty.dumpPm4(bytes);
+}
+
+$('pm4-run').addEventListener('click', () => {
+	const tokens = $('pm4-text').value.trim().split(/[\s,]+/).filter(Boolean)
+		.map((w) => w.replace(/^0x/i, ''));
+	if (tokens.some((w) => !/^[0-9a-f]{1,8}$/i.test(w))) {
+		$('pm4-out').textContent = 'Could not parse the hex input.';
+		return;
+	}
+	const words = tokens.map((w) => parseInt(w, 16) >>> 0);
+	decodePm4(new Uint8Array(new Uint32Array(words).buffer));
+});
+$('pm4-file').addEventListener('change', async (e) => {
+	const f = e.target.files[0];
+	if (f) decodePm4(new Uint8Array(await f.arrayBuffer()));
+});
+</script>
+</body>
+</html>
