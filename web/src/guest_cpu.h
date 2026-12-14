@@ -21,6 +21,8 @@ enum KytyCpuStatus {
 	KYTY_CPU_FAULT       = 2, // the guest faulted; see kyty_cpu_fault_*()
 	// Not returned by kyty_cpu_run: guest_loader.cpp uses it for a file read waiting on JavaScript.
 	KYTY_CPU_IO_WAIT     = 3,
+	// Also only from guest_loader.cpp: the program flipped to a new frame; see getFrame().
+	KYTY_CPU_PRESENT     = 4,
 };
 
 // Creates the guest machine. Returns 0 on success.

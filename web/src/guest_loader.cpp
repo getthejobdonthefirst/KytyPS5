@@ -354,6 +354,7 @@ struct Linker {
 };
 
 std::unique_ptr<Linker> g_linker;
+WebHle::Frame           g_frame; // the last frame the program flipped to
 
 // Room for this many trap stubs, so modules loaded at run time can add imports.
 constexpr uint32_t kMaxStubs = 0x10000;
@@ -617,6 +618,9 @@ int RunGuest(double budget) {
 					case WebHle::Action::Return:
 						kyty_cpu_return(result);
 						idle_blocks = 0;
+						if (WebHle::TakeFrame(&g_frame)) {
+							return KYTY_CPU_PRESENT; // the page shows the frame, then runs on
+						}
 						continue;
 					case WebHle::Action::Jumped: idle_blocks = 0; continue;
 				}
@@ -704,6 +708,47 @@ std::string ThreadStats() {
 	       std::to_string(st.sleeping) + "/" + std::to_string(st.finished);
 }
 
+std::vector<uint8_t> g_frame_rgba;
+
+// The frame from the last PRESENT status, converted to RGBA: [width, height, Uint8Array] or null.
+emscripten::val GetFrame() {
+	const auto& f = g_frame;
+	if (f.addr == 0 || f.width == 0 || f.height == 0 || f.width > 8192 || f.height > 8192) {
+		return emscripten::val::null();
+	}
+	const uint32_t pitch = f.pitch != 0 ? f.pitch : f.width;
+	std::vector<uint8_t> row(static_cast<size_t>(pitch) * 4);
+	g_frame_rgba.resize(static_cast<size_t>(f.width) * f.height * 4);
+	// 0x80002200 is A8B8G8R8 (RGBA in memory); the other 8-bit formats are A8R8G8B8 (BGRA).
+	const bool rgba = f.format == 0x80002200ull;
+	for (uint32_t y = 0; y < f.height; y++) {
+		kyty_cpu_read(f.addr + static_cast<uint64_t>(y) * pitch * 4, row.data(), row.size());
+		uint8_t* out = g_frame_rgba.data() + static_cast<size_t>(y) * f.width * 4;
+		for (uint32_t x = 0; x < f.width; x++) {
+			const uint8_t* p = row.data() + x * 4;
+			out[x * 4 + 0]   = rgba ? p[0] : p[2];
+			out[x * 4 + 1]   = p[1];
+			out[x * 4 + 2]   = rgba ? p[2] : p[0];
+			out[x * 4 + 3]   = 255;
+		}
+	}
+	auto arr = emscripten::val::array();
+	arr.call<void>("push", f.width);
+	arr.call<void>("push", f.height);
+	arr.call<void>("push", emscripten::val(emscripten::typed_memory_view(g_frame_rgba.size(), g_frame_rgba.data())));
+	arr.call<void>("push", f.tiling);
+	return arr;
+}
+
+void SetPad(int buttons, int lx, int ly, int rx, int ry, int l2, int r2) {
+	WebHle::PadState p;
+	p.buttons = static_cast<uint32_t>(buttons);
+	p.lx = static_cast<uint8_t>(lx), p.ly = static_cast<uint8_t>(ly);
+	p.rx = static_cast<uint8_t>(rx), p.ry = static_cast<uint8_t>(ry);
+	p.l2 = static_cast<uint8_t>(l2), p.r2 = static_cast<uint8_t>(r2);
+	WebHle::SetPad(p);
+}
+
 double HleCalls() {
 	return static_cast<double>(WebHle::CallCount());
 }
@@ -756,6 +801,8 @@ EMSCRIPTEN_BINDINGS(kyty_web_guest) {
 	emscripten::function("importCount", &ImportCount);
 	emscripten::function("hleCalls", &HleCalls);
 	emscripten::function("threadStats", &ThreadStats);
+	emscripten::function("getFrame", &GetFrame);
+	emscripten::function("setPad", &SetPad);
 	emscripten::function("addLazyFile", &AddLazyFile);
 	emscripten::function("clearLazyFiles", &WebHle::ClearLazyFiles);
 	emscripten::function("pendingRead", &PendingRead);

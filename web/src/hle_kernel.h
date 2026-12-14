@@ -55,6 +55,23 @@ void Reset(const Context& ctx);
 // The handler for a NID, or nullptr.
 Handler Find(const std::string& nid);
 
+// The last buffer the program flipped to, for the page to show.
+struct Frame {
+	uint64_t addr = 0;
+	uint32_t width = 0, height = 0, pitch = 0; // pitch in pixels
+	uint64_t format = 0;                       // VideoOut pixel format
+	uint32_t tiling = 0;
+};
+// Takes the frame submitted since the last call, if any.
+bool TakeFrame(Frame* out);
+
+// Controller state from the page (ScePadData fields; sticks 0..255 with 128 centered).
+struct PadState {
+	uint32_t buttons = 0;
+	uint8_t  lx = 128, ly = 128, rx = 128, ry = 128, l2 = 0, r2 = 0;
+};
+void SetPad(const PadState& state);
+
 // Game files that stay in the folder the user picked and are read on demand by JavaScript
 // (path like "/app0/data/level1.pak"). Kept across Reset.
 void AddLazyFile(const std::string& path, uint64_t size);

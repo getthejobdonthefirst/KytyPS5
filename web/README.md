@@ -244,11 +244,41 @@ python3 web/guest/make_link_test.py /tmp/linktest && node web/tests/link_test.mj
 python3 web/guest/make_hle_test.py /tmp/hletest && node web/tests/hle_test.mjs /tmp/hletest
 python3 web/guest/make_thread_test.py /tmp/threadtest && node web/tests/thread_test.mjs /tmp/threadtest
 python3 web/guest/make_module_test.py /tmp/moduletest && node web/tests/module_test.mjs /tmp/moduletest
+python3 web/guest/make_video_test.py /tmp/videotest && node web/tests/video_test.mjs /tmp/videotest
 ```
+
+### Display and controller
+
+Event queues (`sceKernelCreateEqueue`, `WaitEqueue` with timeouts, user events), VideoOut and
+the controller run in the browser too:
+
+- **VideoOut:** `sceVideoOutOpen`, `RegisterBuffers2`, `SubmitFlip`, flip status, flip and vblank
+  events (vblank at 60 Hz) and `WaitVblank`. On a flip, `runGuest` returns status 4 (`PRESENT`);
+  `getFrame()` converts the flipped buffer (A8R8G8B8 or A8B8G8R8) to RGBA and `run.html` draws it
+  on the canvas, one frame per animation frame. This shows images the CPU drew in linear layout.
+  Games draw with the GPU into tiled buffers, which needs GPU emulation (see below).
+- **Controller:** `scePadOpen`, `ReadState` and `Read` return a full `ScePadData` from the
+  keyboard (arrows, Z/X/A/S = Cross/Circle/Square/Triangle, Q/W = L1/R1, 1/2 = L2/R2, Enter =
+  Options, I/J/K/L = left stick) or any gamepad through the Gamepad API.
+- **UserService:** one signed-in user (id 1, "Player").
+
+`guest/make_video_test.py` draws 120 frames with the CPU into two VideoOut buffers, flips them and
+waits for the flip event, turning green while Cross is held.
 
 `guest/make_thread_test.py` starts two threads that increment a shared counter under a mutex,
 yielding inside the critical section so a broken mutex would lose updates, then signal a condition
 variable and get joined.
+
+## Status
+
+What runs in the browser today: loading decrypted PS5 executables and the game's own modules,
+linking, TLS, about 230 libkernel, VideoOut, Pad and UserService functions, threads taking turns
+on one core, game files read on demand, CPU-drawn frames on the canvas and controller input, with
+x86-64 code translated to WebAssembly at roughly 400 million instructions per second.
+
+What doesn't: anything drawn by the PS5 GPU (AGC command buffers and shaders), audio, networking,
+the many other system libraries, AVX, and real parallelism. In practice a commercial game gets as
+far as its first GPU, audio or other unimplemented call, and stops there with the function named.
 
 ## Why games don't run in the browser
 

@@ -71,7 +71,7 @@ import createKyty from './kyty_web.js';
 const $ = (id) => document.getElementById(id);
 const HLE = { PRINT: 0, PRESENT: 1, GET_TIME_US: 2, GET_BUTTONS: 3, EXIT: 4 };
 let firstImport = 6; // from loadGuest's result
-const STATUS = { BUDGET_USED: 0, HLE_CALL: 1, FAULT: 2, IO_WAIT: 3 };
+const STATUS = { BUDGET_USED: 0, HLE_CALL: 1, FAULT: 2, IO_WAIT: 3, PRESENT: 4 };
 const BUTTON = { UP: 1, DOWN: 2, LEFT: 4, RIGHT: 8, CROSS: 16 };
 // The guest runs in slices of this many instructions until it presents a frame or this tick has
 // used its time budget, so a guest that never presents can't freeze the tab.
@@ -109,6 +109,39 @@ function readButtons() {
 	return b;
 }
 
+// The PS5 controller (ScePadData) for programs that use scePad: keyboard and any gamepad, mapped to
+// the DualSense layout. Arrows = d-pad, Z/X/A/S = Cross/Circle/Square/Triangle, Q/W = L1/R1,
+// 1/2 = L2/R2, Enter = Options, WASD-style sticks on I/J/K/L.
+const PAD = { L3: 0x2, R3: 0x4, OPTIONS: 0x8, UP: 0x10, RIGHT: 0x20, DOWN: 0x40, LEFT: 0x80,
+	L2: 0x100, R2: 0x200, L1: 0x400, R1: 0x800, TRIANGLE: 0x1000, CIRCLE: 0x2000, CROSS: 0x4000,
+	SQUARE: 0x8000, TOUCH_PAD: 0x100000 };
+function updatePad() {
+	let b = 0, lx = 128, ly = 128, rx = 128, ry = 128, l2 = 0, r2 = 0;
+	const key = { arrowup: PAD.UP, arrowdown: PAD.DOWN, arrowleft: PAD.LEFT, arrowright: PAD.RIGHT,
+		z: PAD.CROSS, x: PAD.CIRCLE, a: PAD.SQUARE, s: PAD.TRIANGLE, q: PAD.L1, w: PAD.R1,
+		'1': PAD.L2, '2': PAD.R2, enter: PAD.OPTIONS };
+	for (const [k, bit] of Object.entries(key)) if (keys.has(k)) b |= bit;
+	if (keys.has('1')) l2 = 255;
+	if (keys.has('2')) r2 = 255;
+	if (keys.has('j')) lx = 0;
+	if (keys.has('l')) lx = 255;
+	if (keys.has('i')) ly = 0;
+	if (keys.has('k')) ly = 255;
+	// Standard gamepad mapping: 0 A/Cross, 1 B/Circle, 2 X/Square, 3 Y/Triangle, 4 LB, 5 RB, 6 LT,
+	// 7 RT, 9 Start, 10/11 stick clicks, 12-15 d-pad, 16 home/touchpad.
+	const order = [PAD.CROSS, PAD.CIRCLE, PAD.SQUARE, PAD.TRIANGLE, PAD.L1, PAD.R1, PAD.L2, PAD.R2,
+		0, PAD.OPTIONS, PAD.L3, PAD.R3, PAD.UP, PAD.DOWN, PAD.LEFT, PAD.RIGHT, PAD.TOUCH_PAD];
+	const axis = (v) => Math.max(0, Math.min(255, Math.round(128 + v * 127)));
+	for (const pad of navigator.getGamepads ? navigator.getGamepads() : []) {
+		if (!pad) continue;
+		order.forEach((bit, i) => { if (bit && pad.buttons[i]?.pressed) b |= bit; });
+		if (pad.axes.length >= 4) [lx, ly, rx, ry] = pad.axes.slice(0, 4).map(axis);
+		l2 = Math.max(l2, Math.round((pad.buttons[6]?.value ?? 0) * 255));
+		r2 = Math.max(r2, Math.round((pad.buttons[7]?.value ?? 0) * 255));
+	}
+	kyty.setPad(b, lx, ly, rx, ry, l2, r2);
+}
+
 let kyty;
 let running = false;
 let generation = 0; // bumps on every (re)start so stale animation callbacks stop
@@ -130,17 +163,37 @@ function present(addr, width, height) {
 	frames++;
 }
 
+// A frame the program submitted with sceVideoOutSubmitFlip.
+function presentFrame() {
+	const f = kyty.getFrame();
+	if (!f) return;
+	const [width, height, rgba] = f;
+	if (canvas.width !== width || canvas.height !== height || !imageData) {
+		canvas.width = width;
+		canvas.height = height;
+		imageData = ctx.createImageData(width, height);
+	}
+	imageData.data.set(rgba);
+	ctx.putImageData(imageData, 0, 0);
+	frames++;
+}
+
 // Runs the guest until it presents a frame, exits, faults or uses up this tick's budget.
 function tick(gen) {
 	if (!running || gen !== generation) return;
 	const tickEnd = performance.now() + TICK_MS;
 	try {
+		updatePad();
 		while (performance.now() < tickEnd) {
 			const status = kyty.runGuest(SLICE);
 			if (status === STATUS.FAULT) {
 				log(`\nGuest crashed: ${kyty.faultInfo()}\n`);
 				running = false;
 				return;
+			}
+			if (status === STATUS.PRESENT) {
+				presentFrame();
+				break; // one frame per animation frame
 			}
 			if (status === STATUS.IO_WAIT) {
 				serveRead(gen);

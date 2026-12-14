@@ -764,6 +764,301 @@ Action LoadStartModule(const uint64_t* a, uint64_t* r) {
 	return Action::Jumped;
 }
 
+// --- Event queues (src/kernel/eventQueue.cpp) ---
+
+constexpr int16_t kEvfiltUser     = -11;
+constexpr int16_t kEvfiltVideoOut = -13;
+constexpr uint64_t kVideoOutEventFlip   = 0;
+constexpr uint64_t kVideoOutEventVblank = 1;
+
+struct QueuedEvent {
+	uint64_t ident  = 0;
+	int16_t  filter = 0;
+	uint64_t data   = 0;
+	uint64_t udata  = 0;
+	bool     triggered = false;
+};
+std::map<uint64_t, std::vector<QueuedEvent>> g_equeues; // handle -> events
+double g_last_vblank_ms = 0;
+uint64_t g_vblank_count = 0;
+
+void TriggerEvents(int16_t filter, uint64_t ident, uint64_t data) {
+	for (auto& [h, events]: g_equeues) {
+		for (auto& e: events) {
+			if (e.filter == filter && e.ident == ident) {
+				e.triggered = true;
+				e.data      = data;
+			}
+		}
+	}
+}
+
+// Video out event data, as MakeVideoOutEventData builds it: time, a 4-bit counter and the payload.
+uint64_t VideoOutEventData(uint64_t counter, uint64_t payload) {
+	return (NowNs() / 1000 & 0xfffu) | ((counter & 0xfu) << 12u) | ((payload & 0x0000ffffffffffffull) << 16u);
+}
+
+void TickVblank() {
+	const double now = NowMs();
+	if (now - g_last_vblank_ms >= 1000.0 / 60.0) {
+		g_last_vblank_ms = now;
+		g_vblank_count++;
+		TriggerEvents(kEvfiltVideoOut, kVideoOutEventVblank, VideoOutEventData(g_vblank_count, 0));
+	}
+}
+
+Action CreateEqueue(const uint64_t* a, uint64_t* r) { // (eq*, name)
+	const uint64_t h = NewObject(16);
+	g_equeues[h];
+	*r = h != 0 && Write64(a[0], h) ? kOk : kErrNomem;
+	return Action::Return;
+}
+Action DeleteEqueue(const uint64_t* a, uint64_t* r) {
+	g_equeues.erase(a[0]);
+	*r = kOk;
+	return Action::Return;
+}
+void AddEvent(uint64_t eq, int16_t filter, uint64_t ident, uint64_t udata) {
+	auto& events = g_equeues[eq];
+	for (auto& e: events) {
+		if (e.filter == filter && e.ident == ident) {
+			e.udata = udata;
+			return;
+		}
+	}
+	events.push_back({ident, filter, 0, udata, false});
+}
+Action AddUserEvent(const uint64_t* a, uint64_t* r) { // (eq, id)
+	AddEvent(a[0], kEvfiltUser, static_cast<uint32_t>(a[1]), 0);
+	*r = kOk;
+	return Action::Return;
+}
+Action TriggerUserEvent(const uint64_t* a, uint64_t* r) { // (eq, id, udata)
+	for (auto& e: g_equeues[a[0]]) {
+		if (e.filter == kEvfiltUser && e.ident == static_cast<uint32_t>(a[1])) {
+			e.triggered = true;
+			e.udata     = a[2];
+		}
+	}
+	*r = kOk;
+	return Action::Return;
+}
+Action DeleteUserEvent(const uint64_t* a, uint64_t* r) {
+	auto& events = g_equeues[a[0]];
+	events.erase(std::remove_if(events.begin(), events.end(),
+	                            [&](const QueuedEvent& e) {
+		                            return e.filter == kEvfiltUser && e.ident == static_cast<uint32_t>(a[1]);
+	                            }),
+	             events.end());
+	*r = kOk;
+	return Action::Return;
+}
+// sceKernelWaitEqueue(eq, KernelEvent* out, int num, int* count, KernelUseconds* timeout)
+Action WaitEqueue(const uint64_t* a, uint64_t* r) {
+	TickVblank();
+	auto it = g_equeues.find(a[0]);
+	if (it == g_equeues.end()) {
+		*r = kErrBadf;
+		return Action::Return;
+	}
+	uint32_t n = 0;
+	for (auto& e: it->second) {
+		if (!e.triggered || n >= static_cast<uint32_t>(a[2])) {
+			continue;
+		}
+		uint8_t ev[32] = {};
+		std::memcpy(ev, &e.ident, 8);
+		std::memcpy(ev + 8, &e.filter, 2);
+		std::memcpy(ev + 16, &e.data, 8);
+		std::memcpy(ev + 24, &e.udata, 8);
+		kyty_cpu_write(a[1] + 32ull * n, ev, sizeof(ev));
+		e.triggered = false; // all events here are edge/clear events
+		n++;
+	}
+	if (n != 0 || (a[4] != 0 && Read32(a[4]) == 0)) {
+		WaitDone();
+		Write32(a[3], n);
+		*r = kOk;
+		return Action::Return;
+	}
+	if (WaitTimedOut(a[0] ^ 0x5157, a[4])) {
+		WaitDone();
+		Write32(a[3], 0);
+		*r = kErrTimedout;
+		return Action::Return;
+	}
+	return Action::Block;
+}
+Action GetEventData(const uint64_t* a, uint64_t* r) {
+	*r = Read64(a[0] + 16);
+	return Action::Return;
+}
+Action GetEventId(const uint64_t* a, uint64_t* r) {
+	*r = Read64(a[0]);
+	return Action::Return;
+}
+Action GetEventFilter(const uint64_t* a, uint64_t* r) {
+	*r = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int16_t>(Read32(a[0] + 8) & 0xffff)));
+	return Action::Return;
+}
+Action GetEventUserData(const uint64_t* a, uint64_t* r) {
+	*r = Read64(a[0] + 24);
+	return Action::Return;
+}
+
+// --- VideoOut (src/graphics/presentation/videoOut.cpp) ---
+//
+// Buffers the program registers are shown on the page's canvas when it submits a flip, read
+// straight from guest memory. That works for images the CPU drew in linear layout; GPU-rendered,
+// tiled images need the GPU emulation this build doesn't have.
+
+struct VideoBuffers {
+	uint64_t addr[16] = {};
+	uint32_t width = 0, height = 0, pitch = 0, tiling = 0;
+	uint64_t format = 0;
+};
+VideoBuffers g_video[4]; // per set index
+int          g_buffer_set[16] = {}; // buffer index -> set index
+uint64_t     g_flip_count     = 0;
+int64_t      g_flip_arg       = 0;
+int          g_current_buffer = -1;
+Frame        g_frame;
+bool         g_frame_pending = false;
+
+Action VideoOutOpen(const uint64_t* /*a*/, uint64_t* r) {
+	*r = 1;
+	return Action::Return;
+}
+// (handle, set_index, start, VideoOutBuffers*, num, attribute*, category, option)
+Action VideoOutRegisterBuffers2(const uint64_t* a, uint64_t* r) {
+	const uint32_t set = static_cast<uint32_t>(a[1]) & 3u, start = static_cast<uint32_t>(a[2]);
+	const uint32_t num = static_cast<uint32_t>(a[4]);
+	auto&          v   = g_video[set];
+	const uint64_t attr = a[5];
+	v.tiling = Read32(attr + 4);
+	v.width  = Read32(attr + 12);
+	v.height = Read32(attr + 16);
+	v.pitch  = Read32(attr + 20);
+	v.format = Read64(attr + 32);
+	for (uint32_t i = 0; i < num && start + i < 16; i++) {
+		v.addr[start + i]         = Read64(a[3] + 32ull * i);
+		g_buffer_set[start + i] = static_cast<int>(set);
+	}
+	*r = static_cast<uint32_t>(a[1]);
+	return Action::Return;
+}
+Action VideoOutSubmitFlip(const uint64_t* a, uint64_t* r) { // (handle, index, mode, arg)
+	const int index = static_cast<int>(a[1]);
+	g_flip_count++;
+	g_flip_arg = static_cast<int64_t>(a[3]);
+	if (index >= 0 && index < 16) {
+		const auto& v = g_video[g_buffer_set[index]];
+		g_current_buffer = index;
+		g_frame          = {v.addr[index], v.width, v.height, v.pitch, v.format, v.tiling};
+		g_frame_pending  = v.addr[index] != 0;
+	}
+	TriggerEvents(kEvfiltVideoOut, kVideoOutEventFlip, VideoOutEventData(g_flip_count, a[3]));
+	*r = kOk;
+	return Action::Return;
+}
+Action VideoOutGetFlipStatus(const uint64_t* a, uint64_t* r) { // (handle, VideoOutFlipStatus*)
+	uint8_t st[128] = {};
+	const uint64_t now = NowNs() / 1000;
+	std::memcpy(st + 0, &g_flip_count, 8);
+	std::memcpy(st + 8, &now, 8);
+	std::memcpy(st + 24, &g_flip_arg, 8);
+	std::memcpy(st + 56, &g_current_buffer, 4);
+	*r = kyty_cpu_write(a[1], st, sizeof(st)) == 0 ? kOk : kErrInval;
+	return Action::Return;
+}
+Action VideoOutGetVblankStatus(const uint64_t* a, uint64_t* r) { // (handle, status*)
+	TickVblank();
+	uint8_t st[32] = {};
+	const uint64_t now = NowNs() / 1000;
+	std::memcpy(st, &g_vblank_count, 8);
+	std::memcpy(st + 8, &now, 8);
+	*r = kyty_cpu_write(a[1], st, sizeof(st)) == 0 ? kOk : kErrInval;
+	return Action::Return;
+}
+Action VideoOutAddFlipEvent(const uint64_t* a, uint64_t* r) { // (eq, handle, udata)
+	AddEvent(a[0], kEvfiltVideoOut, kVideoOutEventFlip, a[2]);
+	*r = kOk;
+	return Action::Return;
+}
+Action VideoOutAddVblankEvent(const uint64_t* a, uint64_t* r) {
+	AddEvent(a[0], kEvfiltVideoOut, kVideoOutEventVblank, a[2]);
+	*r = kOk;
+	return Action::Return;
+}
+Action VideoOutWaitVblank(const uint64_t* /*a*/, uint64_t* r) {
+	const double next = g_last_vblank_ms + 1000.0 / 60.0;
+	*r = 0;
+	Cur().wake_ms = next;
+	return Action::Yield;
+}
+Action VideoOutGetEventData(const uint64_t* a, uint64_t* r) { // (KernelEvent*, int64_t* data)
+	const uint64_t raw = Read64(a[0] + 16);
+	uint64_t       d   = raw >> 16u;
+	if (Read64(a[0]) == kVideoOutEventFlip && (raw & 0x8000000000000000ull) != 0) {
+		d |= 0xffff000000000000ull;
+	}
+	*r = Write64(a[1], d) ? kOk : kErrInval;
+	return Action::Return;
+}
+Action VideoOutGetEventId(const uint64_t* a, uint64_t* r) {
+	*r = Read64(a[0]);
+	return Action::Return;
+}
+
+// --- Pad and UserService (src/libs/controller.cpp, libUserService.cpp) ---
+
+PadState g_pad;
+
+Action PadOpen(const uint64_t* /*a*/, uint64_t* r) {
+	*r = 1;
+	return Action::Return;
+}
+// ScePadData, 120 bytes (src/libs/padData.h).
+bool WritePadData(uint64_t out) {
+	uint8_t d[120] = {};
+	std::memcpy(d, &g_pad.buttons, 4);
+	d[4] = g_pad.lx;
+	d[5] = g_pad.ly;
+	d[6] = g_pad.rx;
+	d[7] = g_pad.ry;
+	d[8] = g_pad.l2;
+	d[9] = g_pad.r2;
+	const float w = 1.0f;
+	std::memcpy(d + 24, &w, 4);     // orientation_w
+	d[76]               = 1;        // connected
+	const uint64_t ts   = NowNs() / 1000;
+	std::memcpy(d + 80, &ts, 8);    // timestamp
+	d[104]              = 1;        // connected_count
+	return kyty_cpu_write(out, d, sizeof(d)) == 0;
+}
+Action PadReadState(const uint64_t* a, uint64_t* r) { // (handle, ScePadData*)
+	*r = WritePadData(a[1]) ? kOk : kErrInval;
+	return Action::Return;
+}
+Action PadRead(const uint64_t* a, uint64_t* r) { // (handle, ScePadData*, num) -> count
+	*r = a[2] > 0 && WritePadData(a[1]) ? 1 : 0;
+	return Action::Return;
+}
+Action UserServiceGetInitialUser(const uint64_t* a, uint64_t* r) {
+	*r = Write32(a[0], 1) ? kOk : kErrInval;
+	return Action::Return;
+}
+Action UserServiceGetLoginUserIdList(const uint64_t* a, uint64_t* r) {
+	const int32_t ids[4] = {1, -1, -1, -1};
+	*r = kyty_cpu_write(a[0], ids, sizeof(ids)) == 0 ? kOk : kErrInval;
+	return Action::Return;
+}
+Action UserServiceGetUserName(const uint64_t* a, uint64_t* r) { // (id, char*, size)
+	const char name[] = "Player";
+	*r = a[2] >= sizeof(name) && kyty_cpu_write(a[1], name, sizeof(name)) == 0 ? kOk : kErrInval;
+	return Action::Return;
+}
+
 // --- Memory (src/kernel/memory.cpp) ---
 
 
@@ -1151,6 +1446,57 @@ const std::map<std::string, Handler>& Table() {
 	    {"7uhBFWRAS60", ClearEventFlag},           // sceKernelClearEventFlag
 	    {"PZku4ZrXJqg", CancelEventFlag},          // sceKernelCancelEventFlag
 	    {"wzvqT4UqKX8", LoadStartModule},          // sceKernelLoadStartModule
+	    // event queues
+	    {"D0OdFMjp46I", CreateEqueue},             // sceKernelCreateEqueue
+	    {"jpFjmgAC5AE", DeleteEqueue},             // sceKernelDeleteEqueue
+	    {"fzyMKs9kim0", WaitEqueue},               // sceKernelWaitEqueue
+	    {"4R6-OvI2cEA", AddUserEvent},             // sceKernelAddUserEvent
+	    {"WDszmSbWuDk", AddUserEvent},             // sceKernelAddUserEventEdge
+	    {"F6e0kwo4cnk", TriggerUserEvent},         // sceKernelTriggerUserEvent
+	    {"LJDwdSNTnDg", DeleteUserEvent},          // sceKernelDeleteUserEvent
+	    {"kwGyyjohI50", GetEventData},             // sceKernelGetEventData
+	    {"mJ7aghmgvfc", GetEventId},               // sceKernelGetEventId
+	    {"23CPPI1tyBY", GetEventFilter},           // sceKernelGetEventFilter
+	    {"vz+pg2zdopI", GetEventUserData},         // sceKernelGetEventUserData
+	    // VideoOut
+	    {"Up36PTk687E", VideoOutOpen},             // sceVideoOutOpen
+	    {"uquVH4-Du78", ReturnZero},               // sceVideoOutClose
+	    {"rKBUtgRrtbk", VideoOutRegisterBuffers2}, // sceVideoOutRegisterBuffers2
+	    {"N5KDtkIjjJ4", ReturnZero},               // sceVideoOutUnregisterBuffers
+	    {"U46NwOiJpys", VideoOutSubmitFlip},       // sceVideoOutSubmitFlip
+	    {"SbU3dwp80lQ", VideoOutGetFlipStatus},    // sceVideoOutGetFlipStatus
+	    {"1FZBKy8HeNU", VideoOutGetVblankStatus},  // sceVideoOutGetVblankStatus
+	    {"zgXifHT9ErY", ReturnZero},               // sceVideoOutIsFlipPending
+	    {"CBiu4mCE1DA", ReturnZero},               // sceVideoOutSetFlipRate
+	    {"HXzjK9yI30k", VideoOutAddFlipEvent},     // sceVideoOutAddFlipEvent
+	    {"Xru92wHJRmg", VideoOutAddVblankEvent},   // sceVideoOutAddVblankEvent
+	    {"j6RaAUlaLv0", VideoOutWaitVblank},       // sceVideoOutWaitVblank
+	    {"rWUTcKdkUzQ", VideoOutGetEventData},     // sceVideoOutGetEventData
+	    {"U2JJtSqNKZI", VideoOutGetEventId},       // sceVideoOutGetEventId
+	    {"WkYtyOg30do", ReturnZero},               // sceVideoOutSetFlipMaster
+	    {"MTxxrOCeSig", ReturnZero},               // sceVideoOutSetWindowModeMargins
+	    {"pv9CI5VC+R0", ReturnZero},               // sceVideoOutAdjustColor
+	    {"DYhhWbJSeRg", ReturnZero},               // sceVideoOutColorSettingsSetGamma
+	    // Pad, UserService
+	    {"hv1luiJrqQM", ReturnZero},               // scePadInit
+	    {"xk0AcarP3V4", PadOpen},                  // scePadOpen
+	    {"WFIiSfXGUq8", PadOpen},                  // scePadOpenExt
+	    {"u1GRHp+oWoY", PadOpen},                  // scePadGetHandle
+	    {"6ncge5+l5Qs", ReturnZero},               // scePadClose
+	    {"YndgXqQVV7c", PadReadState},             // scePadReadState
+	    {"q1cHNfGycLI", PadRead},                  // scePadRead
+	    {"RR4novUEENY", ReturnZero},               // scePadSetLightBar
+	    {"DscD1i9HX1w", ReturnZero},               // scePadResetLightBar
+	    {"yFVnOdGxvZY", ReturnZero},               // scePadSetVibration
+	    {"clVvL4ZDntw", ReturnZero},               // scePadSetMotionSensorState
+	    {"rIZnR6eSpvk", ReturnZero},               // scePadResetOrientation
+	    {"2JgFB2n9oUM", ReturnZero},               // scePadSetTriggerEffect
+	    {"j3YMu1MVNNo", ReturnZero},               // sceUserServiceInitialize
+	    {"az-0R6eviZ0", ReturnZero},               // sceUserServiceInitialize2
+	    {"CdWp0oHWGr0", UserServiceGetInitialUser},     // sceUserServiceGetInitialUser
+	    {"eNb53LQJmIM", UserServiceGetInitialUser},     // sceUserServiceGetForegroundUser
+	    {"fPhymKNvK-A", UserServiceGetLoginUserIdList}, // sceUserServiceGetLoginUserIdList
+	    {"1xxcMiGu2fo", UserServiceGetUserName},        // sceUserServiceGetUserName
 	    // memory
 	    {"pO96TwzOm5E", GetDirectMemorySize},      // sceKernelGetDirectMemorySize
 	    {"rTXw65xmLIA", AllocateDirectMemory},     // sceKernelAllocateDirectMemory
@@ -1205,6 +1551,16 @@ void Reset(const Context& ctx) {
 	g_pending = {};
 	g_next_fd = 3;
 
+	g_equeues.clear();
+	g_flip_count     = 0;
+	g_vblank_count   = 0;
+	g_current_buffer = -1;
+	g_frame_pending  = false;
+	g_pad            = {};
+	for (auto& v: g_video) {
+		v = {};
+	}
+
 	g_threads.clear();
 	g_threads.emplace_back();
 	g_threads[0].handle    = kSelfAddr;
@@ -1244,6 +1600,19 @@ void Reset(const Context& ctx) {
 	kyty_cpu_map(kCode, 0x1000, KYTY_CPU_PROT_READ | KYTY_CPU_PROT_EXEC);
 	kyty_cpu_write(kCallVoidAndReturn0, kTrampoline, sizeof(kTrampoline));
 	kyty_cpu_write(kCallInitReturnHandle, kInitTrampoline, sizeof(kInitTrampoline));
+}
+
+bool TakeFrame(Frame* out) {
+	if (!g_frame_pending) {
+		return false;
+	}
+	g_frame_pending = false;
+	*out            = g_frame;
+	return true;
+}
+
+void SetPad(const PadState& state) {
+	g_pad = state;
 }
 
 bool EnsureRunnable() {
