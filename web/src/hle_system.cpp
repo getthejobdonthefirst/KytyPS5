@@ -1674,6 +1674,286 @@ HLE(HttpWaitRequest) { // (handle, events*, max, timeout): nothing completes
 	}
 	return Ret(r, 0);
 }
+// sceHttpUriParse, UriEscape and UriBuild (src/libs/libHttp.cpp). SceHttpUriElement, 80 bytes:
+// {int32 opaque, char* scheme, username, password, hostname, path, query, fragment, uint16 port,
+// reserved[10]}; a parsed URI's strings go to the caller's pool, in that order.
+
+constexpr uint32_t kHttpErrInvalidUrl = 0x80433060u;
+constexpr size_t   kUriMax            = 64 * 1024; // the longest URI or part read from the guest
+
+bool UriAlpha(char c) {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+bool UriDigit(char c) {
+	return c >= '0' && c <= '9';
+}
+bool UriSchemeChar(char c, bool first) {
+	return first ? UriAlpha(c) : UriAlpha(c) || UriDigit(c) || c == '+' || c == '-' || c == '.';
+}
+
+struct UriElement {
+	int32_t                    opaque = 0;
+	std::optional<std::string> scheme, username, password, hostname, path, query, fragment;
+	uint16_t                   port = 0;
+};
+
+// Writes `e` to the guest at `out`, its strings (an empty query if it has none) to `pool`.
+void WriteUriElement(uint64_t out, uint64_t pool, const UriElement& e) {
+	uint8_t element[80] = {};
+	std::memcpy(element, &e.opaque, 4);
+	std::memcpy(element + 64, &e.port, 2);
+	if (pool != 0) {
+		std::string    bytes;
+		const std::string empty;
+		const std::optional<std::string>* parts[7] = {&e.scheme, &e.username, &e.password, &e.hostname,
+		                                              &e.path,   &e.query,    &e.fragment};
+		for (int i = 0; i < 7; i++) {
+			const std::string* part = parts[i]->has_value() ? &**parts[i] : (i == 5 ? &empty : nullptr);
+			if (part != nullptr) {
+				const uint64_t at = pool + bytes.size();
+				std::memcpy(element + 8 + 8 * i, &at, 8);
+				bytes += *part;
+				bytes += '\0';
+			}
+		}
+		WriteBytes(pool, bytes.data(), bytes.size());
+	}
+	WriteBytes(out, element, sizeof(element));
+}
+
+// (SceHttpUriElement* out, const char* url, void* pool, size_t* require, size_t prepare)
+HLE(HttpUriParse) {
+	const uint64_t out = a[0], pool = a[2], require = a[3], prepare = a[4];
+	if (a[1] == 0) {
+		return Ret(r, kHttpErrInvalidUrl);
+	}
+	if (out == 0 && pool == 0 && require == 0) {
+		return Ret(r, kHttpErrInvalidValue);
+	}
+	const std::string url = ReadString(a[1], kUriMax);
+	UriElement        e;
+	if (url.empty()) { // an opaque URI with empty scheme, hostname, path and query
+		constexpr uint64_t kNeeded = 4;
+		e.opaque = 1;
+		if (require != 0) {
+			Write64(require, kNeeded);
+		}
+		if (out != 0) {
+			WriteUriElement(out, 0, e);
+		}
+		if (out != 0 && pool != 0) {
+			if (prepare != 0 && prepare < kNeeded) {
+				return Ret(r, kHttpErrOutOfMemory);
+			}
+			e.scheme = e.hostname = e.path = e.query = std::string();
+			WriteUriElement(out, pool, e);
+		}
+		return Ret(r, 0);
+	}
+	size_t i = 0;
+	if (!UriSchemeChar(url[0], true)) {
+		return Ret(r, kHttpErrInvalidUrl);
+	}
+	while (i < url.size() && url[i] != ':') {
+		if (!UriSchemeChar(url[i], false)) {
+			return Ret(r, kHttpErrInvalidUrl);
+		}
+		i++;
+	}
+	if (i == url.size()) {
+		return Ret(r, kHttpErrInvalidUrl);
+	}
+	e.scheme = url.substr(0, i);
+	i++;
+	if (url.compare(i, 2, "//") == 0) {
+		i += 2;
+		const size_t authority     = i;
+		size_t       authority_end = authority;
+		while (authority_end < url.size() && url[authority_end] != '/' && url[authority_end] != '?' &&
+		       url[authority_end] != '#') {
+			authority_end++;
+		}
+		size_t host_begin = authority;
+		for (size_t p = authority; p < authority_end; p++) {
+			if (url[p] == '@') {
+				const size_t colon = url.find(':', authority);
+				if (colon < p) {
+					e.username = url.substr(authority, colon - authority);
+					e.password = url.substr(colon + 1, p - colon - 1);
+				} else {
+					e.username = url.substr(authority, p - authority);
+				}
+				host_begin = p + 1;
+			}
+		}
+		size_t host_end   = authority_end;
+		size_t port_begin = std::string::npos;
+		if (host_begin < authority_end && url[host_begin] == '[') { // an IPv6 address
+			const size_t close = url.find(']', host_begin);
+			if (close >= authority_end) {
+				return Ret(r, kHttpErrInvalidUrl);
+			}
+			host_end = close + 1;
+			if (host_end < authority_end && url[host_end] == ':') {
+				port_begin = host_end + 1;
+			}
+		} else {
+			for (size_t p = host_begin; p < authority_end; p++) {
+				if (url[p] == ':') {
+					host_end   = p;
+					port_begin = p + 1;
+					break;
+				}
+			}
+		}
+		if (host_begin < host_end) {
+			e.hostname = url.substr(host_begin, host_end - host_begin);
+		}
+		if (port_begin != std::string::npos) {
+			if (port_begin == authority_end) {
+				return Ret(r, kHttpErrInvalidUrl);
+			}
+			uint32_t port = 0;
+			for (size_t p = port_begin; p < authority_end; p++) {
+				if (!UriDigit(url[p])) {
+					return Ret(r, kHttpErrInvalidUrl);
+				}
+				port = port * 10u + static_cast<uint32_t>(url[p] - '0');
+				if (port > 65535u) {
+					return Ret(r, kHttpErrInvalidUrl);
+				}
+			}
+			e.port = static_cast<uint16_t>(port);
+		}
+		i = authority_end;
+	} else {
+		e.opaque = 1;
+	}
+	const size_t path_begin = i;
+	while (i < url.size() && url[i] != '?' && url[i] != '#') {
+		i++;
+	}
+	if (i > path_begin) {
+		e.path = url.substr(path_begin, i - path_begin);
+	}
+	if (i < url.size() && url[i] == '?') { // the query and the fragment keep their '?' and '#'
+		const size_t query_begin = i++;
+		while (i < url.size() && url[i] != '#') {
+			i++;
+		}
+		e.query = url.substr(query_begin, i - query_begin);
+	}
+	if (i < url.size() && url[i] == '#') {
+		e.fragment = url.substr(i);
+	}
+	uint64_t needed = e.query.has_value() ? 0 : 1;
+	for (const auto* part: {&e.scheme, &e.username, &e.password, &e.hostname, &e.path, &e.query, &e.fragment}) {
+		needed += part->has_value() ? (*part)->size() + 1 : 0;
+	}
+	if (require != 0) {
+		Write64(require, needed);
+	}
+	if (out != 0) {
+		WriteUriElement(out, 0, e);
+	}
+	if (out != 0 && pool != 0) {
+		if (prepare != 0 && prepare < needed) {
+			return Ret(r, kHttpErrOutOfMemory);
+		}
+		WriteUriElement(out, pool, e);
+	}
+	return Ret(r, 0);
+}
+
+HLE(HttpUriEscape) { // (char* out, size_t* require, size_t prepare, const char* in)
+	if (a[3] == 0) {
+		return Ret(r, kHttpErrInvalidValue);
+	}
+	const std::string in = ReadString(a[3], kUriMax);
+	std::string       escaped;
+	for (const char c: in) {
+		if (UriAlpha(c) || UriDigit(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+			escaped += c;
+		} else {
+			const auto u = static_cast<uint8_t>(c);
+			escaped += '%';
+			escaped += "0123456789ABCDEF"[u >> 4u];
+			escaped += "0123456789ABCDEF"[u & 0x0fu];
+		}
+	}
+	const uint64_t needed = escaped.size() + 1;
+	if (a[1] != 0) {
+		Write64(a[1], needed);
+	}
+	if (a[0] == 0) {
+		return Ret(r, 0);
+	}
+	if (a[2] < needed) {
+		return Ret(r, kHttpErrOutOfMemory);
+	}
+	WriteBytes(a[0], escaped.c_str(), needed);
+	return Ret(r, 0);
+}
+
+// (char* out, size_t* require, size_t prepare, const SceHttpUriElement* element, uint32 option):
+// option picks the parts (scheme 1, hostname 2, port 4, path 8, username 0x10, password 0x20,
+// query 0x40, fragment 0x80); none picks them all.
+HLE(HttpUriBuild) {
+	if (a[3] == 0 || (a[0] == 0 && a[1] == 0)) {
+		return Ret(r, kHttpErrInvalidValue);
+	}
+	const auto part = [&](int i) -> std::optional<std::string> {
+		const uint64_t p = Read64(a[3] + 8 + 8 * static_cast<uint64_t>(i));
+		return p != 0 ? std::optional<std::string>(ReadString(p, kUriMax)) : std::nullopt;
+	};
+	const bool opaque = Read32(a[3]) != 0;
+	const auto scheme = part(0), username = part(1), password = part(2), hostname = part(3), path = part(4),
+	           query = part(5), fragment = part(6);
+	const auto     port  = static_cast<uint16_t>(Read32(a[3] + 64));
+	const uint32_t option = static_cast<uint32_t>(a[4]);
+	const uint32_t parts  = (option & 0xff) == 0 ? 0xff : option;
+	const bool hierarchical  = !opaque && hostname.has_value();
+	const bool with_hostname = (parts & 0x02) != 0 && hierarchical;
+	const bool with_username = (parts & 0x10) != 0 && username.has_value();
+	const bool with_password = (parts & 0x20) != 0 && password.has_value();
+	std::string uri;
+	if ((parts & 0x01) != 0) {
+		if (scheme) {
+			uri += *scheme + ":";
+		}
+		if (hierarchical) { // even without a hostname
+			uri += "//";
+		}
+	}
+	if (with_username) {
+		uri += *username;
+	}
+	if (with_password) {
+		uri += (with_username ? ":" : "") + *password;
+	}
+	if (with_hostname) {
+		uri += (with_username || with_password ? "@" : "") + *hostname;
+	}
+	if ((parts & 0x04) != 0 && hierarchical && port != 0) {
+		uri += (with_hostname ? ":" : "") + std::to_string(port);
+	}
+	for (const auto& [bit, value]: {std::pair {0x08u, &path}, {0x40u, &query}, {0x80u, &fragment}}) {
+		if ((parts & bit) != 0 && value->has_value()) {
+			uri += **value;
+		}
+	}
+	const uint64_t needed = uri.size() + 1;
+	if (a[1] != 0) {
+		Write64(a[1], needed);
+	}
+	if (a[0] != 0) {
+		if (a[2] != 0 && a[2] < needed) {
+			return Ret(r, kHttpErrOutOfMemory);
+		}
+		WriteBytes(a[0], uri.c_str(), needed);
+	}
+	return Ret(r, 0);
+}
 HLE(Http2Init) { // (memid, ssl_ctx_id, pool_size, max_requests)
 	return Ret(r, HttpNew(HttpKind::Context));
 }
@@ -3163,6 +3443,9 @@ const HandlerTable& SystemTable() {
 	    {"zXqcE0fizz0", HttpOnContext},
 	    {"JBN6N-EY+3M", HttpsGetSslError},
 	    {"0onIrKx9NIE", HttpGetLastErrno},
+	    {"IWalAn-guFs", HttpUriParse},
+	    {"YuOW3dDAKYc", HttpUriEscape},
+	    {"5LZA+KPISVA", HttpUriBuild},
 	    // Http2
 	    {"3JCe3lCbQ8A", Http2Init},
 	    {"YiBUtz-pGkc", HttpDelete<HttpKind::Context>},

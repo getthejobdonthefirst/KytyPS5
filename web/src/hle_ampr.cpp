@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -446,16 +447,6 @@ std::unordered_map<uint32_t, bool> g_submissions; // id -> complete
 uint32_t                           g_next_submission = 1;
 size_t                             g_queued = 0; // submissions not finished yet
 
-struct BackgroundRead {
-	uint32_t    id = 0;
-	std::string path;
-	uint64_t    offset = 0, length = 0, dest = 0;
-	Engine*     engine = nullptr;
-	bool        taken  = false;
-};
-std::vector<BackgroundRead> g_reads;
-uint32_t g_next_read = 1; // not reset, so a read of an earlier run is recognised as stale
-
 bool WaitSatisfied(const WaitCmd& w) {
 	const uint64_t value = w.counter ? g_counters[w.source & 0xff] : Read64(w.source);
 	const uint64_t sign  = uint64_t {1} << (w.counter ? 31 : 63);
@@ -469,6 +460,8 @@ bool WaitSatisfied(const WaitCmd& w) {
 		default: return (value ^ sign) < (w.value ^ sign);
 	}
 }
+
+void PumpAll();
 
 // Runs a read: from the browser's file system at once, from a lazy file one chunk at a time
 // through JavaScript (false: the engine waits for it).
@@ -512,15 +505,21 @@ bool ExecuteRead(Engine& e, Submission& s, const ReadCmd& c, uint64_t* result) {
 	if (s.eof || s.done >= readable) {
 		return true;
 	}
-	BackgroundRead rd;
-	rd.id     = g_next_read++;
-	rd.path   = f.host;
-	rd.offset = c.offset + s.done;
-	rd.length = std::min(kReadChunk, readable - s.done);
-	rd.dest   = c.dest + s.done;
-	rd.engine = &e;
-	g_reads.push_back(rd);
-	e.reading = &s;
+	const uint64_t length = std::min(kReadChunk, readable - s.done);
+	e.reading             = &s;
+	StartBackgroundRead(f.host, c.offset + s.done, length, c.dest + s.done, [engine = &e, length](uint64_t n, int error) {
+		if (Submission* sub = engine->reading; sub != nullptr) {
+			if (error == EIO) {
+				sub->error = kErrIo;
+			} else if (error == EFAULT) {
+				sub->error = kErrFault;
+			}
+			sub->done += n;
+			sub->eof = sub->eof || n < length;
+		}
+		engine->reading = nullptr;
+		PumpAll();
+	});
 	return false;
 }
 
@@ -1485,47 +1484,10 @@ void ResetAmpr() {
 	g_submissions.clear();
 	g_next_submission = 1;
 	g_queued          = 0;
-	g_reads.clear();
 }
 
 void PumpBackground() {
 	PumpAll();
-}
-
-bool TakeBackgroundRead(uint32_t* id, std::string* path, uint64_t* offset, uint64_t* length) {
-	for (auto& rd: g_reads) {
-		if (!rd.taken) {
-			rd.taken = true;
-			*id      = rd.id;
-			*path    = rd.path;
-			*offset  = rd.offset;
-			*length  = rd.length;
-			return true;
-		}
-	}
-	return false;
-}
-
-bool CompleteBackgroundRead(uint32_t id, const uint8_t* data, uint64_t size, bool ok) {
-	auto it = std::find_if(g_reads.begin(), g_reads.end(), [&](const BackgroundRead& rd) { return rd.id == id; });
-	if (it == g_reads.end()) {
-		return false;
-	}
-	const BackgroundRead rd = *it;
-	g_reads.erase(it);
-	const uint64_t n = ok ? std::min(size, rd.length) : 0;
-	if (Submission* s = rd.engine->reading; s != nullptr) {
-		if (!ok) {
-			s->error = kErrIo;
-		} else if (n != 0 && !WriteBytes(rd.dest, data, n)) {
-			s->error = kErrFault;
-		}
-		s->done += n;
-		s->eof = s->eof || n < rd.length;
-	}
-	rd.engine->reading = nullptr;
-	PumpAll();
-	return true;
 }
 
 } // namespace WebHle

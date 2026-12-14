@@ -228,6 +228,94 @@ static void OnNpState(int user, int state, void* arg) {
 	g_np_arg   = (u64)arg;
 }
 
+// --- Http URIs (sceHttpUriParse, UriEscape, UriBuild) ---
+
+struct UriElement {
+	int   opaque, padding;
+	char* scheme;
+	char* username;
+	char* password;
+	char* hostname;
+	char* path;
+	char* query;
+	char* fragment;
+	u16   port;
+	u8    reserved[10];
+};
+typedef char UriElementIs80Bytes[sizeof(struct UriElement) == 80 ? 1 : -1];
+#define URI_PARSE  "IWalAn-guFs"
+#define URI_ESCAPE "YuOW3dDAKYc"
+#define URI_BUILD  "5LZA+KPISVA"
+#define HTTP_INVALID_VALUE 0x804311fe
+#define HTTP_OUT_OF_MEMORY 0x80431022
+#define HTTP_INVALID_URL   0x80433060
+
+static int Is(const char* s, const char* want) {
+	return s != 0 && StrEq(s, want);
+}
+
+static void TestUris(void) {
+	static char             pool[128], out[128], opaque_pool[64];
+	static struct UriElement e, opaque;
+	const char*              url = "https://user:pw@example.com:8443/a/b?x=1&y=2#frag";
+	u64                      need = 0;
+	EXPECT_INT("UriParse for the size", C5(URI_PARSE, 0, url, 0, &need, 0), 0);
+	EXPECT_EQ("size of the parts", need, 46);
+	memset(&e, 0xee, sizeof(e));
+	EXPECT_INT("UriParse, pool too small", C5(URI_PARSE, &e, url, pool, &need, 45), HTTP_OUT_OF_MEMORY);
+	EXPECT("element cleared", e.scheme == 0 && e.port == 8443 && e.opaque == 0);
+	EXPECT_INT("UriParse", C5(URI_PARSE, &e, url, pool, &need, 46), 0);
+	EXPECT("scheme first in the pool", e.scheme == pool && Is(e.scheme, "https"));
+	EXPECT("user and password", Is(e.username, "user") && Is(e.password, "pw"));
+	EXPECT("host and port", Is(e.hostname, "example.com") && e.port == 8443 && e.opaque == 0);
+	EXPECT("path, query, fragment", Is(e.path, "/a/b") && Is(e.query, "?x=1&y=2") && Is(e.fragment, "#frag"));
+	EXPECT_INT("UriParse, no URL", C5(URI_PARSE, &e, 0, pool, &need, 0), HTTP_INVALID_URL);
+	EXPECT_INT("UriParse, nowhere to put it", C5(URI_PARSE, 0, url, 0, 0, 0), HTTP_INVALID_VALUE);
+	EXPECT_INT("UriParse, digit first", C5(URI_PARSE, 0, "1http://x", 0, &need, 0), HTTP_INVALID_URL);
+	EXPECT_INT("UriParse, no colon", C5(URI_PARSE, 0, "http//x", 0, &need, 0), HTTP_INVALID_URL);
+	EXPECT_INT("UriParse, empty port", C5(URI_PARSE, 0, "http://host:", 0, &need, 0), HTTP_INVALID_URL);
+	EXPECT_INT("UriParse, port 99999", C5(URI_PARSE, 0, "http://host:99999/", 0, &need, 0), HTTP_INVALID_URL);
+	EXPECT_INT("UriParse, open bracket", C5(URI_PARSE, 0, "http://[::1", 0, &need, 0), HTTP_INVALID_URL);
+	static struct UriElement v6;
+	EXPECT_INT("UriParse, IPv6", C5(URI_PARSE, &v6, "http://[::1]:8080/", out, &need, 0), 0);
+	EXPECT("IPv6 host", Is(v6.hostname, "[::1]") && v6.port == 8080 && Is(v6.path, "/") && Is(v6.query, ""));
+	EXPECT_INT("UriParse, opaque", C5(URI_PARSE, &opaque, "mailto:someone@example.com", opaque_pool, &need, 0), 0);
+	EXPECT("opaque URI", opaque.opaque == 1 && Is(opaque.scheme, "mailto") && opaque.hostname == 0 &&
+	                         Is(opaque.path, "someone@example.com") && Is(opaque.query, "") && need == 28);
+	static struct UriElement empty;
+	static char              empty_pool[8];
+	EXPECT_INT("UriParse, empty", C5(URI_PARSE, &empty, "", empty_pool, &need, 0), 0);
+	EXPECT("empty URI", need == 4 && empty.opaque == 1 && empty.scheme == empty_pool && Is(empty.hostname, "") &&
+	                        Is(empty.path, "") && Is(empty.query, "") && empty.username == 0 && empty.fragment == 0);
+
+	EXPECT_INT("UriEscape for the size", C4(URI_ESCAPE, 0, &need, 0, "a b/c~\xc3\xa9"), 0);
+	EXPECT_EQ("escaped size", need, 17);
+	EXPECT_INT("UriEscape, too small", C4(URI_ESCAPE, out, &need, 16, "a b/c~\xc3\xa9"), HTTP_OUT_OF_MEMORY);
+	EXPECT_INT("UriEscape", C4(URI_ESCAPE, out, &need, 17, "a b/c~\xc3\xa9"), 0);
+	EXPECT("escaped", StrEq(out, "a%20b%2Fc~%C3%A9"));
+	EXPECT_INT("UriEscape, nothing", C4(URI_ESCAPE, out, &need, 17, 0), HTTP_INVALID_VALUE);
+
+	EXPECT_INT("UriBuild", C5(URI_BUILD, out, &need, 0, &e, 0), 0);
+	EXPECT("the URI again", StrEq(out, url) && need == 50);
+	EXPECT_INT("UriBuild, too small", C5(URI_BUILD, out, &need, 49, &e, 0), HTTP_OUT_OF_MEMORY);
+	EXPECT_INT("UriBuild, size only", C5(URI_BUILD, 0, &need, 0, &e, 0x07), 0);
+	EXPECT_EQ("scheme, host and port size", need, 25);
+	C5(URI_BUILD, out, 0, 0, &e, 0x07);
+	EXPECT("scheme, host and port", StrEq(out, "https://example.com:8443"));
+	C5(URI_BUILD, out, 0, 0, &e, 0x48);
+	EXPECT("path and query", StrEq(out, "/a/b?x=1&y=2"));
+	C5(URI_BUILD, out, 0, 0, &e, 0x01);
+	EXPECT("scheme with the authority mark", StrEq(out, "https://"));
+	C5(URI_BUILD, out, 0, 0, &e, 0x04);
+	EXPECT("port alone", StrEq(out, "8443"));
+	C5(URI_BUILD, out, 0, 0, &e, 0x22);
+	EXPECT("password and host", StrEq(out, "pw@example.com"));
+	C5(URI_BUILD, out, 0, 0, &opaque, 0);
+	EXPECT("opaque again", StrEq(out, "mailto:someone@example.com"));
+	EXPECT_INT("UriBuild, no element", C5(URI_BUILD, out, &need, 0, 0, 0), HTTP_INVALID_VALUE);
+	EXPECT_INT("UriBuild, nowhere to put it", C5(URI_BUILD, 0, 0, 0, &e, 0), HTTP_INVALID_VALUE);
+}
+
 static void TestNetwork(void) {
 	int state = -1, cid = -1;
 	EXPECT_INT("NetCtlGetState", C1("uBPlr0lbuiI", &state), 0);
@@ -285,6 +373,7 @@ static void TestNetwork(void) {
 	EXPECT_INT("HttpDeleteRequest", C1("qe7oZ+v4PWA", hreq), 0);
 	EXPECT_INT("HttpDeleteRequest twice", C1("qe7oZ+v4PWA", hreq), 0x80431100);
 	EXPECT_INT("HttpTerm", C1("Ik-KpLTlf7Q", ctx), 0);
+	TestUris();
 }
 
 // --- Save data ---

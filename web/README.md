@@ -242,17 +242,19 @@ exit handler in `rsi`.
 
 ### libkernel in the browser
 
-`src/hle_kernel.cpp` implements every libkernel function KytyPS5 has, about 360 counting the
-POSIX ones, except asynchronous I/O (`sceKernelAio*`), the AMPR file functions (`sceKernelApr*`)
-and PRT command writers. They follow KytyPS5's versions in `src/libs/libKernel.cpp` and
+`src/hle_kernel.cpp` implements every libkernel function KytyPS5 has, about 370 counting the
+POSIX ones; the AMPR file functions (`sceKernelApr*`) are in `src/hle_ampr.cpp`. They follow
+KytyPS5's versions in `src/libs/libKernel.cpp` and
 `src/kernel/` but read and write guest memory through `kyty_cpu_read`/`kyty_cpu_write`. They cover
 time and time zones, `__error`, `__tls_get_addr`, the procparam, `getargc`/`getargv`, `exit`,
 threads (below), memory (below), modules, timer and user events, and files on the in-browser file
 system, with `/app0` as the game folder (read-only, as on the console) and other mount points
 under `/ps5`: open, read, write, `pread`/`pwrite`, `preadv`/`writev`/`pwritev`, seek, stat,
-truncate, `fsync`, rename, unlink, `mkdir`/`rmdir`, and directory listings (`getdents`,
-`getdirentries` and `read` on a directory, in FreeBSD's dirent format). Writes to stdout and
-stderr show up in `run.html`'s log. There is no network: `socket` fails with `ENETDOWN`.
+truncate, `fsync`, rename, unlink, `mkdir`/`rmdir`, directory listings (`getdents`,
+`getdirentries` and `read` on a directory, in FreeBSD's dirent format) and asynchronous requests
+(`sceKernelAio*`, with KytyPS5's ids, states and errors; a read from the game folder goes to the
+page in the background while the program runs on, where KytyPS5 reads before the submit returns).
+Writes to stdout and stderr show up in `run.html`'s log. There is no network: `socket` fails with `ENETDOWN`.
 
 **Memory** follows `src/kernel/memory.cpp`: every mapping is recorded with its range, protection,
 kind (reserved, flexible, direct, pooled, stack) and name, so `sceKernelVirtualQuery`,
@@ -384,13 +386,15 @@ calls `pthread_once` twice and calls `__error`; `tests/hle_test.mjs` checks the 
 the file in memory and once read on demand.
 
 `guest/kernel_test.c` is a C program that looks up libkernel functions by NID at run time (through
-a sixth HLE call, `resolve`) and checks 139 results: thread attributes and user stacks,
+a sixth HLE call, `resolve`) and checks 207 results: thread attributes and user stacks,
 per-thread keys, mutexes, conditions, rwlocks, semaphores, `SyncOnAddress`, `_umtx_op`, timer
-events, time zones, `mmap`, `argc`/`argv` and file and directory calls. `tests/kernel_test.mjs`
+events, time zones, `mmap`, `argc`/`argv`, file and directory calls, and `sceKernelAio` reads
+(some in the background) and writes. `tests/kernel_test.mjs`
 runs it with the translator and the interpreter and names any function it reaches that isn't
-implemented. `guest/system_test.c` does the same for the other system libraries (162 checks:
+implemented. `guest/system_test.c` does the same for the other system libraries (203 checks:
 the services, PlayGo, Sysmodule, Rtc, NetCtl and NpManager callbacks into the program, sockets,
-Http, save data with files, parameters, search and memory, and the dialogs);
+Http and its URI parsing, escaping and building, save data with files, parameters, search and
+memory, and the dialogs);
 `tests/kernel_test.mjs system_test.elf` runs it. `guest/ampr_test.c` (146 checks) reads files
 through APR command buffers, from the file system and from a lazy file in several background
 pieces, and checks waits, counters, AMPR events, AMM mappings and thread-exit destructors.
@@ -623,8 +627,8 @@ pipeline (`tests/draw_test.mjs` checks this).
 ## Status
 
 What runs in the browser today: loading decrypted PS5 executables and the game's own modules,
-linking (including modules loaded at run time), TLS, about 1,310 system functions (all of
-KytyPS5's libkernel and POSIX ones except `sceKernelAio*`, VideoOut and VideoOutVrrStatus, AGC
+linking (including modules loaded at run time), TLS, about 1,330 system functions (all of
+KytyPS5's libkernel and POSIX ones, VideoOut and VideoOutVrrStatus, AGC
 and its command builders, Pad, Mouse and Keyboard, AudioOut, AudioOut2,
 Ajm, Ampr, Json2, and the services, PlayGo, Rtc, offline network and PSN, save data and dialog
 libraries), threads

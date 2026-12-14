@@ -200,9 +200,22 @@ static Fn K(const char* nid) {
 #define MMAP               "BPE9s9vQQXo"
 #define INET_PTON          "4n51s0zEf0c"
 #define INET_NTOP          "5jRCs2axtr4"
+#define AIO_INIT_IMPL      "vYU8P9Td2Zo"
+#define AIO_INIT_PARAM     "nu4a0-arQis"
+#define AIO_SUBMIT_READ    "HgX7+AORI58"
+#define AIO_SUBMIT_WRITE   "XQ8C8y+de+E"
+#define AIO_POLL           "2pOuoWoCxdk"
+#define AIO_POLL_N         "o7O4z3jwKzo"
+#define AIO_WAIT           "KOF-oJbQVvc"
+#define AIO_WAIT_N         "lgK+oIWkJyA"
+#define AIO_DELETE         "5TgME6AYty4"
+#define AIO_DELETE_N       "Ft3EtsZzAoY"
 
 // SCE kernel errors (0x80020000 | FreeBSD errno).
+#define K_ESRCH     0x80020003
 #define K_ENOENT    0x80020002
+#define K_EBADF     0x80020009
+#define K_EFAULT    0x8002000E
 #define K_EDEADLK   0x8002000B
 #define K_EBUSY     0x80020010
 #define K_EINVAL    0x80020016
@@ -596,6 +609,163 @@ static void TestFiles(void) {
 	EXPECT_INT("Unlink in /app0", C1(UNLINK, "/app0/eboot.bin"), K_EROFS);
 }
 
+// --- Asynchronous file requests (sceKernelAio*) ---
+//
+// tests/kernel_test.mjs gives the program /app0/mem.bin (in the file system) and /app0/lazy.bin
+// (read on demand, (5 << 20) + 4321 bytes), byte i of either being Content(i). A background read
+// from lazy.bin gets its data only between two of the runner's slices.
+
+struct AioResult {
+	i64 value;
+	u32 state;
+	u32 padding;
+};
+struct AioRequest {
+	i64               offset;
+	u64               nbyte;
+	void*             buf;
+	struct AioResult* result;
+	int               fd;
+	int               padding;
+};
+#define AIO_SUBMITTED  1
+#define AIO_PROCESSING 2
+#define AIO_COMPLETED  3
+#define AIO_ABORTED    4
+#define AIO_NOTIFIED   0x10000
+#define LAZY_SIZE      ((5ull << 20) + 4321)
+
+static u8 Content(u64 at) {
+	return (u8)(at * 131 + at / 256);
+}
+static int ContentMatches(const u8* p, u64 offset, u64 n) {
+	for (u64 i = 0; i < n; i++) {
+		if (p[i] != Content(offset + i)) return 0;
+	}
+	return 1;
+}
+// Ends the runner's slice, so the calls right after this see background reads in progress.
+static void NewSlice(void) {
+	Flush();
+}
+
+static u8 g_aio[3][0x11000];
+
+static void TestAio(void) {
+	EXPECT_INT("AioInitializeImpl", C2(AIO_INIT_IMPL, 0, 0), 0);
+	C1(AIO_INIT_PARAM, 0);
+	const int mem  = (int)C3(OPEN, "/app0/mem.bin", 0, 0);
+	const int lazy = (int)C3(OPEN, "/app0/lazy.bin", 0, 0);
+	EXPECT("open the game files", mem >= 0 && lazy >= 0);
+
+	struct AioResult  res[3];
+	struct AioRequest req[3] = {
+	    {1000, 4096, g_aio[0], &res[0], mem, 0},
+	    {(5 << 20) + 4000, 1000, g_aio[1], &res[1], lazy, 0}, // 321 bytes to the end
+	    {3 << 20, 0x11000, g_aio[2], &res[2], lazy, 0},       // two background reads
+	};
+	memset(res, 0xee, sizeof(res));
+	int id = -1, state = -1, ret = -1;
+	NewSlice();
+	EXPECT_INT("submit reads", C4(AIO_SUBMIT_READ, req, 3, 0, &id), 0);
+	EXPECT("an id", id >= 1 && id < 512);
+	EXPECT("file system read done", res[0].value == 4096 && res[0].state == AIO_COMPLETED &&
+	                                    ContentMatches(g_aio[0], 1000, 4096));
+	EXPECT("lazy reads submitted", res[1].state == AIO_SUBMITTED && res[2].state == AIO_SUBMITTED);
+	EXPECT_INT("poll", C2(AIO_POLL, id, &state), 0);
+	EXPECT_INT("processing", state, AIO_PROCESSING);
+	EXPECT_INT("delete while processing", C2(AIO_DELETE, id, &ret), 0);
+	EXPECT_INT("busy", ret, K_EBUSY);
+	u32 usec = 0;
+	EXPECT_INT("wait, no time", C3(AIO_WAIT, id, &state, &usec), K_ETIMEDOUT);
+	EXPECT_INT("still processing", state, AIO_PROCESSING);
+	usec = 30u * 1000 * 1000;
+	EXPECT_INT("wait", C3(AIO_WAIT, id, &state, &usec), 0);
+	EXPECT_INT("completed", state, AIO_COMPLETED);
+	EXPECT("time left", usec > 0 && usec <= 30u * 1000 * 1000);
+	EXPECT("read to the end", res[1].value == 321 && res[1].state == AIO_COMPLETED &&
+	                              ContentMatches(g_aio[1], (5 << 20) + 4000, 321));
+	EXPECT("read in two pieces", res[2].value == 0x11000 && res[2].state == AIO_COMPLETED &&
+	                                 ContentMatches(g_aio[2], 3 << 20, 0x11000));
+	EXPECT_INT("poll after the wait", C2(AIO_POLL, id, &state), 0);
+	EXPECT_INT("notified", state, AIO_NOTIFIED | AIO_COMPLETED);
+	EXPECT_INT("delete", C2(AIO_DELETE, id, &ret), 0);
+	EXPECT_INT("deleted", ret, 0);
+	EXPECT_INT("poll a deleted id", C2(AIO_POLL, id, &state), 0);
+	EXPECT_INT("no such request", state, K_ESRCH);
+	EXPECT_INT("delete again", C2(AIO_DELETE, id, &ret), 0);
+	EXPECT_INT("no such request to delete", ret, K_ESRCH);
+
+	// One finished and one in progress: OR returns at once, AND waits for both.
+	struct AioRequest one_lazy = {0, 100, g_aio[1], &res[1], lazy, 0};
+	struct AioRequest one_mem  = {0, 100, g_aio[0], &res[0], mem, 0};
+	int ids[2] = {-1, -1}, states[2] = {-1, -1};
+	NewSlice();
+	EXPECT_INT("submit a lazy read", C4(AIO_SUBMIT_READ, &one_lazy, 1, 0, &ids[0]), 0);
+	EXPECT_INT("submit a read", C4(AIO_SUBMIT_READ, &one_mem, 1, 0, &ids[1]), 0);
+	EXPECT("the next id", ids[1] == ids[0] + 1 || (ids[0] == 511 && ids[1] == 1));
+	EXPECT_INT("wait for either", C5(AIO_WAIT_N, ids, 2, states, 2, 0), 0);
+	EXPECT("one done", states[0] == AIO_PROCESSING && states[1] == AIO_COMPLETED);
+	EXPECT_INT("wait for both", C5(AIO_WAIT_N, ids, 2, states, 1, 0), 0);
+	EXPECT("both done", states[0] == AIO_COMPLETED && states[1] == (AIO_NOTIFIED | AIO_COMPLETED));
+	EXPECT("both read", res[0].value == 100 && res[1].value == 100 && ContentMatches(g_aio[1], 0, 100));
+	EXPECT_INT("poll both", C3(AIO_POLL_N, ids, 2, states), 0);
+	EXPECT("both notified", states[0] == (AIO_NOTIFIED | AIO_COMPLETED) && states[1] == (AIO_NOTIFIED | AIO_COMPLETED));
+	int rets[2] = {-1, -1};
+	EXPECT_INT("delete both", C3(AIO_DELETE_N, ids, 2, rets), 0);
+	EXPECT("both deleted", rets[0] == 0 && rets[1] == 0);
+
+	// Errors.
+	EXPECT_INT("submit 0", C4(AIO_SUBMIT_READ, req, 0, 0, &id), K_EINVAL);
+	EXPECT_INT("submit 129", C4(AIO_SUBMIT_READ, req, 129, 0, &id), K_EINVAL);
+	EXPECT_INT("submit, no requests", C4(AIO_SUBMIT_READ, 0, 1, 0, &id), K_EFAULT);
+	EXPECT_INT("submit, no id", C4(AIO_SUBMIT_READ, req, 1, 0, 0), K_EFAULT);
+	struct AioRequest no_result[2] = {{0, 10, g_aio[0], &res[0], mem, 0}, {0, 10, g_aio[0], 0, mem, 0}};
+	id = -1;
+	EXPECT_INT("a request without a result", C4(AIO_SUBMIT_READ, no_result, 2, 0, &id), K_EFAULT);
+	EXPECT("no id", id == -1 && res[0].value == 10);
+	struct AioRequest bad[2] = {{0, 10, g_aio[0], &res[0], 999, 0}, {-1, 10, g_aio[0], &res[1], mem, 0}};
+	EXPECT_INT("bad requests", C4(AIO_SUBMIT_READ, bad, 2, 0, &id), 0);
+	EXPECT("no such file", res[0].value == (i64)(int)K_EBADF && res[0].state == AIO_ABORTED);
+	EXPECT("negative offset", res[1].value == (i64)(int)K_EINVAL && res[1].state == AIO_ABORTED);
+	EXPECT_INT("still completed", (C2(AIO_POLL, id, &state), state), AIO_COMPLETED);
+	EXPECT_INT("delete it", (C2(AIO_DELETE, id, &ret), ret), 0);
+	EXPECT_INT("poll id 0", (C2(AIO_POLL, 0, &state), state), K_ESRCH);
+	EXPECT_INT("poll id 512", (C2(AIO_POLL, 512, &state), state), K_ESRCH);
+	EXPECT_INT("poll, no state", C2(AIO_POLL, 1, 0), K_EFAULT);
+	EXPECT_INT("poll 0 requests", C3(AIO_POLL_N, ids, 0, states), K_EINVAL);
+	EXPECT_INT("poll, no states", C3(AIO_POLL_N, ids, 2, 0), K_EFAULT);
+	EXPECT_INT("wait for 2, mode 0", C5(AIO_WAIT_N, ids, 2, states, 0, 0), K_EINVAL);
+	EXPECT_INT("wait 129", C5(AIO_WAIT_N, ids, 129, states, 1, 0), K_EINVAL);
+	EXPECT_INT("wait, no ids", C5(AIO_WAIT_N, 0, 1, states, 1, 0), K_EFAULT);
+	EXPECT_INT("delete id 0", (C2(AIO_DELETE, 0, &ret), ret), K_ESRCH);
+	EXPECT_INT("delete, no result", C2(AIO_DELETE, 1, 0), K_EFAULT);
+	EXPECT_INT("delete 0 requests", C3(AIO_DELETE_N, ids, 0, rets), K_EINVAL);
+	C1(CLOSE, mem);
+	C1(CLOSE, lazy);
+
+	// Writes.
+	EXPECT_INT("Mkdir", C2(MKDIR, "/download0/aio", 0777), 0);
+	const int fd = (int)C3(OPEN, "/download0/aio/w.bin", 0x602, 0666); // O_RDWR | O_CREAT | O_TRUNC
+	struct AioRequest writes[3] = {
+	    {5, 5, "world", &res[0], fd, 0},
+	    {0, 5, "hello", &res[1], fd, 0},
+	    {0, 5, "nope!", &res[2], 999, 0},
+	};
+	EXPECT_INT("submit writes", C4(AIO_SUBMIT_WRITE, writes, 3, 0, &id), 0);
+	EXPECT("written", res[0].value == 5 && res[0].state == AIO_COMPLETED && res[1].value == 5 &&
+	                      res[1].state == AIO_COMPLETED);
+	EXPECT("no such file to write", res[2].value == (i64)(int)K_EBADF && res[2].state == AIO_ABORTED);
+	EXPECT_INT("writes done", (C3(AIO_WAIT, id, &state, 0), state), AIO_COMPLETED);
+	char text[11] = {0};
+	C3(LSEEK, fd, 0, 0);
+	EXPECT_INT("read back", C3(READ, fd, text, 10), 10);
+	EXPECT("helloworld", StrEq(text, "helloworld"));
+	C1(CLOSE, fd);
+	EXPECT_INT("Unlink w.bin", C1(UNLINK, "/download0/aio/w.bin"), 0);
+	EXPECT_INT("Rmdir aio", C1(RMDIR, "/download0/aio"), 0);
+}
+
 static void RunAll(void) {
 	TestThreads();
 	TestCancelAndSignalto();
@@ -605,6 +775,7 @@ static void RunAll(void) {
 	TestTimers();
 	TestMisc();
 	TestFiles();
+	TestAio();
 	PutDec((u64)g_checks);
 	Put(" checks, ");
 	PutDec((u64)g_failed);

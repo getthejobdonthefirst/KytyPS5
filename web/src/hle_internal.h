@@ -9,6 +9,7 @@
 #include "guest_cpu.h"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <unordered_map>
 
@@ -113,6 +114,12 @@ uint64_t AmmUnmap(uint64_t va, uint64_t size);
 uint64_t AllocateDirect(uint64_t search_start, uint64_t search_end, uint64_t len, uint64_t align,
                         int type, uint64_t out);
 
+// Reads `length` bytes at `offset` of the lazy file `path` into guest memory at `dest` in the
+// background: JavaScript takes the read with TakeBackgroundRead (hle_kernel.h) while the guest runs
+// on. Then `done` gets the bytes read (fewer at the end of the file) and 0, EIO if JavaScript
+// couldn't read the file, or EFAULT if `dest` isn't writable.
+void StartBackgroundRead(const std::string& path, uint64_t offset, uint64_t length, uint64_t dest,
+                         std::function<void(uint64_t read, int error)> done);
 // Puts the current thread to sleep until `elapsed_us` (ElapsedUs time); the handler then
 // returns Action::Yield with its result.
 void SleepUntilUs(uint64_t elapsed_us);

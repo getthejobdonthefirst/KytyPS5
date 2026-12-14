@@ -18,6 +18,7 @@
 #include <ctime>
 #include <fcntl.h>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <optional>
 #include <sys/stat.h>
@@ -90,6 +91,17 @@ struct PendingIo {
 	uint64_t offset = 0, length = 0, buffer = 0;
 };
 PendingIo g_pending;
+// Reads from lazy files that don't hold up a guest call (Ampr command buffers, sceKernelAio):
+// JavaScript takes each one (TakeBackgroundRead) and hands the data back by id.
+struct BackgroundRead {
+	uint32_t    id = 0;
+	std::string path;
+	uint64_t    offset = 0, length = 0, dest = 0;
+	std::function<void(uint64_t, int)> done;
+	bool        taken = false;
+};
+std::vector<BackgroundRead> g_reads;
+uint32_t                    g_next_read = 1; // not reset, so a read of an earlier run is seen as stale
 
 bool IsLazyDir(const std::string& path) {
 	const std::string prefix = path.back() == '/' ? path : path + "/";
@@ -4020,6 +4032,302 @@ Action PosixPread(const uint64_t* a, uint64_t* r) {
 	return ReadImpl(a[0], a[1], a[2], true, a[3], true, r);
 }
 
+// --- Asynchronous file requests (sceKernelAio*, src/libs/libKernel.cpp) ---
+//
+// As in KytyPS5, each request of a submission is a pread or a pwrite, with KytyPS5's ids (1 to
+// 511, reused in turn), states, NOTIFIED mark and errors. A read from a file that stays in the
+// picked folder goes to JavaScript in the background, 4 MiB at a time, and its submission stays
+// PROCESSING (the request SUBMITTED) until the data is in; KytyPS5 reads before the submit
+// returns. Every other request is done before the submit returns, as there.
+
+constexpr int32_t  kAioSubmitted   = 1;
+constexpr int32_t  kAioProcessing  = 2;
+constexpr int32_t  kAioCompleted   = 3;
+constexpr int32_t  kAioAborted     = 4;
+constexpr int32_t  kAioNotified    = 0x10000;
+constexpr int32_t  kAioMaxQueue    = 512;
+constexpr int32_t  kAioMaxRequests = 128;
+constexpr uint32_t kAioWaitAnd     = 1;
+constexpr uint32_t kAioWaitOr      = 2;
+constexpr uint64_t kAioReadChunk   = 4u << 20;
+constexpr uint64_t kAioRequestSize = 40; // KernelAioRwRequest: offset, nbyte, buf, result*, fd
+constexpr uint64_t kAioWaitKey     = 0xA10'0000'0000ull; // WaitTimedOut's key for the Aio waits
+
+std::array<int32_t, kAioMaxQueue>  g_aio_state {};
+std::array<uint32_t, kAioMaxQueue> g_aio_pending {};    // background reads a submission waits for
+std::array<uint32_t, kAioMaxQueue> g_aio_generation {}; // submissions that had the id
+uint32_t                           g_aio_sequence = 1;
+
+int32_t AioError(uint64_t error) { // an SCE error code as the negative int KytyPS5 returns
+	return static_cast<int32_t>(static_cast<uint32_t>(error));
+}
+// A request's KernelAioResult: {int64 return_value, uint32 state}.
+void AioResult(uint64_t result, int64_t value) {
+	Write64(result, static_cast<uint64_t>(value));
+	Write32(result + 8, static_cast<uint32_t>(value < 0 ? kAioAborted : kAioCompleted));
+}
+// A file function's result (a size, or an SCE error in the low 32 bits) as the int64 KytyPS5's
+// KernelPread and KernelPwrite return.
+int64_t AioValue(uint64_t v) {
+	return (v >> 31) == 1 ? static_cast<int64_t>(AioError(v)) : static_cast<int64_t>(v);
+}
+// One of a submission's background reads ended.
+void AioReadDone(int32_t id, uint32_t generation) {
+	if (g_aio_generation[id] != generation || g_aio_pending[id] == 0) {
+		return;
+	}
+	if (--g_aio_pending[id] == 0 && g_aio_state[id] == kAioProcessing) {
+		g_aio_state[id] = kAioCompleted;
+	}
+}
+struct AioRead { // a read from a lazy file in progress
+	int32_t     id         = 0;
+	uint32_t    generation = 0;
+	std::string path;
+	uint64_t    offset = 0, length = 0, dest = 0, result = 0, done = 0;
+};
+void AioReadNext(AioRead rd) {
+	if (rd.done >= rd.length) {
+		AioResult(rd.result, static_cast<int64_t>(rd.done));
+		AioReadDone(rd.id, rd.generation);
+		return;
+	}
+	const uint64_t n = std::min(kAioReadChunk, rd.length - rd.done);
+	StartBackgroundRead(rd.path, rd.offset + rd.done, n, rd.dest + rd.done, [rd, n](uint64_t got, int error) mutable {
+		if (error != 0) {
+			AioResult(rd.result, AioError(error == EFAULT ? kErrFault : 0x80020005u /* EIO */));
+			AioReadDone(rd.id, rd.generation);
+			return;
+		}
+		rd.done += got;
+		if (got < n) {
+			rd.length = rd.done; // the end of the file
+		}
+		AioReadNext(std::move(rd));
+	});
+}
+// A read from the browser's file system, done at once: bytes read or an SCE error.
+uint64_t AioReadHost(int32_t guest_fd, uint64_t buffer, uint64_t length, int64_t offset) {
+	const int fd = HostFd(static_cast<uint64_t>(static_cast<int64_t>(guest_fd)));
+	if (fd < 0) {
+		return kErrBadf;
+	}
+	if (offset < 0) {
+		return kErrInval;
+	}
+	std::vector<uint8_t> buf(length);
+	const ssize_t n = ::pread(fd, buf.data(), buf.size(), static_cast<off_t>(offset));
+	if (n < 0) {
+		return KernelErrno(errno);
+	}
+	return n > 0 && kyty_cpu_write(buffer, buf.data(), static_cast<uint64_t>(n)) != 0 ? kErrInval
+	                                                                                  : static_cast<uint64_t>(n);
+}
+
+// sceKernelAioSubmitReadCommands / WriteCommands (KernelAioRwRequest*, size, prio, int32* id)
+Action AioSubmit(const uint64_t* a, uint64_t* r, bool write) {
+	const int32_t size = static_cast<int32_t>(a[1]);
+	if (a[0] == 0 || a[3] == 0) {
+		*r = kErrFault;
+		return Action::Return;
+	}
+	if (size <= 0 || size > kAioMaxRequests) {
+		*r = kErrInval;
+		return Action::Return;
+	}
+	const auto     id         = static_cast<int32_t>((g_aio_sequence++ - 1) % (kAioMaxQueue - 1) + 1);
+	const uint32_t generation = ++g_aio_generation[id];
+	g_aio_state[id]           = kAioProcessing;
+	g_aio_pending[id]         = 0;
+	for (int32_t i = 0; i < size; i++) {
+		const uint64_t req    = a[0] + static_cast<uint64_t>(i) * kAioRequestSize;
+		const auto     offset = static_cast<int64_t>(Read64(req));
+		const uint64_t nbyte  = Read64(req + 8);
+		const uint64_t buf    = Read64(req + 16);
+		const uint64_t result = Read64(req + 24);
+		const auto     fd     = static_cast<int32_t>(Read32(req + 32));
+		if (result == 0) {
+			g_aio_state[id] = kAioAborted;
+			*r              = kErrFault;
+			return Action::Return;
+		}
+		Write32(result + 8, kAioSubmitted);
+		if (write) {
+			const uint64_t v = offset < 0 ? kErrInval : WriteBuffers(static_cast<uint64_t>(static_cast<int64_t>(fd)), {{buf, nbyte}}, offset);
+			AioResult(result, AioValue(v));
+			continue;
+		}
+		auto lazy = g_lazy_fds.find(fd);
+		if (lazy == g_lazy_fds.end() || offset < 0) {
+			AioResult(result, AioValue(AioReadHost(fd, buf, nbyte, offset)));
+			continue;
+		}
+		const uint64_t start = static_cast<uint64_t>(offset);
+		AioRead rd;
+		rd.id         = id;
+		rd.generation = generation;
+		rd.path       = lazy->second.path;
+		rd.offset     = start;
+		rd.length     = start >= lazy->second.size ? 0 : std::min(nbyte, lazy->second.size - start);
+		rd.dest       = buf;
+		rd.result     = result;
+		if (rd.length == 0) {
+			AioResult(result, 0);
+			continue;
+		}
+		g_aio_pending[id]++;
+		AioReadNext(std::move(rd));
+	}
+	if (g_aio_pending[id] == 0) {
+		g_aio_state[id] = kAioCompleted;
+	}
+	Write32(a[3], static_cast<uint32_t>(id));
+	*r = kOk;
+	return Action::Return;
+}
+Action KernelAioSubmitReadCommands(const uint64_t* a, uint64_t* r) {
+	return AioSubmit(a, r, false);
+}
+Action KernelAioSubmitWriteCommands(const uint64_t* a, uint64_t* r) {
+	return AioSubmit(a, r, true);
+}
+
+// A submission's state; `notify` marks a finished one NOTIFIED, still reporting it unmarked.
+int32_t AioState(int32_t id, bool notify) {
+	if (id <= 0 || id >= kAioMaxQueue) {
+		return AioError(kErrSrch);
+	}
+	const int32_t current = g_aio_state[id];
+	if (notify && (current == kAioCompleted || current == kAioAborted)) {
+		g_aio_state[id] = current | kAioNotified;
+	}
+	return current == 0 ? AioError(kErrSrch) : current;
+}
+Action KernelAioPollRequest(const uint64_t* a, uint64_t* r) { // (id, int32* state)
+	if (a[1] == 0) {
+		*r = kErrFault;
+		return Action::Return;
+	}
+	Write32(a[1], static_cast<uint32_t>(AioState(static_cast<int32_t>(a[0]), true)));
+	*r = kOk;
+	return Action::Return;
+}
+Action KernelAioPollRequests(const uint64_t* a, uint64_t* r) { // (int32* ids, num, int32* states)
+	const auto num = static_cast<int32_t>(a[1]);
+	if (a[0] == 0 || a[2] == 0) {
+		*r = kErrFault;
+		return Action::Return;
+	}
+	if (num <= 0 || num > kAioMaxRequests) {
+		*r = kErrInval;
+		return Action::Return;
+	}
+	for (int32_t i = 0; i < num; i++) {
+		const auto id = static_cast<int32_t>(Read32(a[0] + 4ull * static_cast<uint64_t>(i)));
+		Write32(a[2] + 4ull * static_cast<uint64_t>(i), static_cast<uint32_t>(AioState(id, true)));
+	}
+	*r = kOk;
+	return Action::Return;
+}
+// Waits until all (kAioWaitAnd) or one (kAioWaitOr) of the submissions finished, or the timeout
+// (uint32 microseconds at `usec`, which then gets the time left; none if 0) passed.
+Action AioWait(const std::vector<int32_t>& ids, uint64_t states, uint32_t mode, uint64_t usec, uint64_t* r) {
+	const auto collect = [&](bool notify) {
+		size_t finished = 0;
+		bool   newly    = false;
+		for (size_t i = 0; i < ids.size(); i++) {
+			const int32_t state = AioState(ids[i], notify);
+			Write32(states + 4 * i, static_cast<uint32_t>(state));
+			finished += state != kAioProcessing ? 1 : 0;
+			newly = newly || state == kAioCompleted || state == kAioAborted;
+		}
+		return finished == ids.size() || (mode == kAioWaitOr && newly);
+	};
+	const bool timed_out = WaitTimedOut(kAioWaitKey, usec);
+	if (collect(false) || timed_out) {
+		// Mark what finished as notified, as KytyPS5's second look does.
+		if (collect(true)) {
+			if (usec != 0) {
+				const double left_us = std::max(0.0, (Cur().wait_deadline - NowMs()) * 1000.0);
+				Write32(usec, static_cast<uint32_t>(std::min(left_us, static_cast<double>(Read32(usec)))));
+			}
+			WaitDone();
+			*r = kOk;
+			return Action::Return;
+		}
+		if (timed_out) {
+			WaitDone();
+			*r = kErrTimedout;
+			return Action::Return;
+		}
+	}
+	return Action::Block;
+}
+// (int32* ids, num, int32* states, mode, uint32* usec)
+Action KernelAioWaitRequests(const uint64_t* a, uint64_t* r) {
+	const auto     num  = static_cast<int32_t>(a[1]);
+	const auto     mode = static_cast<uint32_t>(a[3]);
+	if (a[0] == 0 || a[2] == 0) {
+		*r = kErrFault;
+		return Action::Return;
+	}
+	if (num <= 0 || num > kAioMaxRequests || (num != 1 && mode != kAioWaitAnd && mode != kAioWaitOr)) {
+		*r = kErrInval;
+		return Action::Return;
+	}
+	std::vector<int32_t> ids(static_cast<size_t>(num));
+	for (size_t i = 0; i < ids.size(); i++) {
+		ids[i] = static_cast<int32_t>(Read32(a[0] + 4 * i));
+	}
+	return AioWait(ids, a[2], mode, a[4], r);
+}
+Action KernelAioWaitRequest(const uint64_t* a, uint64_t* r) { // (id, int32* state, uint32* usec)
+	if (a[1] == 0) {
+		*r = kErrFault;
+		return Action::Return;
+	}
+	return AioWait({static_cast<int32_t>(a[0])}, a[1], kAioWaitAnd, a[2], r);
+}
+// Frees a finished submission's id: 0, ESRCH or EBUSY in the int32 at `ret`.
+uint32_t AioDelete(int32_t id) {
+	if (id <= 0 || id >= kAioMaxQueue) {
+		return static_cast<uint32_t>(kErrSrch);
+	}
+	const int32_t current = g_aio_state[id];
+	const int32_t state   = current & ~kAioNotified;
+	if (state != kAioCompleted && state != kAioAborted) {
+		return static_cast<uint32_t>(current == 0 ? kErrSrch : kErrBusy);
+	}
+	g_aio_state[id] = 0;
+	return 0;
+}
+Action KernelAioDeleteRequest(const uint64_t* a, uint64_t* r) { // (id, int32* ret)
+	if (a[1] == 0) {
+		*r = kErrFault;
+		return Action::Return;
+	}
+	Write32(a[1], AioDelete(static_cast<int32_t>(a[0])));
+	*r = kOk;
+	return Action::Return;
+}
+Action KernelAioDeleteRequests(const uint64_t* a, uint64_t* r) { // (int32* ids, num, int32* rets)
+	const auto num = static_cast<int32_t>(a[1]);
+	if (a[0] == 0 || a[2] == 0) {
+		*r = kErrFault;
+		return Action::Return;
+	}
+	if (num <= 0 || num > kAioMaxRequests) {
+		*r = kErrInval;
+		return Action::Return;
+	}
+	for (int32_t i = 0; i < num; i++) {
+		const auto id = static_cast<int32_t>(Read32(a[0] + 4ull * static_cast<uint64_t>(i)));
+		Write32(a[2] + 4ull * static_cast<uint64_t>(i), AioDelete(id));
+	}
+	*r = kOk;
+	return Action::Return;
+}
+
 // NID -> handler. NIDs and the functions they stand in for are from src/libs/libKernel.cpp.
 const std::map<std::string, Handler>& Table() {
 	static const std::map<std::string, Handler> table = {
@@ -4421,6 +4729,16 @@ const std::map<std::string, Handler>& Table() {
 	    {"kAt6VDbHmro", KernelWritev},             // sceKernelWritev
 	    {"mBd4AfLP+u8", KernelPwritev},            // sceKernelPwritev
 	    {"yTj62I7kw4s", KernelPreadv},             // sceKernelPreadv
+	    {"vYU8P9Td2Zo", ReturnZero},               // sceKernelAioInitializeImpl
+	    {"nu4a0-arQis", ReturnZero},               // sceKernelAioInitializeParam
+	    {"HgX7+AORI58", KernelAioSubmitReadCommands},
+	    {"XQ8C8y+de+E", KernelAioSubmitWriteCommands},
+	    {"2pOuoWoCxdk", KernelAioPollRequest},
+	    {"o7O4z3jwKzo", KernelAioPollRequests},
+	    {"KOF-oJbQVvc", KernelAioWaitRequest},
+	    {"lgK+oIWkJyA", KernelAioWaitRequests},
+	    {"5TgME6AYty4", KernelAioDeleteRequest},
+	    {"Ft3EtsZzAoY", KernelAioDeleteRequests},
 	    {"uWyW3v98sU4", KernelCheckReachability},  // sceKernelCheckReachability
 	};
 	return table;
@@ -4453,6 +4771,11 @@ void Reset(const Context& ctx) {
 	g_fds.clear();
 	g_lazy_fds.clear();
 	g_pending = {};
+	g_reads.clear();
+	g_aio_state      = {};
+	g_aio_pending    = {};
+	g_aio_generation = {};
+	g_aio_sequence   = 1;
 	g_next_fd = 3;
 
 	g_equeues.clear();
@@ -4707,6 +5030,50 @@ bool CompleteRead(const uint8_t* data, uint64_t size) {
 		g_lazy_fds[io.fd].pos += n;
 	}
 	return kyty_cpu_return(result) == 0;
+}
+
+void StartBackgroundRead(const std::string& path, uint64_t offset, uint64_t length, uint64_t dest,
+                         std::function<void(uint64_t read, int error)> done) {
+	BackgroundRead rd;
+	rd.id     = g_next_read++;
+	rd.path   = path;
+	rd.offset = offset;
+	rd.length = length;
+	rd.dest   = dest;
+	rd.done   = std::move(done);
+	g_reads.push_back(std::move(rd));
+}
+
+bool TakeBackgroundRead(uint32_t* id, std::string* path, uint64_t* offset, uint64_t* length) {
+	for (auto& rd: g_reads) {
+		if (!rd.taken) {
+			rd.taken = true;
+			*id      = rd.id;
+			*path    = rd.path;
+			*offset  = rd.offset;
+			*length  = rd.length;
+			return true;
+		}
+	}
+	return false;
+}
+
+bool CompleteBackgroundRead(uint32_t id, const uint8_t* data, uint64_t size, bool ok) {
+	auto it = std::find_if(g_reads.begin(), g_reads.end(), [&](const BackgroundRead& rd) { return rd.id == id; });
+	if (it == g_reads.end()) {
+		return false;
+	}
+	BackgroundRead rd = std::move(*it);
+	g_reads.erase(it);
+	const uint64_t n     = ok ? std::min(size, rd.length) : 0;
+	int            error = 0;
+	if (!ok) {
+		error = EIO;
+	} else if (n != 0 && !WriteBytes(rd.dest, data, n)) {
+		error = EFAULT;
+	}
+	rd.done(n, error);
+	return true;
 }
 
 Handler Find(const std::string& nid) {
