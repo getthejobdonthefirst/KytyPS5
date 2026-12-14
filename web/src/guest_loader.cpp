@@ -1187,6 +1187,33 @@ emscripten::val ActivityReport() {
 		threads.call<void>("push", e);
 	}
 	o.set("threads", threads);
+
+	// GPU queues held at a wait, with what they wait for and what is there now.
+	auto waits = emscripten::val::array();
+	for (const auto& w: WebHle::GetGpuWaits()) {
+		auto e = emscripten::val::object();
+		e.set("queue", w.queue);
+		e.set("submissions", w.pending);
+		static const char* kKinds[] = {"", "WAIT_REG_MEM", "WAIT_REG_MEM_64", "MEM_SEMAPHORE", "REWIND"};
+		e.set("kind", std::string(kKinds[w.kind < 5 ? w.kind : 0]));
+		e.set("address", Hex(w.addr));
+		const auto where = Where(w.addr);
+		e.set("where", where);
+		uint64_t value = 0;
+		kyty_cpu_read(w.addr, &value, w.kind == WebHle::GpuWait::kRegMem32 || w.kind == WebHle::GpuWait::kRewind ? 4 : 8);
+		e.set("value", Hex(value));
+		static const char* kFuncs[] = {"always", "<", "<=", "==", "!=", ">=", ">", "?"};
+		e.set("compare", std::string(kFuncs[w.func & 7]));
+		e.set("reference", Hex(w.ref));
+		e.set("mask", Hex(w.mask));
+		e.set("ms", WebHle::NowMsForReport() - w.since);
+		waits.call<void>("push", e);
+	}
+	o.set("gpuWaits", waits);
+	const auto q = WebHle::GetGpuQueueStats();
+	o.set("gpuQueued", static_cast<double>(q.queued));
+	o.set("gpuWaitsTotal", static_cast<double>(q.waits));
+	o.set("gpuWaitsTimedOut", static_cast<double>(q.waits_timed_out));
 	return o;
 }
 

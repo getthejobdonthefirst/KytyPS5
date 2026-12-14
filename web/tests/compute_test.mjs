@@ -23,6 +23,8 @@ assert.strictEqual(m.hleIndex(), 4);
 assert.strictEqual(m.hleArg(0), 0);
 
 const BASE = 0x800000000, DATA = 0x2000;
+const mark = (k) => new DataView(k.readGuest(BASE + DATA + 0x70, 4).slice().buffer).getUint32(0, true);
+assert.strictEqual(mark(m), 0x600d, 'the WAIT_REG_MEM after the label passed');
 const draws = m.takeDraws();
 assert.strictEqual(draws.length, 1);
 const d = draws[0];
@@ -49,6 +51,8 @@ m2.FS.writeFile('/app0/eboot.bin', fs.readFileSync(path.join(dir, 'eboot.bin')))
 assert.ok(JSON.parse(m2.loadGuest('/app0/eboot.bin')).ok);
 m2.setGpuFenceDeferral(true);
 assert.strictEqual(m2.runGuest(1e6), 0, 'still spinning on the label');
+// The wait for the label doesn't hold the queue: WebGPU runs the batch's work in order.
+assert.strictEqual(mark(m2), 0x600d, 'a wait on a held label passes');
 assert.strictEqual(m2.takeDraws().length, 1);
 const batch = m2.drawBatch();
 assert.strictEqual(m2.runGuest(1e6), 0, 'the label stays unsignalled until the batch completes');

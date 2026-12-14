@@ -162,6 +162,26 @@ struct GpuStats {
 };
 GpuStats GetGpuStats();
 
+// A GPU queue's submission waiting on memory: WAIT_REG_MEM (value & mask compared with ref by
+// func, as TestWaitRegMemValue), a MEM_SEMAPHORE wait (the counter at addr to be non-zero) or a
+// REWIND (the packet at addr to be marked valid).
+struct GpuWait {
+	enum Kind : uint8_t { kNone, kRegMem32, kRegMem64, kSemaphore, kRewind };
+	uint64_t addr = 0, ref = 0, mask = 0;
+	uint32_t func  = 0;
+	Kind     kind  = kNone;
+	double   since = 0; // NowMs() when it began
+	uint32_t queue = 0, pending = 0; // filled in by GetGpuWaits: the queue and its submissions
+};
+std::vector<GpuWait> GetGpuWaits();
+struct GpuQueueStats {
+	uint64_t queued = 0, waits = 0, waits_timed_out = 0;
+};
+GpuQueueStats GetGpuQueueStats();
+// Runs GPU submissions whose wait is over (called whenever the guest calls a system function).
+void PumpGpu();
+double NowMsForReport(); // the clock GpuWait::since uses
+
 // Controller state from the page (ScePadData fields; sticks 0..255 with 128 centered).
 struct PadState {
 	uint32_t buttons = 0;

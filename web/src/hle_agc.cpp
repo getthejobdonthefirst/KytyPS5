@@ -900,7 +900,7 @@ HLE(AgcDriverSubmitMultiAcbs) { // (queue, acbs*, sizes*, count)
 	for (uint32_t i = 0; i < count; i++) {
 		const uint64_t acb  = Read64(a[1] + 8ull * i);
 		const uint32_t size = Read32(a[2] + 4ull * i);
-		if (acb != 0 && size != 0) GpuSubmit(acb, size, true);
+		if (acb != 0 && size != 0) GpuSubmit(acb, size, U32(a[0]), true);
 	}
 	return Ret(r, kOk);
 }

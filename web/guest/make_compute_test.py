@@ -4,10 +4,12 @@
 The DCB sets the compute shader (COMPUTE_PGM_LO/HI), its user data (a V# for a 256-byte buffer at
 OUT), COMPUTE_NUM_THREAD_X = 64 and COMPUTE_PGM_RSRC2 (2 user SGPRs, one thread id), then
 DISPATCH_DIRECT 1x1x1. The hand-assembled RDNA2 shader stores thread_id + 100 at OUT + 4 * thread_id
-with buffer_store_dword, followed by a RELEASE_MEM label. The program spins on the label, then
-exits with thread 5's value: 105 only if the fence waited for the GPU's results to reach guest
-memory. tests/compute_test.mjs checks the recorded dispatch and that the shader
-translates; tests/browser_draw_test.mjs checks the values written back to guest memory.
+with buffer_store_dword, followed by a RELEASE_MEM label, then a WAIT_REG_MEM for that label and a
+WRITE_DATA of 0x600d to MARK. The program spins on the label, then exits with thread 5's value:
+105 only if the fence waited for the GPU's results to reach guest memory. tests/compute_test.mjs
+checks the recorded dispatch, that the shader translates and that the wait passes at once even
+while the label is held for the browser GPU (WebGPU runs the work in order);
+tests/browser_draw_test.mjs checks the values written back to guest memory.
 
 Usage: python3 make_compute_test.py <out dir>
 """
@@ -21,7 +23,7 @@ from make_hle_test import Asm  # noqa: E402
 from make_link_test import CODE, DATA, write_elf  # noqa: E402
 from make_draw_test import BASE, END, pm4, vop2  # noqa: E402
 
-PACKET, LABEL, CS, DCB, OUT = DATA + 0x40, DATA + 0x60, DATA + 0x100, DATA + 0x200, DATA + 0x400
+PACKET, LABEL, MARK, CS, DCB, OUT = DATA + 0x40, DATA + 0x60, DATA + 0x70, DATA + 0x100, DATA + 0x200, DATA + 0x400
 THREADS = 64
 
 
@@ -50,6 +52,9 @@ def main():
     dcb += pm4(0x15, [1, 1, 1, 1])     # DISPATCH_DIRECT 1x1x1, COMPUTE_SHADER_EN
     label = BASE + LABEL
     dcb += pm4(0x49, [0x14, (2 << 29), label & 0xffffffff, label >> 32, 1, 0, 0])  # RELEASE_MEM label = 1
+    dcb += pm4(0x3C, [0x13, label & 0xffffffff, label >> 32, 1, 0xffffffff, 0x10])  # WAIT_REG_MEM label == 1
+    mark = BASE + MARK
+    dcb += pm4(0x37, [0x500, mark & 0xffffffff, mark >> 32, 0x600d])  # WRITE_DATA MARK = 0x600d
 
     a = Asm()
     a.emit(b"\x48\x83\xec\x08")

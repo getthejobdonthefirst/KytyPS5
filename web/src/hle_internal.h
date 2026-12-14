@@ -134,7 +134,9 @@ void     CloseAudioPort(uint64_t handle);
 
 // Runs a command buffer as AgcDriver's submit functions do; `compute` for an asynchronous
 // compute queue (an ACB).
-void GpuSubmit(uint64_t addr, uint32_t num_dw, bool compute);
+// A command buffer for a driver queue (0x20..0x57: compute; otherwise graphics, or the first
+// compute queue when `compute`).
+void GpuSubmit(uint64_t addr, uint32_t num_dw, uint32_t driver_queue, bool compute);
 // A flip VideoOut has reserved: shown with VideoOutShowFlip once the draws submitted before it
 // are drawn, which is at once when there are none. `gpu` for a flip a command buffer carries.
 void QueueFlip(int handle, int index, int64_t arg, uint64_t generation, bool gpu);

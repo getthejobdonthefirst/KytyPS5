@@ -4,8 +4,8 @@
 // (worked out by hand from that code), the helpers that patch packets, shaders, primitive state,
 // interpolant mappings, register defaults and the AgcDriver functions; a command buffer's grow
 // callback, which runs in the guest (also from inside another one) while the builder waits; and
-// command buffers the GPU emulator runs: WRITE_DATA, branches, COND_EXEC, the driver's blocks and
-// flips on both queues.
+// command buffers the GPU emulator runs: WRITE_DATA, branches, COND_EXEC, the driver's blocks,
+// flips on both queues, and waits (WAIT_REG_MEM, MEM_SEMAPHORE, REWIND) that hold their queue.
 //
 // tests/kernel_test.mjs runs it (node web/tests/kernel_test.mjs agc_test.elf). Every check prints
 // a line only when it fails; the program ends with "N checks, F failed" and "done".
@@ -1433,6 +1433,79 @@ static void TestRun(void) {
 	EXPECT_EQ("asked for the flip", g.asked, 64);
 }
 
+// --- GPU waits: WAIT_REG_MEM, MEM_SEMAPHORE and REWIND hold their submission and their queue ---
+
+#define USLEEP "1jfXLRVzisc"
+static volatile u64 g_label64, g_sem;
+static volatile u32 g_label32, g_w[8];
+static u32 g_wait_cb[256], g_wait_cb2[64], g_wait_acb[64];
+
+static void TestWaits(void) {
+	struct Cb cb, cb2, acb;
+	const u32 code[1] = {0xc0de};
+	// A 64-bit wait for a label the CPU writes later: what follows it, and the queue's next
+	// submission, run only once the label matches. Any system call lets the GPU look again.
+	g_label64 = 0;
+	CbInit(&cb, g_wait_cb, 256);
+	C9(DCB_WAIT_REG_MEM, &cb, 1, 3, 0, 0, &g_label64, 5, ~0ull, 0x10);
+	C8(DCB_WRITE_DATA, &cb, 5, 0, &g_w[0], code, 1, 0, 0);
+	Submit(&cb);
+	EXPECT_EQ("a wait holds what follows it", g_w[0], 0);
+	CbInit(&cb2, g_wait_cb2, 64);
+	C8(DCB_WRITE_DATA, &cb2, 5, 0, &g_w[1], code, 1, 0, 0);
+	Submit(&cb2);
+	EXPECT_EQ("and the queue's next submission", g_w[1], 0);
+	CbInit(&acb, g_wait_acb, 64);
+	C8(ACB_WRITE_DATA, &acb, 5, 0, &g_w[2], code, 1, 0, 0);
+	struct Packet p = {acb.bottom, Used(&acb), 0};
+	EXPECT_INT("acb submit", C2(SUBMIT_ACB, 0x20, &p), 0);
+	EXPECT_EQ("a compute queue runs meanwhile", g_w[2], 0xc0de);
+	g_label64 = 4;
+	C1(USLEEP, 0);
+	EXPECT_EQ("a value that doesn't match", g_w[0], 0);
+	g_label64 = 5;
+	C1(USLEEP, 0);
+	EXPECT_EQ("the wait is over", g_w[0], 0xc0de);
+	EXPECT_EQ("the next submission ran", g_w[1], 0xc0de);
+
+	// 32 bits, through a mask, with >=.
+	g_label32 = 0x100;
+	CbInit(&cb, g_wait_cb, 256);
+	C9(DCB_WAIT_REG_MEM, &cb, 0, 5, 0, 0, &g_label32, 3, 0xff, 0x10);
+	C8(DCB_WRITE_DATA, &cb, 5, 0, &g_w[3], code, 1, 0, 0);
+	Submit(&cb);
+	EXPECT_EQ("masked wait holds", g_w[3], 0);
+	g_label32 = 0x203;
+	C1(USLEEP, 0);
+	EXPECT_EQ("masked wait passes", g_w[3], 0xc0de);
+
+	// A semaphore wait on the graphics queue, signalled from a compute queue.
+	g_sem = 0;
+	CbInit(&cb, g_wait_cb, 256);
+	C5(DCB_MEM_SEMAPHORE, &cb, &g_sem, 0, 0, 7);
+	C8(DCB_WRITE_DATA, &cb, 5, 0, &g_w[4], code, 1, 0, 0);
+	Submit(&cb);
+	EXPECT_EQ("semaphore wait holds", g_w[4], 0);
+	CbInit(&acb, g_wait_acb, 64);
+	C5(ACB_MEM_SEMAPHORE, &acb, &g_sem, 0, 0, 6);
+	p.addr = acb.bottom;
+	p.dw   = Used(&acb);
+	EXPECT_INT("signal submit", C2(SUBMIT_ACB, 0x21, &p), 0);
+	EXPECT_EQ("signalled: the wait is over", g_w[4], 0xc0de);
+	EXPECT_EQ("and took the count", g_sem, 0);
+
+	// REWIND waits until the CPU marks it valid.
+	CbInit(&cb, g_wait_cb, 256);
+	u32* rewind = cb.up;
+	C2(DCB_REWIND, &cb, 0);
+	C8(DCB_WRITE_DATA, &cb, 5, 0, &g_w[5], code, 1, 0, 0);
+	Submit(&cb);
+	EXPECT_EQ("rewind holds", g_w[5], 0);
+	EXPECT_INT("rewind marked valid", C2(REWIND_PATCH, rewind, 1), 0);
+	C1(USLEEP, 0);
+	EXPECT_EQ("rewind passes", g_w[5], 0xc0de);
+}
+
 static void RunAll(void) {
 	CbInit(&g_cb, g_mem, 16384);
 	TestBasics();
@@ -1447,6 +1520,7 @@ static void RunAll(void) {
 	TestDriver();
 	TestGrow();
 	TestRun();
+	TestWaits();
 	PutDec((u64)g_checks);
 	Put(" checks, ");
 	PutDec((u64)g_failed);

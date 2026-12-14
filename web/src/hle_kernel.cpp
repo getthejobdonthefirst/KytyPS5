@@ -2133,7 +2133,9 @@ struct GpuRegisters {
 	uint64_t index_base = 0;
 	uint32_t index_type = 0, instances = 1;
 };
-GpuRegisters             g_regs;
+// One register file per queue, as KytyPS5 has a CommandProcessor per queue (GetProcessor).
+std::map<uint32_t, GpuRegisters> g_queue_regs;
+GpuRegisters*                    g_regs = &g_queue_regs[0];
 
 constexpr uint32_t kRegSelectorMask = 0x70000000u;
 
@@ -2163,7 +2165,7 @@ void GpuSetRegsIndirect(uint32_t* file, uint32_t file_size, const uint32_t* b, b
 
 // A context register, or KytyPS5's HardwareContext default when the program hasn't set it.
 uint32_t CxOr(uint32_t reg, uint32_t fallback) {
-	return g_regs.cx_set[reg] ? g_regs.cx[reg] : fallback;
+	return g_regs->cx_set[reg] ? g_regs->cx[reg] : fallback;
 }
 
 // The scissor rectangle a draw ends up with, as KytyPS5's calc_final_scissor (debug.cpp):
@@ -2217,8 +2219,8 @@ std::array<int32_t, 4> GpuFinalScissor() {
 void GpuRecordDraw(uint32_t vertex_count, uint64_t index_addr) {
 	namespace P = Libs::Graphics::Pm4;
 	if (g_draws.size() >= 4096) return;
-	const auto& sh = g_regs.sh;
-	const auto& cx = g_regs.cx;
+	const auto& sh = g_regs->sh;
+	const auto& cx = g_regs->cx;
 	DrawRecord d;
 	// PS5 runs vertex shaders as NGG primitive shaders: the GS stage's program and user data.
 	const auto pgm = [&](uint32_t lo, uint32_t hi) {
@@ -2230,10 +2232,10 @@ void GpuRecordDraw(uint32_t vertex_count, uint64_t index_addr) {
 	std::copy_n(&sh[P::SPI_SHADER_USER_DATA_GS_0], 32, d.vs_user_data);
 	std::copy_n(&sh[P::SPI_SHADER_USER_DATA_PS_0], 32, d.ps_user_data);
 	d.vertex_count   = vertex_count;
-	d.instance_count = std::max<uint32_t>(g_regs.instances, 1);
+	d.instance_count = std::max<uint32_t>(g_regs->instances, 1);
 	d.index_addr     = index_addr;
-	d.index_type     = g_regs.index_type & 3u;
-	d.prim_type      = g_regs.uc[P::VGT_PRIMITIVE_TYPE] & 0x3fu;
+	d.index_type     = g_regs->index_type & 3u;
+	d.prim_type      = g_regs->uc[P::VGT_PRIMITIVE_TYPE] & 0x3fu;
 	d.ps_in_control  = cx[P::SPI_PS_IN_CONTROL];
 	d.ps_input_ena   = cx[P::SPI_PS_INPUT_ENA];
 	d.ps_input_addr  = cx[P::SPI_PS_INPUT_ADDR];
@@ -2289,7 +2291,7 @@ void GpuRecordDraw(uint32_t vertex_count, uint64_t index_addr) {
 void GpuRecordDispatch(const uint32_t* b) {
 	namespace P = Libs::Graphics::Pm4;
 	if (g_draws.size() >= 4096) return;
-	const auto& sh = g_regs.sh;
+	const auto& sh = g_regs->sh;
 	DrawRecord  d;
 	d.kind    = 1;
 	d.vs_addr = (static_cast<uint64_t>(sh[P::COMPUTE_PGM_LO]) << 8u) | (static_cast<uint64_t>(sh[P::COMPUTE_PGM_HI] & 0xffu) << 40u);
@@ -2329,21 +2331,21 @@ std::optional<SavedContext> g_saved_cx;
 
 void GpuContextState(uint32_t operation) {
 	const auto clear = [] {
-		g_regs.cx.fill(0);
-		g_regs.cx_set.fill(false);
+		g_regs->cx.fill(0);
+		g_regs->cx_set.fill(false);
 	};
 	switch (operation) {
 		case 0: clear(); break; // Clear
-		case 1: g_saved_cx = SavedContext {g_regs.cx, g_regs.cx_set}; break; // Push
+		case 1: g_saved_cx = SavedContext {g_regs->cx, g_regs->cx_set}; break; // Push
 		case 2: // Pop
 			if (g_saved_cx) {
-				g_regs.cx     = g_saved_cx->cx;
-				g_regs.cx_set = g_saved_cx->cx_set;
+				g_regs->cx     = g_saved_cx->cx;
+				g_regs->cx_set = g_saved_cx->cx_set;
 				g_saved_cx.reset();
 			}
 			break;
 		case 3: // PushClear
-			g_saved_cx = SavedContext {g_regs.cx, g_regs.cx_set};
+			g_saved_cx = SavedContext {g_regs->cx, g_regs->cx_set};
 			clear();
 			break;
 		default: break;
@@ -2374,8 +2376,8 @@ uint32_t GpuUserDataOp(uint32_t header, const uint32_t* b, uint32_t avail) {
 		case P::USERDATA_TAG_RESET_QUEUE:
 			if ((tag & P::ResetQueueOp::PopContext) != 0 && g_saved_cx) GpuContextState(2);
 			if ((tag & P::ResetQueueOp::CxState) != 0) GpuContextState(0);
-			if ((tag & P::ResetQueueOp::ShState) != 0) g_regs.sh.fill(0);
-			if ((tag & P::ResetQueueOp::UcState) != 0) g_regs.uc.fill(0);
+			if ((tag & P::ResetQueueOp::ShState) != 0) g_regs->sh.fill(0);
+			if ((tag & P::ResetQueueOp::UcState) != 0) g_regs->uc.fill(0);
 			return P::PacketSizeDw(header);
 		default: return 0;
 	}
@@ -2396,22 +2398,113 @@ bool GpuCompare(uint64_t value, uint64_t ref, uint64_t mask, uint32_t func) {
 	}
 }
 
-void GpuProcess(uint64_t addr, uint32_t num_dw, int depth = 0, bool compute = false) {
-	if (addr == 0 || num_dw == 0 || num_dw > (16u << 20u) || depth > 8) {
-		return;
+// --- GPU queues (GuestGpu and Pm4Execution in src/graphics/guest_gpu/graphicsRun.cpp) ---
+//
+// Queue 0 is graphics and 1 + n the n-th compute queue (driver queues 0x20..0x57), each with its
+// own registers, running its submissions in order. A packet that has to wait (WAIT_REG_MEM, a
+// MEM_SEMAPHORE wait, a REWIND not yet valid) suspends its submission at that packet, as
+// CommandProcessor::SuspendPm4 does, and the queue's later submissions wait behind it. PumpGpu
+// runs it again once the condition holds: it is checked whenever the guest calls a system
+// function and when the page finishes a batch of GPU work. A label that a fence still held for
+// the browser GPU will write counts as written, since WebGPU runs the batches in order. A wait
+// that nothing satisfies for kGpuWaitTimeoutMs is let through and reported, so that a label this
+// build never writes doesn't stop the GPU for good.
+
+struct GpuCursor {
+	uint64_t              addr   = 0;
+	uint32_t              num_dw = 0;
+	uint32_t              offset = 0;
+	std::vector<uint32_t> data; // read when the processor reaches the buffer, and again after a wait
+};
+struct GpuExecution {
+	std::vector<GpuCursor> stack; // indirect buffers called, innermost last
+	uint32_t               queue   = 0;
+	bool                   blocked = false;
+	bool                   force   = false; // the wait timed out: let it pass once
+	GpuWait                wait;
+};
+std::map<uint32_t, std::deque<GpuExecution>> g_gpu_queues;
+size_t                                       g_gpu_queued = 0; // submissions not finished
+uint64_t g_gpu_waits = 0, g_gpu_waits_timed_out = 0, g_gpu_steps = 0;
+constexpr double kGpuWaitTimeoutMs = 5000;
+
+// The value a fence held for the browser GPU will write at addr (DeferredRelease), if any.
+bool GpuPendingLabel(uint64_t addr, uint64_t* value) {
+	bool found = false;
+	for (const auto& r: g_deferred) {
+		if (r.flip || r.addr != addr || r.int_sel == 4) continue;
+		if (r.data_sel == 1) *value = static_cast<uint32_t>(r.data), found = true;
+		else if (r.data_sel == 2) *value = r.data, found = true;
+		else if (r.data_sel == 3) *value = NowNs() / 10, found = true;
 	}
-	std::vector<uint32_t> cmd(num_dw);
-	if (kyty_cpu_read(addr, cmd.data(), num_dw * 4ull) != 0) {
-		return;
+	return found;
+}
+
+bool GpuWaitPasses(const GpuWait& w) {
+	switch (w.kind) {
+		case GpuWait::kRegMem32:
+		case GpuWait::kRegMem64: {
+			uint64_t       value = 0;
+			const uint32_t bytes = w.kind == GpuWait::kRegMem64 ? 8 : 4;
+			if (kyty_cpu_read(w.addr, &value, bytes) != 0) return true; // unmapped: nothing will come
+			if (GpuCompare(value, w.ref, w.mask, w.func)) return true;
+			uint64_t pending = 0;
+			if (!GpuPendingLabel(w.addr, &pending)) return false;
+			if (bytes == 4) pending &= 0xffffffffu;
+			return GpuCompare(pending, w.ref, w.mask, w.func);
+		}
+		case GpuWait::kSemaphore: return Read64(w.addr) != 0;
+		case GpuWait::kRewind: return (Read32(w.addr) & 0x80000000u) != 0;
+		default: return true;
 	}
-	for (uint32_t dw = 0; dw < num_dw;) {
-		const uint32_t header = cmd[dw];
+}
+
+// Runs a submission until it ends (true) or has to wait (false).
+bool GpuExecute(GpuExecution& ex) {
+	g_regs             = &g_queue_regs[ex.queue];
+	const bool compute = ex.queue != 0;
+	while (!ex.stack.empty()) {
+		GpuCursor& cur = ex.stack.back();
+		if (cur.data.empty()) {
+			if (cur.addr == 0 || cur.num_dw == 0 || cur.num_dw > (16u << 20u)) {
+				ex.stack.pop_back();
+				continue;
+			}
+			cur.data.resize(cur.num_dw);
+			if (kyty_cpu_read(cur.addr, cur.data.data(), cur.num_dw * 4ull) != 0) {
+				ex.stack.pop_back();
+				continue;
+			}
+		}
+		if (cur.offset >= cur.num_dw) {
+			ex.stack.pop_back();
+			continue;
+		}
+		const uint32_t dw     = cur.offset;
+		const uint32_t num_dw = cur.num_dw;
+		const uint32_t header = cur.data[dw];
 		const uint32_t type   = header >> 30u;
 		uint32_t       size   = 1;
+		GpuCursor      next;          // an indirect buffer to run next
+		bool           chain = false; // instead of the rest of this one
+		g_gpu_steps++;
+		// A wait that fails leaves the submission at this packet.
+		const auto must_wait = [&](const GpuWait& w) {
+			if (ex.force) {
+				ex.force = false;
+				return false;
+			}
+			if (GpuWaitPasses(w)) return false;
+			ex.blocked = true;
+			ex.wait    = w;
+			ex.wait.since = NowMs();
+			g_gpu_waits++;
+			return true;
+		};
 		if (type == 3) {
 			size = Libs::Graphics::Pm4::PacketSizeDw(header);
 			const uint32_t op = (header >> 8u) & 0xffu;
-			const uint32_t* b  = cmd.data() + dw + 1;
+			const uint32_t* b  = cur.data.data() + dw + 1;
 			const uint32_t avail = num_dw - dw - 1;
 			g_gpu_packets++;
 			switch (op) {
@@ -2429,6 +2522,22 @@ void GpuProcess(uint64_t addr, uint32_t num_dw, int depth = 0, bool compute = fa
 						}
 					}
 					break;
+				case 0x40: // COPY_DATA: control, src lo, src hi, dst lo, dst hi (CpOpCopyData)
+					if (avail >= 5) {
+						const uint32_t src_sel = ((b[0] & 0xfu) << 1u) | ((b[0] >> 30u) & 1u);
+						const uint32_t dst_sel = ((b[0] >> 8u) & 0xfu) << 1u;
+						const uint32_t bytes   = (b[0] & 0x10000u) != 0 ? 8u : 4u;
+						const uint64_t src     = b[1] | (static_cast<uint64_t>(b[2]) << 32u);
+						const uint64_t dst     = b[3] | (static_cast<uint64_t>(b[4]) << 32u);
+						if (dst_sel != 2 && dst_sel != 4) break; // to memory only: no GDS or registers
+						uint64_t value = 0;
+						if (src_sel == 9 || src_sel == 18) value = NowNs() / 10; // GPU and reference clocks
+						else if (src_sel == 2 || src_sel == 4 || src_sel == 5) kyty_cpu_read(src, &value, bytes);
+						else if (src_sel == 10 || src_sel == 11) value = b[1]; // immediate
+						else break;
+						kyty_cpu_write(dst, &value, bytes);
+					}
+					break;
 				case 0x50: if (avail >= 6) GpuDmaData(b); break;
 				case 0x49: // RELEASE_MEM
 					if (avail >= 6) {
@@ -2444,23 +2553,61 @@ void GpuProcess(uint64_t addr, uint32_t num_dw, int depth = 0, bool compute = fa
 						              b[3] | (static_cast<uint64_t>(b[4]) << 32u));
 					}
 					break;
-				case 0x3F: // INDIRECT_BUFFER
+				case 0x3C: // WAIT_REG_MEM: control, addr lo, addr hi, reference, mask, interval
+				case 0x93: // WAIT_REG_MEM_64: control, addr lo, addr hi, reference (2), mask (2), interval
+					if (avail >= (op == 0x93 ? 7u : 5u) && (b[0] & 0x10u) != 0) { // memory, not a register
+						const bool wide = op == 0x93;
+						GpuWait    w;
+						w.kind = wide ? GpuWait::kRegMem64 : GpuWait::kRegMem32;
+						w.func = b[0] & 7u;
+						w.addr = (b[1] & (wide ? ~7u : ~3u)) | (static_cast<uint64_t>(b[2] & 0x3ffffu) << 32u);
+						w.ref  = wide ? b[3] | (static_cast<uint64_t>(b[4]) << 32u) : b[3];
+						w.mask = wide ? b[5] | (static_cast<uint64_t>(b[6]) << 32u) : b[4];
+						if (w.addr != 0 && must_wait(w)) return false;
+					}
+					break;
+				case 0x39: // MEM_SEMAPHORE: addr lo, addr hi, control (CommandProcessor::MemSemaphore)
+					if (avail >= 3) {
+						const uint64_t counter = (b[0] & ~7u) | (static_cast<uint64_t>(b[1] & 0x3ffffu) << 32u);
+						const uint32_t sem_op  = b[2] >> 29u;
+						if (counter == 0) break;
+						if (sem_op == 6) { // signal: set to 1, or count up
+							Write64(counter, (b[2] & 0x100000u) != 0 ? 1 : Read64(counter) + 1);
+						} else if (sem_op == 7) { // wait until it isn't 0, then count down
+							GpuWait w;
+							w.kind = GpuWait::kSemaphore;
+							w.addr = counter;
+							if (must_wait(w)) return false;
+							if (const uint64_t v = Read64(counter); v != 0) Write64(counter, v - 1);
+						}
+					}
+					break;
+				case 0x59: // REWIND: waits until the CPU marks the packet valid (bit 31)
+					if (avail >= 1 && (b[0] & 0x80000000u) == 0) {
+						GpuWait w;
+						w.kind = GpuWait::kRewind;
+						w.addr = cur.addr + 4ull * (dw + 1);
+						if (must_wait(w)) return false;
+					}
+					break;
+				case 0x3F: // INDIRECT_BUFFER: addr lo, addr hi, control (size, bit 20: chain)
 				case 0x33:
 					if (avail >= 3 && size == 4) {
-						GpuProcess((b[0] & ~3u) | (static_cast<uint64_t>(b[1]) << 32u), b[2] & 0xfffffu,
-						           depth + 1, compute);
+						next  = {(b[0] & ~3u) | (static_cast<uint64_t>(b[1]) << 32u), b[2] & 0xfffffu};
+						chain = (b[2] & (1u << 20u)) != 0;
 					} else if (op == 0x3F && size == 14 && avail >= 13) {
-						// sceAgcCbBranch: a compare picks the "then" or (mode 2) the "else" buffer.
+						// sceAgcCbBranch: a compare picks the "then" or (mode 2) the "else" buffer, chained.
 						const uint64_t compare = (b[1] & 0xfffffff8u) | (static_cast<uint64_t>(b[2]) << 32u);
 						uint64_t       value   = 0;
 						if (compare != 0 && kyty_cpu_read(compare, &value, 8) == 0) {
 							const uint64_t mask = b[3] | (static_cast<uint64_t>(b[4]) << 32u);
 							const uint64_t ref  = b[5] | (static_cast<uint64_t>(b[6]) << 32u);
 							if (GpuCompare(value, ref, mask, (b[0] >> 8u) & 7u)) {
-								GpuProcess((b[7] & ~3u) | (static_cast<uint64_t>(b[8]) << 32u), b[9] & 0xfffffu, depth + 1, compute);
+								next = {(b[7] & ~3u) | (static_cast<uint64_t>(b[8]) << 32u), b[9] & 0xfffffu};
 							} else if ((b[0] & 3u) == 2u) {
-								GpuProcess((b[10] & ~3u) | (static_cast<uint64_t>(b[11]) << 32u), b[12] & 0xfffffu, depth + 1, compute);
+								next = {(b[10] & ~3u) | (static_cast<uint64_t>(b[11]) << 32u), b[12] & 0xfffffu};
 							}
+							chain = true;
 						}
 					}
 					break;
@@ -2476,10 +2623,10 @@ void GpuProcess(uint64_t addr, uint32_t num_dw, int depth = 0, bool compute = fa
 					if (((header >> 2u) & 0x3fu) == Libs::Graphics::Pm4::R_CONTEXT_STATE && avail >= 1) GpuContextState(b[0]);
 					break;
 				case 0x76: // SET_SH_REG
-					if (avail >= 1 && size >= 2) GpuSetRegs(g_regs.sh.data(), 0x400, b[0] & ~kRegSelectorMask, b + 1, std::min(size - 2, avail - 1));
+					if (avail >= 1 && size >= 2) GpuSetRegs(g_regs->sh.data(), 0x400, b[0] & ~kRegSelectorMask, b + 1, std::min(size - 2, avail - 1));
 					break;
 				case 0x69: // SET_CONTEXT_REG
-					if (avail >= 1 && size >= 2) GpuSetRegs(g_regs.cx.data(), 0x400, b[0] & ~kRegSelectorMask, b + 1, std::min(size - 2, avail - 1), g_regs.cx_set.data());
+					if (avail >= 1 && size >= 2) GpuSetRegs(g_regs->cx.data(), 0x400, b[0] & ~kRegSelectorMask, b + 1, std::min(size - 2, avail - 1), g_regs->cx_set.data());
 					break;
 				case 0x79: case 0x7A: // SET_UCONFIG_REG(_INDEX)
 					// Tagged driver operations have R = 1 in a DCB, any R on a compute queue.
@@ -2490,13 +2637,13 @@ void GpuProcess(uint64_t addr, uint32_t num_dw, int depth = 0, bool compute = fa
 							break;
 						}
 					}
-					if (avail >= 1 && size >= 2) GpuSetRegs(g_regs.uc.data(), 0x1000, b[0] & 0x0fffffffu & ~kRegSelectorMask, b + 1, std::min(size - 2, avail - 1));
+					if (avail >= 1 && size >= 2) GpuSetRegs(g_regs->uc.data(), 0x1000, b[0] & 0x0fffffffu & ~kRegSelectorMask, b + 1, std::min(size - 2, avail - 1));
 					break;
-				case 0x63: if (avail >= 4) GpuSetRegsIndirect(g_regs.sh.data(), 0x400, b); break; // SET_SH_REG_INDIRECT
-				case 0x9F: if (avail >= 4) GpuSetRegsIndirect(g_regs.cx.data(), 0x400, b, g_regs.cx_set.data()); break; // SET_CONTEXT_REG_INDIRECT
-				case 0x26: if (avail >= 2) g_regs.index_base = b[0] | (static_cast<uint64_t>(b[1]) << 32u); break; // INDEX_BASE
-				case 0x2A: if (avail >= 1) g_regs.index_type = b[0]; break; // INDEX_TYPE
-				case 0x2F: if (avail >= 1) g_regs.instances = b[0]; break; // NUM_INSTANCES
+				case 0x63: if (avail >= 4) GpuSetRegsIndirect(g_regs->sh.data(), 0x400, b); break; // SET_SH_REG_INDIRECT
+				case 0x9F: if (avail >= 4) GpuSetRegsIndirect(g_regs->cx.data(), 0x400, b, g_regs->cx_set.data()); break; // SET_CONTEXT_REG_INDIRECT
+				case 0x26: if (avail >= 2) g_regs->index_base = b[0] | (static_cast<uint64_t>(b[1]) << 32u); break; // INDEX_BASE
+				case 0x2A: if (avail >= 1) g_regs->index_type = b[0]; break; // INDEX_TYPE
+				case 0x2F: if (avail >= 1) g_regs->instances = b[0]; break; // NUM_INSTANCES
 				case 0x2D: // DRAW_INDEX_AUTO: count, initiator
 					g_gpu_draws++;
 					if (avail >= 1) GpuRecordDraw(b[0], 0);
@@ -2521,14 +2668,69 @@ void GpuProcess(uint64_t addr, uint32_t num_dw, int depth = 0, bool compute = fa
 			g_gpu_unknown++;
 			size = 1;
 		}
-		dw += std::max<uint32_t>(size, 1);
+		// `cur` is still the innermost buffer: nothing was pushed yet.
+		cur.offset = dw + std::max<uint32_t>(size, 1);
+		if (next.addr != 0 && next.num_dw != 0) {
+			if (chain) {
+				ex.stack.back() = std::move(next);
+			} else if (ex.stack.size() < 16) {
+				ex.stack.push_back(std::move(next));
+			}
+		}
 	}
+	return true;
+}
+
+// Runs what the queues can: blocked submissions whose condition now holds, then what waited
+// behind them, until no queue moves.
+void PumpGpuQueues() {
+	if (g_gpu_queued == 0) return;
+	for (int pass = 0; pass < 64; ++pass) {
+		const uint64_t steps = g_gpu_steps;
+		for (auto& [queue, list]: g_gpu_queues) {
+			while (!list.empty()) {
+				GpuExecution& ex = list.front();
+				if (ex.blocked) {
+					if (!GpuWaitPasses(ex.wait)) {
+						if (NowMs() - ex.wait.since < kGpuWaitTimeoutMs) break;
+						g_gpu_waits_timed_out++;
+						std::printf("GPU queue %u gave up waiting on 0x%llx after %.0f s; carrying on\n", queue,
+						            static_cast<unsigned long long>(ex.wait.addr), kGpuWaitTimeoutMs / 1000);
+						ex.force = true;
+					}
+					ex.blocked = false;
+					for (auto& c: ex.stack) c.data.clear(); // the program may have changed them meanwhile
+				}
+				if (!GpuExecute(ex)) break;
+				list.pop_front();
+				g_gpu_queued--;
+			}
+		}
+		if (g_gpu_steps == steps) break;
+	}
+}
+
+// A submission goes to the back of its queue and runs at once unless the queue is waiting.
+void GpuEnqueue(uint64_t addr, uint32_t num_dw, uint32_t queue) {
+	g_gpu_submits++;
+	if (addr == 0 || num_dw == 0) return;
+	GpuExecution ex;
+	ex.queue = queue;
+	ex.stack.push_back({addr, num_dw});
+	g_gpu_queues[queue].push_back(std::move(ex));
+	g_gpu_queued++;
+	PumpGpuQueues();
+}
+
+// KytyPS5's queue number for a driver queue: 0x20..0x57 are compute queues 1 and on.
+uint32_t GpuQueueFor(uint32_t driver_queue, bool compute) {
+	if (driver_queue >= 0x20 && driver_queue < 0x58) return 1 + driver_queue - 0x20;
+	return compute ? 1 : 0;
 }
 
 // Packet { uint32_t* addr; uint32_t dw_num; uint8_t flags; }
 Action AgcDriverSubmitDcb(const uint64_t* a, uint64_t* r) {
-	g_gpu_submits++;
-	GpuProcess(Read64(a[0]), Read32(a[0] + 8));
+	GpuEnqueue(Read64(a[0]), Read32(a[0] + 8), 0);
 	*r = kOk;
 	return Action::Return;
 }
@@ -2540,25 +2742,22 @@ Action AgcDriverSubmitMultiDcbs(const uint64_t* a, uint64_t* r) { // (addrs*, si
 		return Action::Return;
 	}
 	for (uint32_t i = 0; i < count; i++) {
-		g_gpu_submits++;
-		GpuProcess(Read64(a[0] + 8ull * i), Read32(a[1] + 4ull * i));
+		GpuEnqueue(Read64(a[0] + 8ull * i), Read32(a[1] + 4ull * i), 0);
 	}
 	*r = kOk;
 	return Action::Return;
 }
-// The queue context names its queue at +4; queues 0x20..0x57 are asynchronous compute
+// The queue context names its driver queue at +4; queues 0x20..0x57 are asynchronous compute
 // (get_driver_queue and submit_command_buffer in src/libs/agc.cpp).
-bool IsComputeQueue(uint64_t queue_context) {
-	const uint32_t queue = Read32(queue_context + 4);
-	return queue >= 0x20 && queue < 0x58;
+uint32_t QueueOfContext(uint64_t queue_context) {
+	return GpuQueueFor(Read32(queue_context + 4), false);
 }
 Action AgcDriverSubmitCommandBuffer(const uint64_t* a, uint64_t* r) { // (queue_ctx, packet)
 	if (a[0] == 0 || a[1] == 0) {
 		*r = kErrInval;
 		return Action::Return;
 	}
-	g_gpu_submits++;
-	GpuProcess(Read64(a[1]), Read32(a[1] + 8), 0, IsComputeQueue(a[0]));
+	GpuEnqueue(Read64(a[1]), Read32(a[1] + 8), QueueOfContext(a[0]));
 	*r = kOk;
 	return Action::Return;
 }
@@ -2568,18 +2767,16 @@ Action AgcDriverSubmitMultiCommandBuffers(const uint64_t* a, uint64_t* r) { // (
 		*r = count == 0 ? kAgcErrEmptySubmit : kErrInval;
 		return Action::Return;
 	}
-	const bool compute = IsComputeQueue(a[0]);
+	const uint32_t queue = QueueOfContext(a[0]);
 	for (uint32_t i = 0; i < count; i++) {
-		g_gpu_submits++;
-		GpuProcess(Read64(a[1] + 8ull * i), Read32(a[2] + 4ull * i), 0, compute);
+		GpuEnqueue(Read64(a[1] + 8ull * i), Read32(a[2] + 4ull * i), queue);
 	}
 	*r = kOk;
 	return Action::Return;
 }
 Action AgcDriverSubmitAcb(const uint64_t* a, uint64_t* r) { // (queue, packet)
 	if (a[1] != 0) {
-		g_gpu_submits++;
-		GpuProcess(Read64(a[1]), Read32(a[1] + 8), 0, true);
+		GpuEnqueue(Read64(a[1]), Read32(a[1] + 8), GpuQueueFor(static_cast<uint32_t>(a[0]), true));
 	}
 	*r = kOk;
 	return Action::Return;
@@ -4780,7 +4977,11 @@ void Reset(const Context& ctx) {
 
 	g_equeues.clear();
 	g_gpu_submits = g_gpu_packets = g_gpu_draws = g_gpu_dispatches = g_gpu_labels = g_gpu_unknown = 0;
-	g_regs = {};
+	g_queue_regs.clear();
+	g_regs = &g_queue_regs[0];
+	g_gpu_queues.clear();
+	g_gpu_queued = 0;
+	g_gpu_waits = g_gpu_waits_timed_out = 0;
 	g_draws.clear();
 	g_deferred.clear();
 	g_draw_batch = 0;
@@ -4902,6 +5103,7 @@ void CompleteDrawBatch(uint32_t batch) {
 		}
 	}
 	g_deferred.erase(g_deferred.begin(), g_deferred.begin() + static_cast<ptrdiff_t>(done));
+	PumpGpu(); // submissions waiting on those labels
 }
 
 GpuStats GetGpuStats() {
@@ -5195,9 +5397,31 @@ Action LoadModuleThenReturn(const std::string& guest_path, uint64_t ret, uint64_
 const Context& HleContext() {
 	return g_ctx;
 }
-void GpuSubmit(uint64_t addr, uint32_t num_dw, bool compute) {
-	g_gpu_submits++;
-	GpuProcess(addr, num_dw, 0, compute);
+void GpuSubmit(uint64_t addr, uint32_t num_dw, uint32_t driver_queue, bool compute) {
+	GpuEnqueue(addr, num_dw, GpuQueueFor(driver_queue, compute));
+}
+
+std::vector<GpuWait> GetGpuWaits() {
+	std::vector<GpuWait> out;
+	for (const auto& [queue, list]: g_gpu_queues) {
+		if (list.empty() || !list.front().blocked) continue;
+		out.push_back(list.front().wait);
+		out.back().queue   = queue;
+		out.back().pending = static_cast<uint32_t>(list.size());
+	}
+	return out;
+}
+
+GpuQueueStats GetGpuQueueStats() {
+	return {g_gpu_queued, g_gpu_waits, g_gpu_waits_timed_out};
+}
+
+void PumpGpu() {
+	PumpGpuQueues();
+}
+
+double NowMsForReport() {
+	return NowMs();
 }
 uint64_t PosixResult(uint64_t v) {
 	return ToPosix(v);

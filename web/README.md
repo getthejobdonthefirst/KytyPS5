@@ -442,10 +442,12 @@ arrays (with float arguments), and Ajm: a real ATRAC9 superframe whose decoded s
 LibAtrac9's on the desktop, MP3 and Opus frames, gapless decoding and sideband results;
 `tests/kernel_test.mjs` then checks the grains the ports played. `guest/json_test.c` (491 checks)
 parses, builds, copies, serializes and iterates Json2 values, `guest/np_test.c` (211 checks)
-drives the PSN libraries signed out, and `guest/agc_test.c` (612 checks) compares every packet the
+drives the PSN libraries signed out, and `guest/agc_test.c` (633 checks) compares every packet the
 Agc builders write with the encodings in KytyPS5's `agc.cpp`, patches packets, creates and fuses
 shaders, grows command buffers through guest callbacks (one of them nested in another) and runs
-command buffers with writes, branches, `COND_EXEC`, the driver's blocks and flips on both queues.
+command buffers with writes, branches, `COND_EXEC`, the driver's blocks, flips on both queues,
+and waits (`WAIT_REG_MEM` of both sizes, a semaphore signalled from a compute queue, `REWIND`)
+that hold their queue while other queues carry on.
 `guest/videoout_test.c` (178 checks) opens ports on each bus, registers and changes buffer sets,
 flips (with masters and slaves) and checks the flip and vblank status, the four kinds of events
 with their counts and data, and the output modes. `guest/pad_test.c` (228 checks) opens the
@@ -538,12 +540,24 @@ variable and get joined.
 
 `sceAgcDriverSubmitDcb`, `SubmitMultiDcbs`, `SubmitCommandBuffer(s)` and `SubmitAcb` hand the
 command buffers to a PM4 front end in `src/hle_kernel.cpp` that walks them like KytyPS5's
-`CommandProcessor` (`pm4Handlers.cpp`), following `INDIRECT_BUFFER` chains. It carries out the
-packets whose effects the CPU can see: `WRITE_DATA`, `DMA_DATA` copies and fills, and
-`RELEASE_MEM`/`EVENT_WRITE_EOP` fence labels (32-bit, 64-bit and clock) with interrupts that wake
-`sceAgcDriverAddEqEvent` queues. So programs that wait on GPU fences carry on. Draws and dispatches
-are counted (shown in `run.html`'s stats) but not rendered: that is the WebGPU renderer and shader
-translation still to come. `guest/make_gpu_test.py` and `tests/gpu_test.mjs` check the packets.
+`CommandProcessor` (`pm4Handlers.cpp`), following `INDIRECT_BUFFER` calls and chains. It carries
+out the packets whose effects the CPU can see: `WRITE_DATA`, `COPY_DATA`, `DMA_DATA` copies and
+fills, and `RELEASE_MEM`/`EVENT_WRITE_EOP` fence labels (32-bit, 64-bit and clock) with interrupts
+that wake `sceAgcDriverAddEqEvent` queues. So programs that wait on GPU fences carry on.
+`guest/make_gpu_test.py` and `tests/gpu_test.mjs` check the packets.
+
+The queues work like KytyPS5's `GuestGpu`: queue 0 is graphics and each driver compute queue
+(0x20 to 0x57) has its own, each with its own registers, running its submissions in order. A
+`WAIT_REG_MEM` (32 or 64-bit) whose compare fails, a `MEM_SEMAPHORE` wait on a zero counter or a
+`REWIND` not yet marked valid suspends the submission at that packet (KytyPS5's `SuspendPm4`),
+and the queue's later submissions wait behind it while other queues carry on. The condition is
+checked again whenever the guest calls a system function and when the page finishes a batch of
+GPU work; the submission then resumes from that packet, re-reading its command buffers. A label
+that a fence held for the browser GPU is about to write counts as written, since WebGPU runs the
+recorded work in order. A wait that nothing satisfies for 5 seconds is let through, with a line
+in the log, so that a label this build never writes doesn't stop the GPU for good (KytyPS5 would
+wait forever). Copy log lists each waiting queue: the packet, the address, the compare and what
+is in memory there.
 
 `src/hle_agc.cpp` ports libSceAgc, the library games build those command buffers with
 (`src/libs/agc.cpp`): all 184 of KytyPS5's functions besides the submits. The `Dcb`/`Acb`/`Cb`
@@ -663,8 +677,9 @@ until the page reports that batch's GPU work and write-backs are done (`complete
 only then is the label written and the graphics event triggered. A game polling or waiting on
 its fence keeps running in the meantime and sees the results once it is signalled. The "GPU
 compute dispatch test" program (`guest/make_compute_test.py`) stores 64 values with
-`buffer_store_dword`, spins on its label and exits with thread 5's value; `tests/compute_test.mjs`
-checks the deferral and the browser test checks the program exits with 105. Batches complete
+`buffer_store_dword`, spins on its label and exits with thread 5's value; a `WAIT_REG_MEM` for
+that label follows in its command buffer. `tests/compute_test.mjs` checks the deferral and that
+the wait passes while the label is held, and the browser test checks the program exits with 105. Batches complete
 in order, so a later batch with nothing to write back can't release an earlier batch's fence.
 
 The "GPU scissor, stencil and two render targets test" (`guest/make_raster_test.py`,
@@ -673,7 +688,7 @@ stencil test into two targets; only the left half of its triangle may end up col
 
 Not done yet: colour targets of different sizes, separate back-face stencil masks, dual-source
 blending, colour targets with unusual channel orders, shaders that write integer targets, indirect dispatches,
-GPU-side waits (`WAIT_REG_MEM`), depth buffers used as textures, and copying render targets back to guest memory
+depth buffers used as textures, and copying render targets back to guest memory
 for games that read them on the CPU.
 
 Shaders are cached the way KytyPS5's shader cache works: `kyty_web.wasm` extracts a shader's

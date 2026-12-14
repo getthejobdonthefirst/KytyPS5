@@ -1488,6 +1488,7 @@ void ResetAmpr() {
 
 void PumpBackground() {
 	PumpAll();
+	PumpGpu();
 }
 
 } // namespace WebHle

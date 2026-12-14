@@ -480,6 +480,14 @@ function describeActivity() {
 			`${t.detail ? ` ${t.detail}` : ''}; ${t.calls} calls${last}`);
 		if (t.stack.length) lines.push(`    return addresses: ${t.stack.join(', ')}`);
 	}
+	for (const w of a.gpuWaits ?? []) {
+		const what = w.kind === 'MEM_SEMAPHORE' ? `the semaphore at ${w.address} to be above 0`
+			: w.kind === 'REWIND' ? `the REWIND packet at ${w.address} to be marked valid`
+			: `(${w.address} & ${w.mask}) ${w.compare} ${w.reference}`;
+		lines.push(`  GPU queue ${w.queue} has waited ${(w.ms / 1000).toFixed(1)} s at ${w.kind} for ${what}` +
+			`${w.where ? ` (${w.where})` : ''}; the value there is ${w.value}; ${w.submissions} submission(s) queued`);
+	}
+	if (a.gpuWaitsTotal) lines.push(`  GPU waits so far: ${a.gpuWaitsTotal}, ${a.gpuWaitsTimedOut} given up after 5 s`);
 	return lines.join('\n');
 }
 
