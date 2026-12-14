@@ -4556,6 +4556,8 @@ void Reset(const Context& ctx) {
 	ResetSystem();
 	ResetAmpr();
 	ResetAudio();
+	ResetJson();
+	ResetNp();
 }
 
 void TakeDraws(std::vector<DrawRecord>* out) {
@@ -4730,7 +4732,7 @@ Handler Find(const std::string& nid) {
 	if (auto it = t.find(nid); it != t.end()) {
 		return it->second;
 	}
-	for (const HandlerTable* table: {&SystemTable(), &AmprTable(), &AudioTable()}) {
+	for (const HandlerTable* table: {&SystemTable(), &AmprTable(), &AudioTable(), &JsonTable(), &NpTable()}) {
 		if (auto it = table->find(nid); it != table->end()) {
 			return it->second;
 		}

@@ -125,6 +125,19 @@ void                ResetAmpr();
 const HandlerTable& AudioTable();
 void                ResetAudio();
 
+// --- Json2 (hle_json.cpp) ---
+
+const HandlerTable& JsonTable();
+void                ResetJson();
+// The string member `key` of the JSON object `doc`: false if `doc` isn't an object or the member
+// isn't a string.
+bool JsonStringMember(const std::string& doc, const std::string& key, std::string* value);
+
+// --- The PSN libraries (hle_np.cpp) ---
+
+const HandlerTable& NpTable();
+void                ResetNp();
+
 } // namespace WebHle
 
 #endif // KYTY_WEB_HLE_INTERNAL_H_

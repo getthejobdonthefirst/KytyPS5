@@ -321,7 +321,12 @@ each following the KytyPS5 function of the same name and registered under the sa
   and calls the game's callbacks once to say so, Net sockets exist but nothing arrives, numeric
   addresses resolve, Ssl and Http create contexts, templates, connections and requests whose
   sending times out, and NpManager answers that the user is signed out, through state callbacks
-  and requests.
+  and requests. The other PSN libraries (`src/hle_np.cpp`) follow: NpWebApi2 requests fail with
+  NOT_SIGNED_IN, NpAuth requests finish with SIGNED_OUT, the store dialog (NpCommerce) is
+  cancelled, NpEntitlementAccess reports the full game, KytyPS5's add-on licenses and no server
+  entitlements, NpGameIntent has no intent, and Universal Data System events (how PS5 games report
+  activity and unlock trophies) are accepted and checked. Trophy contexts register without the
+  game's trophy list, so they report no trophies.
 - **Save data:** saves are folders under `/ps5/savedata/<title id>` in the browser's file system,
   mounted at `/savedata0`-`15` as on KytyPS5 (create, open, unmount, delete, parameters, search
   with sorting and wildcards, save data memory, events). They last until the page is closed.
@@ -349,6 +354,13 @@ and `ajm.cpp`):
   ATRAC9 is decoded by LibAtrac9 through KytyPS5's own `AjmAt9Decoder`. MP3, AAC and Opus need
   FFmpeg on the desktop, so here their frames are found as KytyPS5 finds them and decoded to
   silence of the right length: the game's streams keep their pace, without sound.
+
+`src/hle_json.cpp` ports Json2 (`src/libs/libJson2.cpp`), `sce::Json`, the JSON library the PSN
+web APIs and many games use for their own data. A game builds its `Value`, `String`, `Array` and
+`Object` objects in its own memory with KytyPS5's layouts; their contents (string characters,
+array elements and the values in objects) live in guest memory too, so the pointers the library
+hands out work as the game expects, and freed contents are reused. Parsing types numbers as
+KytyPS5 does, and serializing escapes strings and writes reals that read back the same.
 
 At build time `tools/gen_nid_table.py` scans KytyPS5's `src/libs` for `LIB_NAME`/`LIB_FUNC` and
 writes `kyty_nids.json`, which maps the 1,833 NIDs KytyPS5 implements (`LIB_FUNC_POSIX_KERNEL`
@@ -385,7 +397,9 @@ pieces, and checks waits, counters, AMPR events, AMM mappings and thread-exit de
 `guest/audio2_test.c` (162 checks) drives AudioOut2 contexts, ports and the grain queue, speaker
 arrays (with float arguments), and Ajm: a real ATRAC9 superframe whose decoded samples must match
 LibAtrac9's on the desktop, MP3 and Opus frames, gapless decoding and sideband results;
-`tests/kernel_test.mjs` then checks the grains the ports played. `tests/module_test.mjs` also checks that a
+`tests/kernel_test.mjs` then checks the grains the ports played. `guest/json_test.c` (491 checks)
+parses, builds, copies, serializes and iterates Json2 values, and `guest/np_test.c` (211 checks)
+drives the PSN libraries signed out. `tests/module_test.mjs` also checks that a
 program can call a function in a module it loads at run time, and that the function's
 `__tls_get_addr` gets the module's own TLS rather than the program's.
 
@@ -400,6 +414,8 @@ node web/tests/kernel_test.mjs
 node web/tests/kernel_test.mjs system_test.elf
 node web/tests/kernel_test.mjs ampr_test.elf
 node web/tests/kernel_test.mjs audio2_test.elf
+node web/tests/kernel_test.mjs json_test.elf
+node web/tests/kernel_test.mjs np_test.elf
 python3 web/guest/make_video_test.py /tmp/videotest && node web/tests/video_test.mjs /tmp/videotest
 python3 web/guest/make_gpu_test.py /tmp/gputest && node web/tests/gpu_test.mjs /tmp/gputest
 python3 web/guest/make_audio_test.py /tmp/audiotest && node web/tests/audio_test.mjs /tmp/audiotest
@@ -570,16 +586,17 @@ pipeline (`tests/draw_test.mjs` checks this).
 ## Status
 
 What runs in the browser today: loading decrypted PS5 executables and the game's own modules,
-linking (including modules loaded at run time), TLS, about 890 system functions (all of
+linking (including modules loaded at run time), TLS, about 1,080 system functions (all of
 KytyPS5's libkernel and POSIX ones except `sceKernelAio*`, VideoOut, AGC, Pad, AudioOut, AudioOut2,
-Ajm, Ampr, and the services, PlayGo, Rtc, offline network and PSN, save data and dialog libraries), threads
+Ajm, Ampr, Json2, and the services, PlayGo, Rtc, offline network and PSN, save data and dialog
+libraries), threads
 taking turns on one core, game files read on demand, CPU-drawn frames on the canvas, GPU draws and
 compute dispatches through WebGPU, sound through WebAudio and controller input, with x86-64 code
 translated to WebAssembly at roughly 400 million instructions per second.
 
 What doesn't: much of what the PS5 GPU draws (see "Not done yet" above), MP3, AAC and Opus sound
 (decoded as silence), video decoding, a real network, the remaining system libraries (AGC command
-builders, Json2, NpWebApi2, Audiodec, voice, IME and others), translating AVX code (it runs in
+builders, the trophy list, Audiodec, voice, IME and others), translating AVX code (it runs in
 the interpreter), and real parallelism. In practice a commercial game soon calls functions the browser build doesn't have. By default those
 return 0 and the game runs on, which gets it further but often into a crash or a wait that never
 ends; the log lists every function it skipped.

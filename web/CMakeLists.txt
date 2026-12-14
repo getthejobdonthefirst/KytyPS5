@@ -134,6 +134,8 @@ add_executable(kyty_web
 	src/hle_system.cpp
 	src/hle_ampr.cpp
 	src/hle_audio.cpp
+	src/hle_json.cpp
+	src/hle_np.cpp
 	src/shader_web.cpp
 	src/texture_web.cpp
 	${KYTY_ROOT}/src/graphics/guest_gpu/tile.cpp
