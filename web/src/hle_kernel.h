@@ -65,6 +65,12 @@ struct Frame {
 // Takes the frame submitted since the last call, if any.
 bool TakeFrame(Frame* out);
 
+// GPU command buffers seen so far.
+struct GpuStats {
+	uint64_t submits = 0, packets = 0, draws = 0, dispatches = 0, labels = 0;
+};
+GpuStats GetGpuStats();
+
 // Controller state from the page (ScePadData fields; sticks 0..255 with 128 centered).
 struct PadState {
 	uint32_t buttons = 0;

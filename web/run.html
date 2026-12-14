@@ -304,6 +304,11 @@ async function serveRead(gen) {
 }
 let bytesRead = 0;
 
+function describeGpu() {
+	const [submits, packets, draws, dispatches] = kyty.gpuStats().split('/').map(Number);
+	return submits ? `GPU: ${submits} submits, ${packets} packets, ${draws} draws, ${dispatches} dispatches (not drawn yet)` : 'no GPU work';
+}
+
 function describeThreads() {
 	const [running, blocked, sleeping, finished] = kyty.threadStats().split('/').map(Number);
 	const total = running + blocked + sleeping + finished;
@@ -319,7 +324,7 @@ function updateStats(force = false) {
 	const fps = (frames - lastStats.frames) / dt;
 	const mips = (insns - lastStats.insns) / dt / 1e6;
 	$('stats').textContent = `${fps.toFixed(1)} fps · ${mips.toFixed(1)} million x86 instructions/s · ` +
-		`${(insns / 1e6).toFixed(1)}M executed · ${kyty.jitBlocks()} translated blocks · ${kyty.hleCalls()} system calls · ${describeThreads()} · ${bytesRead < 1048576 ? bytesRead + ' bytes' : (bytesRead / 1048576).toFixed(1) + ' MB'} read from the game folder · rip ${kyty.guestIp()}`;
+		`${(insns / 1e6).toFixed(1)}M executed · ${kyty.jitBlocks()} translated blocks · ${kyty.hleCalls()} system calls · ${describeThreads()} · ${describeGpu()} · ${bytesRead < 1048576 ? bytesRead + ' bytes' : (bytesRead / 1048576).toFixed(1) + ' MB'} read from the game folder · rip ${kyty.guestIp()}`;
 	lastStats = { time: now, frames, insns };
 }
 

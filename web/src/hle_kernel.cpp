@@ -3,6 +3,7 @@
 #include "hle_kernel.h"
 
 #include "guest_cpu.h"
+#include "graphics/guest_gpu/pm4.h"
 
 #include <emscripten.h>
 #include <emscripten/html5.h>
@@ -1059,6 +1060,178 @@ Action UserServiceGetUserName(const uint64_t* a, uint64_t* r) { // (id, char*, s
 	return Action::Return;
 }
 
+// --- GPU command processor front end (src/libs/agc.cpp submits, pm4Handlers.cpp) ---
+//
+// Command buffers the program submits are walked packet by packet, as CommandProcessor does. The
+// packets that touch memory the CPU can see are carried out here: WRITE_DATA, DMA_DATA copies and
+// fills, and RELEASE_MEM / EVENT_WRITE_EOP labels and interrupts, so programs waiting on GPU fences
+// carry on. Draws and dispatches are only counted: rendering them needs the WebGPU renderer.
+
+constexpr int16_t kEvfiltGraphics = -14;
+
+uint64_t g_gpu_submits = 0, g_gpu_packets = 0, g_gpu_draws = 0, g_gpu_dispatches = 0;
+uint64_t g_gpu_labels = 0, g_gpu_unknown = 0;
+
+void GpuReleaseMem(uint32_t data_sel, uint32_t int_sel, uint64_t addr, uint64_t data) {
+	g_gpu_labels++;
+	if (addr != 0 && int_sel != 4) {
+		switch (data_sel) {
+			case 1: Write32(addr, static_cast<uint32_t>(data)); break;
+			case 3: data = NowNs() / 10; [[fallthrough]]; // 100 MHz reference clock
+			case 2: Write64(addr, data); break;
+			default: break;
+		}
+	}
+	if (int_sel != 0 && int_sel != 3) {
+		for (auto& [h, events]: g_equeues) {
+			for (auto& e: events) {
+				if (e.filter == kEvfiltGraphics) {
+					e.triggered = true;
+				}
+			}
+		}
+	}
+}
+
+void GpuDmaData(const uint32_t* b) {
+	const uint32_t control = b[0], control2 = b[5];
+	const uint64_t src = b[1] | (static_cast<uint64_t>(b[2]) << 32u);
+	const uint64_t dst = b[3] | (static_cast<uint64_t>(b[4]) << 32u);
+	const uint32_t n   = control2 & 0x03ffffffu;
+	const uint32_t dst_sel = ((control >> 20u) & 0x3u) | ((control2 >> 25u) & 0x4u) | ((control2 >> 26u) & 0x8u);
+	const uint32_t src_sel = ((control >> 29u) & 0x3u) | ((control2 >> 24u) & 0x4u) | ((control2 >> 25u) & 0x8u);
+	if (dst_sel != 0 || n == 0 || n > (64u << 20u)) {
+		return; // only memory destinations
+	}
+	std::vector<uint8_t> buf(n);
+	if (src_sel == 0) {
+		kyty_cpu_read(src, buf.data(), n);
+	} else if (src_sel == 2) { // fill with the 32-bit value in the source address field
+		const uint32_t v = b[1];
+		for (uint32_t i = 0; i + 4 <= n; i += 4) {
+			std::memcpy(buf.data() + i, &v, 4);
+		}
+	} else {
+		return;
+	}
+	kyty_cpu_write(dst, buf.data(), n);
+}
+
+void GpuProcess(uint64_t addr, uint32_t num_dw, int depth = 0) {
+	if (addr == 0 || num_dw == 0 || num_dw > (16u << 20u) || depth > 8) {
+		return;
+	}
+	std::vector<uint32_t> cmd(num_dw);
+	if (kyty_cpu_read(addr, cmd.data(), num_dw * 4ull) != 0) {
+		return;
+	}
+	for (uint32_t dw = 0; dw < num_dw;) {
+		const uint32_t header = cmd[dw];
+		const uint32_t type   = header >> 30u;
+		uint32_t       size   = 1;
+		if (type == 3) {
+			size = Libs::Graphics::Pm4::PacketSizeDw(header);
+			const uint32_t op = (header >> 8u) & 0xffu;
+			const uint32_t* b  = cmd.data() + dw + 1;
+			const uint32_t avail = num_dw - dw - 1;
+			g_gpu_packets++;
+			switch (op) {
+				case 0x37: // WRITE_DATA: control, addr lo, addr hi, data...
+					if (avail >= 3 && size >= 4) {
+						const uint64_t dst = b[1] | (static_cast<uint64_t>(b[2]) << 32u);
+						kyty_cpu_write(dst, b + 3, (size - 4) * 4ull);
+					}
+					break;
+				case 0x50: if (avail >= 6) GpuDmaData(b); break;
+				case 0x49: // RELEASE_MEM
+					if (avail >= 6) {
+						GpuReleaseMem((b[1] >> 29u) & 7u, (b[1] >> 24u) & 7u,
+						              (b[2] & ~3u) | (static_cast<uint64_t>(b[3]) << 32u),
+						              b[4] | (static_cast<uint64_t>(b[5]) << 32u));
+					}
+					break;
+				case 0x47: // EVENT_WRITE_EOP: event, addr lo, addr hi | sel, data lo, data hi
+					if (avail >= 5) {
+						GpuReleaseMem((b[2] >> 29u) & 7u, (b[2] >> 24u) & 3u,
+						              (b[1] & ~3u) | (static_cast<uint64_t>(b[2] & 0xffffu) << 32u),
+						              b[3] | (static_cast<uint64_t>(b[4]) << 32u));
+					}
+					break;
+				case 0x3F: // INDIRECT_BUFFER
+				case 0x33:
+					if (avail >= 3 && size == 4) {
+						GpuProcess((b[0] & ~3u) | (static_cast<uint64_t>(b[1]) << 32u), b[2] & 0xfffffu,
+						           depth + 1);
+					}
+					break;
+				case 0x24: case 0x25: case 0x27: case 0x2C: case 0x2D: case 0x35: case 0x38: case 0x3A:
+					g_gpu_draws++;
+					break;
+				case 0x15: case 0x16: case 0x8D: g_gpu_dispatches++; break;
+				default: break;
+			}
+		} else if (type == 2) {
+			size = 1; // filler
+		} else {
+			g_gpu_unknown++;
+			size = 1;
+		}
+		dw += std::max<uint32_t>(size, 1);
+	}
+}
+
+// Packet { uint32_t* addr; uint32_t dw_num; uint8_t flags; }
+Action AgcDriverSubmitDcb(const uint64_t* a, uint64_t* r) {
+	g_gpu_submits++;
+	GpuProcess(Read64(a[0]), Read32(a[0] + 8));
+	*r = kOk;
+	return Action::Return;
+}
+Action AgcDriverSubmitMultiDcbs(const uint64_t* a, uint64_t* r) { // (addrs*, sizes*, count)
+	for (uint32_t i = 0; i < static_cast<uint32_t>(a[2]); i++) {
+		g_gpu_submits++;
+		GpuProcess(Read64(a[0] + 8ull * i), Read32(a[1] + 4ull * i));
+	}
+	*r = kOk;
+	return Action::Return;
+}
+Action AgcDriverSubmitCommandBuffer(const uint64_t* a, uint64_t* r) { // (queue_ctx, packet)
+	g_gpu_submits++;
+	GpuProcess(Read64(a[1]), Read32(a[1] + 8));
+	*r = kOk;
+	return Action::Return;
+}
+Action AgcDriverSubmitMultiCommandBuffers(const uint64_t* a, uint64_t* r) { // (ctx, addrs*, sizes*, n)
+	for (uint32_t i = 0; i < static_cast<uint32_t>(a[3]); i++) {
+		g_gpu_submits++;
+		GpuProcess(Read64(a[1] + 8ull * i), Read32(a[2] + 4ull * i));
+	}
+	*r = kOk;
+	return Action::Return;
+}
+Action AgcDriverSubmitAcb(const uint64_t* a, uint64_t* r) { // (queue, packet)
+	if (a[1] != 0) {
+		g_gpu_submits++;
+		GpuProcess(Read64(a[1]), Read32(a[1] + 8));
+	}
+	*r = kOk;
+	return Action::Return;
+}
+Action AgcDriverAddEqEvent(const uint64_t* a, uint64_t* r) { // (eq, id, udata)
+	AddEvent(a[0], kEvfiltGraphics, static_cast<uint32_t>(a[1]), a[2]);
+	for (auto& e: g_equeues[a[0]]) {
+		if (e.filter == kEvfiltGraphics && e.ident == static_cast<uint32_t>(a[1])) {
+			e.data = static_cast<uint32_t>(a[1]);
+		}
+	}
+	*r = kOk;
+	return Action::Return;
+}
+Action AgcDriverGetEqEventType(const uint64_t* a, uint64_t* r) {
+	*r = Read64(a[0] + 16);
+	return Action::Return;
+}
+
 // --- Memory (src/kernel/memory.cpp) ---
 
 
@@ -1477,6 +1650,16 @@ const std::map<std::string, Handler>& Table() {
 	    {"MTxxrOCeSig", ReturnZero},               // sceVideoOutSetWindowModeMargins
 	    {"pv9CI5VC+R0", ReturnZero},               // sceVideoOutAdjustColor
 	    {"DYhhWbJSeRg", ReturnZero},               // sceVideoOutColorSettingsSetGamma
+	    // AGC driver (GPU submits)
+	    {"UglJIZjGssM", AgcDriverSubmitDcb},                 // sceAgcDriverSubmitDcb
+	    {"6UzEidRZwkg", AgcDriverSubmitMultiDcbs},           // sceAgcDriverSubmitMultiDcbs
+	    {"b4fpgH5ZXxQ", AgcDriverSubmitCommandBuffer},       // sceAgcDriverSubmitCommandBuffer
+	    {"Fj7r9EHzF38", AgcDriverSubmitMultiCommandBuffers}, // sceAgcDriverSubmitMultiCommandBuffers
+	    {"gSRnr79F8tQ", AgcDriverSubmitAcb},                 // sceAgcDriverSubmitAcb
+	    {"w2rJhmD+dsE", AgcDriverAddEqEvent},                // sceAgcDriverAddEqEvent
+	    {"5CdQTZIQPxM", AgcDriverGetEqEventType},            // sceAgcDriverGetEqEventType
+	    {"DL2RXaXOy88", ReturnZero},                         // sceAgcDriverDeleteEqEvent
+	    {"Ddwk4gLT5j0", ReturnZero},                         // sceAgcDriverIsCaptureInProgress
 	    // Pad, UserService
 	    {"hv1luiJrqQM", ReturnZero},               // scePadInit
 	    {"xk0AcarP3V4", PadOpen},                  // scePadOpen
@@ -1552,6 +1735,7 @@ void Reset(const Context& ctx) {
 	g_next_fd = 3;
 
 	g_equeues.clear();
+	g_gpu_submits = g_gpu_packets = g_gpu_draws = g_gpu_dispatches = g_gpu_labels = g_gpu_unknown = 0;
 	g_flip_count     = 0;
 	g_vblank_count   = 0;
 	g_current_buffer = -1;
@@ -1600,6 +1784,10 @@ void Reset(const Context& ctx) {
 	kyty_cpu_map(kCode, 0x1000, KYTY_CPU_PROT_READ | KYTY_CPU_PROT_EXEC);
 	kyty_cpu_write(kCallVoidAndReturn0, kTrampoline, sizeof(kTrampoline));
 	kyty_cpu_write(kCallInitReturnHandle, kInitTrampoline, sizeof(kInitTrampoline));
+}
+
+GpuStats GetGpuStats() {
+	return {g_gpu_submits, g_gpu_packets, g_gpu_draws, g_gpu_dispatches, g_gpu_labels};
 }
 
 bool TakeFrame(Frame* out) {

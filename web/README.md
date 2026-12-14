@@ -245,6 +245,7 @@ python3 web/guest/make_hle_test.py /tmp/hletest && node web/tests/hle_test.mjs /
 python3 web/guest/make_thread_test.py /tmp/threadtest && node web/tests/thread_test.mjs /tmp/threadtest
 python3 web/guest/make_module_test.py /tmp/moduletest && node web/tests/module_test.mjs /tmp/moduletest
 python3 web/guest/make_video_test.py /tmp/videotest && node web/tests/video_test.mjs /tmp/videotest
+python3 web/guest/make_gpu_test.py /tmp/gputest && node web/tests/gpu_test.mjs /tmp/gputest
 ```
 
 ### Display and controller
@@ -268,6 +269,17 @@ waits for the flip event, turning green while Cross is held.
 `guest/make_thread_test.py` starts two threads that increment a shared counter under a mutex,
 yielding inside the critical section so a broken mutex would lose updates, then signal a condition
 variable and get joined.
+
+### GPU command buffers
+
+`sceAgcDriverSubmitDcb`, `SubmitMultiDcbs`, `SubmitCommandBuffer(s)` and `SubmitAcb` hand the
+command buffers to a PM4 front end in `src/hle_kernel.cpp` that walks them like KytyPS5's
+`CommandProcessor` (`pm4Handlers.cpp`), following `INDIRECT_BUFFER` chains. It carries out the
+packets whose effects the CPU can see: `WRITE_DATA`, `DMA_DATA` copies and fills, and
+`RELEASE_MEM`/`EVENT_WRITE_EOP` fence labels (32-bit, 64-bit and clock) with interrupts that wake
+`sceAgcDriverAddEqEvent` queues. So programs that wait on GPU fences carry on. Draws and dispatches
+are counted (shown in `run.html`'s stats) but not rendered: that is the WebGPU renderer and shader
+translation still to come. `guest/make_gpu_test.py` and `tests/gpu_test.mjs` check the packets.
 
 ## Status
 

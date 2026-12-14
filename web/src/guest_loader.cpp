@@ -749,6 +749,13 @@ void SetPad(int buttons, int lx, int ly, int rx, int ry, int l2, int r2) {
 	WebHle::SetPad(p);
 }
 
+// GPU command stats: "submits/packets/draws/dispatches/labels".
+std::string GpuStats() {
+	const auto g = WebHle::GetGpuStats();
+	return std::to_string(g.submits) + "/" + std::to_string(g.packets) + "/" + std::to_string(g.draws) +
+	       "/" + std::to_string(g.dispatches) + "/" + std::to_string(g.labels);
+}
+
 double HleCalls() {
 	return static_cast<double>(WebHle::CallCount());
 }
@@ -802,6 +809,7 @@ EMSCRIPTEN_BINDINGS(kyty_web_guest) {
 	emscripten::function("hleCalls", &HleCalls);
 	emscripten::function("threadStats", &ThreadStats);
 	emscripten::function("getFrame", &GetFrame);
+	emscripten::function("gpuStats", &GpuStats);
 	emscripten::function("setPad", &SetPad);
 	emscripten::function("addLazyFile", &AddLazyFile);
 	emscripten::function("clearLazyFiles", &WebHle::ClearLazyFiles);
