@@ -10,6 +10,7 @@
 
 #include <cerrno>
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -1117,6 +1118,71 @@ void GpuDmaData(const uint32_t* b) {
 	kyty_cpu_write(dst, buf.data(), n);
 }
 
+// Register state for draws (pm4Handlers.cpp CpOpSetShaderReg / CpOpSetContextReg and friends).
+struct GpuRegisters {
+	std::array<uint32_t, 0x400>  sh {};
+	std::array<uint32_t, 0x400>  cx {};
+	std::array<uint32_t, 0x1000> uc {};
+	uint64_t index_base = 0;
+	uint32_t index_type = 0, instances = 1;
+};
+GpuRegisters             g_regs;
+std::vector<DrawRecord>  g_draws;
+
+constexpr uint32_t kRegSelectorMask = 0x70000000u;
+
+void GpuSetRegs(uint32_t* file, uint32_t file_size, uint32_t offset, const uint32_t* values, uint32_t count) {
+	for (uint32_t i = 0; i < count; ++i)
+		if (offset + i < file_size) file[offset + i] = values[i];
+}
+
+// SET_*_REG_INDIRECT: pairs of (offset, value) in memory.
+void GpuSetRegsIndirect(uint32_t* file, uint32_t file_size, const uint32_t* b) {
+	const uint64_t addr  = (b[0] & 0xfffffffcu) | (static_cast<uint64_t>(b[1]) << 32u);
+	const uint32_t pairs = b[3] & 0x3fffu;
+	if (addr == 0 || pairs == 0) return;
+	std::vector<uint32_t> list(pairs * 2u);
+	if (kyty_cpu_read(addr, list.data(), list.size() * 4ull) != 0) return;
+	for (uint32_t i = 0; i < pairs; ++i) {
+		const uint32_t offset = list[i * 2] & ~kRegSelectorMask;
+		if (list[i * 2] != 0xffffffffu && offset < file_size) file[offset] = list[i * 2 + 1];
+	}
+}
+
+void GpuRecordDraw(uint32_t vertex_count, uint64_t index_addr) {
+	namespace P = Libs::Graphics::Pm4;
+	if (g_draws.size() >= 4096) return;
+	const auto& sh = g_regs.sh;
+	const auto& cx = g_regs.cx;
+	DrawRecord d;
+	// PS5 runs vertex shaders as NGG primitive shaders: the GS stage's program and user data.
+	const auto pgm = [&](uint32_t lo, uint32_t hi) {
+		return (static_cast<uint64_t>(sh[lo]) << 8u) | (static_cast<uint64_t>(sh[hi] & 0xffu) << 40u);
+	};
+	d.vs_addr = pgm(P::SPI_SHADER_PGM_LO_ES, P::SPI_SHADER_PGM_HI_ES);
+	if (d.vs_addr == 0) d.vs_addr = pgm(P::SPI_SHADER_PGM_LO_GS, P::SPI_SHADER_PGM_HI_GS);
+	d.ps_addr = pgm(P::SPI_SHADER_PGM_LO_PS, P::SPI_SHADER_PGM_HI_PS);
+	std::copy_n(&sh[P::SPI_SHADER_USER_DATA_GS_0], 32, d.vs_user_data);
+	std::copy_n(&sh[P::SPI_SHADER_USER_DATA_PS_0], 32, d.ps_user_data);
+	d.vertex_count   = vertex_count;
+	d.instance_count = std::max<uint32_t>(g_regs.instances, 1);
+	d.index_addr     = index_addr;
+	d.index_type     = g_regs.index_type & 3u;
+	d.prim_type      = g_regs.uc[P::VGT_PRIMITIVE_TYPE] & 0x3fu;
+	d.ps_in_control  = cx[P::SPI_PS_IN_CONTROL];
+	d.ps_input_ena   = cx[P::SPI_PS_INPUT_ENA];
+	d.ps_input_addr  = cx[P::SPI_PS_INPUT_ADDR];
+	std::copy_n(&cx[P::SPI_PS_INPUT_CNTL_0], 32, d.ps_input_cntl);
+	d.rt_base    = (static_cast<uint64_t>(cx[P::CB_COLOR0_BASE]) << 8u) |
+	               (static_cast<uint64_t>(cx[P::CB_COLOR0_BASE_EXT] & 0xffu) << 40u);
+	d.rt_width   = ((cx[P::CB_COLOR0_ATTRIB2] >> 14u) & 0x3fffu) + 1u;
+	d.rt_height  = (cx[P::CB_COLOR0_ATTRIB2] & 0x3fffu) + 1u;
+	d.rt_info    = cx[P::CB_COLOR0_INFO];
+	d.rt_attrib3 = cx[P::CB_COLOR0_ATTRIB3];
+	for (int i = 0; i < 6; ++i) std::memcpy(&d.viewport[i], &cx[P::PA_CL_VPORT_XSCALE + i], 4);
+	g_draws.push_back(d);
+}
+
 void GpuProcess(uint64_t addr, uint32_t num_dw, int depth = 0) {
 	if (addr == 0 || num_dw == 0 || num_dw > (16u << 20u) || depth > 8) {
 		return;
@@ -1164,7 +1230,29 @@ void GpuProcess(uint64_t addr, uint32_t num_dw, int depth = 0) {
 						           depth + 1);
 					}
 					break;
-				case 0x24: case 0x25: case 0x27: case 0x2C: case 0x2D: case 0x35: case 0x38: case 0x3A:
+				case 0x76: // SET_SH_REG
+					if (avail >= 1 && size >= 2) GpuSetRegs(g_regs.sh.data(), 0x400, b[0] & ~kRegSelectorMask, b + 1, std::min(size - 2, avail - 1));
+					break;
+				case 0x69: // SET_CONTEXT_REG
+					if (avail >= 1 && size >= 2) GpuSetRegs(g_regs.cx.data(), 0x400, b[0] & ~kRegSelectorMask, b + 1, std::min(size - 2, avail - 1));
+					break;
+				case 0x79: case 0x7A: // SET_UCONFIG_REG(_INDEX)
+					if (avail >= 1 && size >= 2) GpuSetRegs(g_regs.uc.data(), 0x1000, b[0] & 0x0fffffffu & ~kRegSelectorMask, b + 1, std::min(size - 2, avail - 1));
+					break;
+				case 0x63: if (avail >= 4) GpuSetRegsIndirect(g_regs.sh.data(), 0x400, b); break; // SET_SH_REG_INDIRECT
+				case 0x9F: if (avail >= 4) GpuSetRegsIndirect(g_regs.cx.data(), 0x400, b); break; // SET_CONTEXT_REG_INDIRECT
+				case 0x26: if (avail >= 2) g_regs.index_base = b[0] | (static_cast<uint64_t>(b[1]) << 32u); break; // INDEX_BASE
+				case 0x2A: if (avail >= 1) g_regs.index_type = b[0]; break; // INDEX_TYPE
+				case 0x2F: if (avail >= 1) g_regs.instances = b[0]; break; // NUM_INSTANCES
+				case 0x2D: // DRAW_INDEX_AUTO: count, initiator
+					g_gpu_draws++;
+					if (avail >= 1) GpuRecordDraw(b[0], 0);
+					break;
+				case 0x27: // DRAW_INDEX_2: max, addr lo, addr hi, count, initiator
+					g_gpu_draws++;
+					if (avail >= 4) GpuRecordDraw(b[3], b[1] | (static_cast<uint64_t>(b[2]) << 32u));
+					break;
+				case 0x24: case 0x25: case 0x2C: case 0x35: case 0x38: case 0x3A:
 					g_gpu_draws++;
 					break;
 				case 0x15: case 0x16: case 0x8D: g_gpu_dispatches++; break;
@@ -1736,6 +1824,8 @@ void Reset(const Context& ctx) {
 
 	g_equeues.clear();
 	g_gpu_submits = g_gpu_packets = g_gpu_draws = g_gpu_dispatches = g_gpu_labels = g_gpu_unknown = 0;
+	g_regs = {};
+	g_draws.clear();
 	g_flip_count     = 0;
 	g_vblank_count   = 0;
 	g_current_buffer = -1;
@@ -1784,6 +1874,11 @@ void Reset(const Context& ctx) {
 	kyty_cpu_map(kCode, 0x1000, KYTY_CPU_PROT_READ | KYTY_CPU_PROT_EXEC);
 	kyty_cpu_write(kCallVoidAndReturn0, kTrampoline, sizeof(kTrampoline));
 	kyty_cpu_write(kCallInitReturnHandle, kInitTrampoline, sizeof(kInitTrampoline));
+}
+
+void TakeDraws(std::vector<DrawRecord>* out) {
+	out->swap(g_draws);
+	g_draws.clear();
 }
 
 GpuStats GetGpuStats() {

@@ -802,6 +802,52 @@ emscripten::val GuestState() {
 	return arr;
 }
 
+// Draws the game's command buffers recorded since the last call (see WebHle::DrawRecord).
+emscripten::val TakeDraws() {
+	std::vector<WebHle::DrawRecord> draws;
+	WebHle::TakeDraws(&draws);
+	auto out = emscripten::val::array();
+	const auto u32s = [](const uint32_t* p, size_t n) {
+		return emscripten::val(emscripten::typed_memory_view(n, p)).call<emscripten::val>("slice");
+	};
+	for (const auto& d: draws) {
+		auto o = emscripten::val::object();
+		o.set("vsAddr", static_cast<double>(d.vs_addr));
+		o.set("psAddr", static_cast<double>(d.ps_addr));
+		o.set("vsUserData", u32s(d.vs_user_data, 32));
+		o.set("psUserData", u32s(d.ps_user_data, 32));
+		o.set("vertexCount", d.vertex_count);
+		o.set("instanceCount", d.instance_count);
+		o.set("indexAddr", static_cast<double>(d.index_addr));
+		o.set("indexType", d.index_type);
+		o.set("primType", d.prim_type);
+		o.set("psInControl", d.ps_in_control);
+		o.set("psInputEna", d.ps_input_ena);
+		o.set("psInputAddr", d.ps_input_addr);
+		o.set("psInputCntl", u32s(d.ps_input_cntl, 32));
+		o.set("rtBase", static_cast<double>(d.rt_base));
+		o.set("rtWidth", d.rt_width);
+		o.set("rtHeight", d.rt_height);
+		o.set("rtInfo", d.rt_info);
+		o.set("rtAttrib3", d.rt_attrib3);
+		o.set("viewport", emscripten::val(emscripten::typed_memory_view(6, d.viewport)).call<emscripten::val>("slice"));
+		out.call<void>("push", o);
+	}
+	return out;
+}
+
+// A shader's code: DWORDs from addr up to and including the first S_ENDPGM (at most 64K).
+emscripten::val ReadShaderCode(double addr) {
+	std::vector<uint32_t> code;
+	uint32_t word = 0;
+	for (uint64_t a = static_cast<uint64_t>(addr); code.size() < 65536; a += 4) {
+		if (kyty_cpu_read(a, &word, 4) != 0) break;
+		code.push_back(word);
+		if (word == 0xbf810000u) break;
+	}
+	return emscripten::val(emscripten::typed_memory_view(code.size(), code.data())).call<emscripten::val>("slice");
+}
+
 EMSCRIPTEN_BINDINGS(kyty_web_guest) {
 	emscripten::function("setJit", &SetJit);
 	emscripten::function("importInfo", &ImportInfo);
@@ -810,6 +856,8 @@ EMSCRIPTEN_BINDINGS(kyty_web_guest) {
 	emscripten::function("threadStats", &ThreadStats);
 	emscripten::function("getFrame", &GetFrame);
 	emscripten::function("gpuStats", &GpuStats);
+	emscripten::function("takeDraws", &TakeDraws);
+	emscripten::function("readShaderCode", &ReadShaderCode);
 	emscripten::function("setPad", &SetPad);
 	emscripten::function("addLazyFile", &AddLazyFile);
 	emscripten::function("clearLazyFiles", &WebHle::ClearLazyFiles);

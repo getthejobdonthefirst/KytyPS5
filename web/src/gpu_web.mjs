@@ -23,7 +23,18 @@ export class GpuWeb {
 		this.device = device;
 		this.spirvToWgsl = spirvToWgsl;
 		this.clipDistances = device.features.has('clip-distances');
+		this.reset(kyty);
+	}
+
+	// Points the renderer at another kyty_web module (a new run) and forgets that run's shaders,
+	// targets and counters. The WebGPU device is kept, since browsers limit how many a page makes.
+	reset(kyty) {
+		this.kyty = kyty;
+		for (const t of this.targets?.values() ?? []) t.texture.destroy();
 		this.cache = new Map();
+		this.targets = new Map(); // guest render target address -> { texture, width, height, format }
+		this.lastTarget = null;
+		this.drawErrors = new Map(); // message -> count
 		this.stats = { compiled: 0, failed: 0 };
 	}
 
@@ -36,7 +47,10 @@ export class GpuWeb {
 	// that failed. Pixel shaders take WebGPU bindings from 500 up so they don't meet the vertex
 	// shader's in the pipeline's bind group 0.
 	translate(code, stage, userData) {
-		const key = stage + ':' + hashWords(code) + (userData ? ':' + hashWords(userData) : '');
+		const o = userData && userData.length === undefined ? userData : { userData };
+		const px = o.pixel;
+		const key = [stage, hashWords(code), o.userData ? hashWords(o.userData) : '', o.shaderBase || '',
+			px ? `${px.inputNum}:${px.inputAddr}:${hashWords(px.settings)}` : ''].join(':');
 		const hit = this.cache.get(key);
 		if (hit) return hit;
 		const compiled = this.kyty.compileShader(code, stage, false, userData);
@@ -94,6 +108,133 @@ export class GpuWeb {
 			entries.push({ binding: slot, resource: { buffer: this.upload(bytes) } });
 		}
 		return entries;
+	}
+
+	// --- Game draws (records from kyty.takeDraws(), registers as in KytyPS5's pm4.h) ---
+
+	// The WebGPU texture standing in for a guest color target (CB_COLOR0_*).
+	target(d) {
+		const colorFormat = (d.rtInfo >>> 2) & 0x1f, numberType = (d.rtInfo >>> 8) & 7, swap = (d.rtInfo >>> 11) & 3;
+		if (colorFormat !== 0xa) throw new Error(`color target format ${colorFormat} not supported yet`);
+		const format = swap === 1 ? (numberType === 6 ? 'bgra8unorm-srgb' : 'bgra8unorm') : (numberType === 6 ? 'rgba8unorm-srgb' : 'rgba8unorm');
+		const key = d.rtBase;
+		let t = this.targets.get(key);
+		if (!t || t.width !== d.rtWidth || t.height !== d.rtHeight || t.format !== format) {
+			const texture = this.device.createTexture({ size: [d.rtWidth, d.rtHeight], format,
+				usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC | GPUTextureUsage.TEXTURE_BINDING });
+			t = { texture, width: d.rtWidth, height: d.rtHeight, format, address: key, fresh: true };
+			this.targets.set(key, t);
+		}
+		return t;
+	}
+
+	// Renders the draws a game's command buffers recorded. Returns how many were drawn; the
+	// reasons for the rest are counted in drawErrors.
+	executeDraws(records) {
+		let drawn = 0;
+		const encoder = this.device.createCommandEncoder();
+		for (const d of records) {
+			try {
+				this.encodeDraw(encoder, d);
+				drawn++;
+			} catch (e) {
+				const key = String(e.message || e);
+				this.drawErrors.set(key, (this.drawErrors.get(key) || 0) + 1);
+			}
+		}
+		this.device.queue.submit([encoder.finish()]);
+		this.stats.drawn = (this.stats.drawn || 0) + drawn;
+		return drawn;
+	}
+
+	encodeDraw(encoder, d) {
+		if (!d.vsAddr || !d.psAddr) throw new Error('draw without vertex or pixel shader');
+		if (!d.rtBase || !d.rtWidth || !d.rtHeight) throw new Error('draw without a color target');
+		const topology = { 4: 'triangle-list', 6: 'triangle-strip', 1: 'point-list', 2: 'line-list', 3: 'line-strip' }[d.primType];
+		if (!topology) throw new Error(`primitive type ${d.primType} not supported yet`);
+		const target = this.target(d);
+		const vsCode = this.kyty.readShaderCode(d.vsAddr), psCode = this.kyty.readShaderCode(d.psAddr);
+		const vs = this.translate(vsCode, ShaderStage.Vertex, { userData: d.vsUserData, shaderBase: d.vsAddr });
+		const ps = this.translate(psCode, ShaderStage.Pixel, { userData: d.psUserData, shaderBase: d.psAddr,
+			pixel: { inputNum: d.psInControl & 0x3f, settings: d.psInputCntl, inputAddr: d.psInputAddr } });
+		const strip = topology.endsWith('strip') && d.indexAddr ? { stripIndexFormat: d.indexType ? 'uint32' : 'uint16' } : {};
+		const pipeline = this.device.createRenderPipeline({
+			layout: 'auto',
+			vertex: { module: vs.module, entryPoint: 'main' },
+			fragment: { module: ps.module, entryPoint: 'main', targets: [{ format: target.format }] },
+			primitive: { topology, ...strip },
+		});
+		const entries = [...this.bindingEntries(vs), ...this.bindingEntries(ps)];
+		const pass = encoder.beginRenderPass({ colorAttachments: [{ view: target.texture.createView(),
+			loadOp: target.fresh ? 'clear' : 'load', clearValue: { r: 0, g: 0, b: 0, a: 1 }, storeOp: 'store' }] });
+		target.fresh = false;
+		pass.setPipeline(pipeline);
+		if (entries.length) pass.setBindGroup(0, this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries }));
+		const [xs, xo, ys, yo] = d.viewport;
+		if (xs !== 0 && ys !== 0) {
+			const x = Math.max(0, xo - Math.abs(xs)), y = Math.max(0, yo - Math.abs(ys));
+			const w = Math.min(target.width - x, 2 * Math.abs(xs)), h = Math.min(target.height - y, 2 * Math.abs(ys));
+			if (w > 0 && h > 0) pass.setViewport(x, y, w, h, 0, 1);
+		}
+		if (d.indexAddr) {
+			const bytes = d.vertexCount * (d.indexType ? 4 : 2);
+			const data = this.kyty.readShaderMemory(d.indexAddr, bytes);
+			const buffer = this.device.createBuffer({ size: Math.max(4, (bytes + 3) & ~3), usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST, mappedAtCreation: true });
+			new Uint8Array(buffer.getMappedRange()).set(data);
+			buffer.unmap();
+			pass.setIndexBuffer(buffer, d.indexType ? 'uint32' : 'uint16');
+			pass.drawIndexed(d.vertexCount, d.instanceCount);
+		} else {
+			pass.draw(d.vertexCount, d.instanceCount);
+		}
+		pass.end();
+		this.lastTarget = target;
+	}
+
+	// Shows a render target on a WebGPU canvas context.
+	present(context, target = this.lastTarget) {
+		if (!target) return false;
+		if (!this.blit) {
+			const module = this.device.createShaderModule({ code: `
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var smp: sampler;
+struct Out { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
+@vertex fn vs(@builtin(vertex_index) i: u32) -> Out {
+	let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+	return Out(vec4f(p * vec2f(2, -2) + vec2f(-1, 1), 0, 1), p);
+}
+@fragment fn fs(o: Out) -> @location(0) vec4f { return textureSample(src, smp, o.uv); }` });
+			const format = navigator.gpu.getPreferredCanvasFormat();
+			this.blit = { format, sampler: this.device.createSampler({ magFilter: 'linear', minFilter: 'linear' }),
+				pipeline: this.device.createRenderPipeline({ layout: 'auto', vertex: { module, entryPoint: 'vs' },
+					fragment: { module, entryPoint: 'fs', targets: [{ format }] } }) };
+			context.configure({ device: this.device, format, alphaMode: 'opaque' });
+		}
+		const encoder = this.device.createCommandEncoder();
+		const pass = encoder.beginRenderPass({ colorAttachments: [{ view: context.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store' }] });
+		pass.setPipeline(this.blit.pipeline);
+		pass.setBindGroup(0, this.device.createBindGroup({ layout: this.blit.pipeline.getBindGroupLayout(0),
+			entries: [{ binding: 0, resource: target.texture.createView() }, { binding: 1, resource: this.blit.sampler }] }));
+		pass.draw(3);
+		pass.end();
+		this.device.queue.submit([encoder.finish()]);
+		return true;
+	}
+
+	// Reads a render target back as RGBA bytes (for tests).
+	async readTarget(target = this.lastTarget) {
+		const { width, height } = target;
+		const bytesPerRow = Math.ceil(width * 4 / 256) * 256;
+		const buffer = this.device.createBuffer({ size: bytesPerRow * height, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+		const encoder = this.device.createCommandEncoder();
+		encoder.copyTextureToBuffer({ texture: target.texture }, { buffer, bytesPerRow }, [width, height]);
+		this.device.queue.submit([encoder.finish()]);
+		await buffer.mapAsync(GPUMapMode.READ);
+		const src = new Uint8Array(buffer.getMappedRange());
+		const out = new Uint8Array(width * height * 4);
+		for (let y = 0; y < height; y++) out.set(src.subarray(y * bytesPerRow, y * bytesPerRow + width * 4), y * width * 4);
+		buffer.unmap();
+		return { width, height, format: target.format, data: out };
 	}
 
 	// A PS5 texture (T#) read from guest memory and detiled by kyty_web.wasm.

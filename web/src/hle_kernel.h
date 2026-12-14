@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace WebHle {
 
@@ -66,6 +67,24 @@ struct Frame {
 bool TakeFrame(Frame* out);
 
 // GPU command buffers seen so far.
+// A draw as the command buffer set it up: shader addresses, user data, pixel inputs, the first
+// color target and the viewport (registers named as in KytyPS5's pm4.h).
+struct DrawRecord {
+	uint64_t vs_addr = 0, ps_addr = 0;
+	uint32_t vs_user_data[32] {}, ps_user_data[32] {};
+	uint32_t vertex_count = 0, instance_count = 1;
+	uint64_t index_addr = 0; // 0: not indexed
+	uint32_t index_type = 0; // 0: 16-bit, 1: 32-bit
+	uint32_t prim_type = 4;  // VGT_PRIMITIVE_TYPE
+	uint32_t ps_in_control = 0, ps_input_ena = 0, ps_input_addr = 0;
+	uint32_t ps_input_cntl[32] {};
+	uint64_t rt_base = 0;
+	uint32_t rt_width = 0, rt_height = 0, rt_info = 0, rt_attrib3 = 0;
+	float    viewport[6] {}; // x scale, x offset, y scale, y offset, z scale, z offset
+};
+// Draws recorded since the last call (at most 4096 are kept).
+void TakeDraws(std::vector<DrawRecord>* out);
+
 struct GpuStats {
 	uint64_t submits = 0, packets = 0, draws = 0, dispatches = 0, labels = 0;
 };

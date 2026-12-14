@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <utility>
 #include <cstring>
 #include <exception>
 #include <stdexcept>
@@ -152,21 +154,53 @@ emscripten::val ReadTextureJs(const emscripten::val& words_js) {
 
 // user_data_js: the stage's user SGPRs (up to 64), or undefined.
 emscripten::val CompileShader(const emscripten::val& code_js, int stage, bool want_ir,
-                              const emscripten::val& user_data_js) {
+                              const emscripten::val& options_js) {
 	auto result = emscripten::val::object();
 	IR::SetSrtGuestRead(ReadShaderMemory);
 	try {
 		const auto            code = emscripten::convertJSArrayToNumberVector<uint32_t>(code_js);
+		// options_js: user data (a Uint32Array), or { userData, shaderBase, pixel: { inputNum,
+		// settings, inputAddr } } with the registers KytyPS5's shader.cpp reads for pixel inputs.
+		emscripten::val user_data_js = options_js;
+		emscripten::val pixel_js     = emscripten::val::undefined();
+		uint64_t        shader_base  = 0;
+		if (!options_js.isUndefined() && !options_js.isNull() && options_js["length"].isUndefined()) {
+			user_data_js = options_js["userData"];
+			pixel_js     = options_js["pixel"];
+			if (!options_js["shaderBase"].isUndefined()) shader_base = static_cast<uint64_t>(options_js["shaderBase"].as<double>());
+		}
 		std::array<uint32_t, 64> user_data {};
 		if (!user_data_js.isUndefined() && !user_data_js.isNull()) {
 			const auto given = emscripten::convertJSArrayToNumberVector<uint32_t>(user_data_js);
 			std::copy_n(given.begin(), std::min(given.size(), user_data.size()), user_data.begin());
 		}
-		ShaderPixelInputInfo     pixel {};
+		ShaderPixelInputInfo pixel {};
 		pixel.input_num            = 1;
 		pixel.ps_system_input_base = 2;
 		for (uint32_t i = 0; i < std::size(pixel.interpolator_settings); i++)
 			pixel.interpolator_settings[i] = i;
+		if (!pixel_js.isUndefined() && !pixel_js.isNull()) {
+			pixel.input_num = pixel_js["inputNum"].as<uint32_t>() & 0x3fu;
+			const auto settings = emscripten::convertJSArrayToNumberVector<uint32_t>(pixel_js["settings"]);
+			for (uint32_t i = 0; i < settings.size() && i < std::size(pixel.interpolator_settings); i++)
+				pixel.interpolator_settings[i] = settings[i];
+			// shader.cpp ShaderCalcPsSystemInputBase and the VGPR positions after it.
+			const uint32_t in = pixel_js["inputAddr"].as<uint32_t>();
+			uint32_t base = 0;
+			for (const auto [bit, regs]: std::array<std::pair<uint32_t, uint32_t>, 8> {{{1u, 2u}, {2u, 2u}, {4u, 2u}, {8u, 3u}, {0x10u, 2u}, {0x20u, 2u}, {0x40u, 2u}, {0x80u, 1u}}})
+				if ((in & bit) != 0) base += regs;
+			pixel.ps_system_input_base = base;
+			if ((in & 1u) != 0) pixel.ps_perspective_sample_vgpr = 0;
+			if ((in & 2u) != 0) pixel.ps_perspective_center_vgpr = (in & 1u) != 0 ? 2u : 0u;
+			if ((in & 4u) != 0) pixel.ps_perspective_centroid_vgpr = 2u * std::popcount(in & 3u);
+			pixel.ps_pos_x          = (in & 0x100u) != 0;
+			pixel.ps_pos_y          = (in & 0x200u) != 0;
+			pixel.ps_pos_z          = (in & 0x400u) != 0;
+			pixel.ps_pos_w          = (in & 0x800u) != 0;
+			pixel.ps_front_face     = (in & 0x1000u) != 0;
+			pixel.ps_ancillary      = (in & 0x2000u) != 0;
+			pixel.ps_no_perspective = (in & 0x20u) != 0;
+		}
 		CompileOptions options;
 		options.stage     = static_cast<ShaderType>(stage);
 		options.dump_ir   = want_ir;
@@ -178,7 +212,7 @@ emscripten::val CompileShader(const emscripten::val& code_js, int stage, bool wa
 		IR::ResourceSnapshot       resources;
 		IR::ResourceSpecialization specialization;
 		const IR::SrtRuntime       runtime {.user_data = options.user_data,
-		                                    .shader_base = reinterpret_cast<uint64_t>(code.data())};
+		                                    .shader_base = shader_base != 0 ? shader_base : reinterpret_cast<uint64_t>(code.data())};
 		const auto plan = IR::ExtractResourcePlan(translated.program);
 		if (!IR::MaterializeResources(plan, runtime, resources, specialization))
 			throw std::runtime_error("shader resources could not be resolved in the browser yet");

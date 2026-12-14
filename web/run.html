@@ -30,6 +30,7 @@
 	<a href="index.html">ELF inspector and PM4 decoder</a>
 </p>
 <canvas id="screen" width="320" height="180"></canvas>
+<canvas id="gpu-screen" width="1280" height="720" hidden></canvas>
 <div id="stats">Loading…</div>
 <p>
 	<button id="pause">Pause</button>
@@ -39,6 +40,7 @@
 		<option value="demo.elf">Integer demo</option>
 		<option value="sse_demo.elf">SSE float demo (Julia set)</option>
 		<option value="import_test.elf">PS5-style import test</option>
+		<option value="draw_test.elf">GPU command buffer draw test (WebGPU)</option>
 	</select>
 	Run your own: <input type="file" id="elf-file">
 </p>
@@ -67,6 +69,7 @@
 
 <script type="module">
 import createKyty from './kyty_web.js';
+import { GpuWeb } from './gpu_web.mjs';
 
 const $ = (id) => document.getElementById(id);
 const HLE = { PRINT: 0, PRESENT: 1, GET_TIME_US: 2, GET_BUTTONS: 3, EXIT: 4 };
@@ -179,8 +182,67 @@ function presentFrame() {
 }
 
 // Runs the guest until it presents a frame, exits, faults or uses up this tick's budget.
+// WebGPU renderer for the draws games record in their command buffers. It is created per
+// module, since it reads shaders and textures from that module's guest memory.
+let gpu = null, gpuCtx = null, gpuFailed = false;
+// ?gpu-readback copies frames to the 2D canvas instead of presenting through WebGPU, for
+// browsers (such as headless test runs) whose WebGPU canvas does not work.
+const gpuReadback = new URLSearchParams(location.search).has('gpu-readback');
+let readbackBusy = false;
+async function ensureGpu() {
+	$('gpu-screen').hidden = true;
+	$('screen').hidden = false;
+	if (gpu) { gpu.reset(kyty); return; }
+	if (gpuFailed) return;
+	try {
+		gpu = await GpuWeb.create(kyty);
+		if (!gpuReadback) gpuCtx = $('gpu-screen').getContext('webgpu');
+		gpuCtx?.configure({ device: gpu.device, format: navigator.gpu.getPreferredCanvasFormat(), alphaMode: 'opaque' });
+		window.kytyGpu = gpu;
+		if (gpuReadback) log('Showing GPU frames by reading them back to the CPU (slow, for testing).\n');
+	} catch (e) {
+		gpuFailed = true;
+		log(`WebGPU unavailable, game draws will not be shown: ${e.message ?? e}\n`);
+	}
+}
+
+function flushDraws() {
+	const draws = kyty.takeDraws();
+	if (!gpu || !draws.length) return;
+	gpu.executeDraws(draws);
+	if (!gpu.lastTarget) return;
+	if (gpuReadback) {
+		if (readbackBusy) return;
+		readbackBusy = true;
+		gpu.readTarget().then(({ width, height, format, data }) => {
+			if (format.startsWith('bgra')) for (let i = 0; i < data.length; i += 4) [data[i], data[i + 2]] = [data[i + 2], data[i]];
+			canvas.width = width;
+			canvas.height = height;
+			ctx.putImageData(new ImageData(new Uint8ClampedArray(data.buffer), width, height), 0, 0);
+		}).catch((e) => log(`\nGPU readback failed: ${e.message ?? e}\n`)).finally(() => { readbackBusy = false; });
+		return;
+	}
+	const c = $('gpu-screen');
+	if (c.width !== gpu.lastTarget.width || c.height !== gpu.lastTarget.height) {
+		c.width = gpu.lastTarget.width;
+		c.height = gpu.lastTarget.height;
+	}
+	c.hidden = false;
+	$('screen').hidden = true;
+	gpu.present(gpuCtx);
+}
+
 function tick(gen) {
 	if (!running || gen !== generation) return;
+	try {
+		tickGuest(gen);
+	} finally {
+		try { flushDraws(); } catch (e) { log(`\nGPU error: ${e.message ?? e}\n`); }
+		if (!running) updateStats(true);
+	}
+}
+
+function tickGuest(gen) {
 	const tickEnd = performance.now() + TICK_MS;
 	try {
 		updatePad();
@@ -306,7 +368,13 @@ let bytesRead = 0;
 
 function describeGpu() {
 	const [submits, packets, draws, dispatches] = kyty.gpuStats().split('/').map(Number);
-	return submits ? `GPU: ${submits} submits, ${packets} packets, ${draws} draws, ${dispatches} dispatches (not drawn yet)` : 'no GPU work';
+	if (!submits) return 'no GPU work';
+	let text = `GPU: ${submits} submits, ${packets} packets, ${draws} draws (${gpu?.stats.drawn || 0} drawn), ${dispatches} dispatches`;
+	if (gpu?.drawErrors.size) {
+		const [reason, count] = [...gpu.drawErrors].sort((a, b) => b[1] - a[1])[0];
+		text += ` · ${count} skipped: ${reason}`;
+	}
+	return text;
 }
 
 function describeThreads() {
@@ -331,6 +399,7 @@ function updateStats(force = false) {
 async function start(bytes, name, keepModule = false) {
 	// A fresh module per run gives the guest a clean address space.
 	if (!keepModule) kyty = await createKyty({ print: (t) => log(t + '\n') });
+	await ensureGpu();
 	kyty.FS.writeFile('/guest.elf', bytes);
 	const result = JSON.parse(kyty.loadGuest('/guest.elf'));
 	kyty.setJit($('jit').checked);
@@ -564,6 +633,7 @@ $('game-forget').addEventListener('click', async () => {
 $('game-run').addEventListener('click', async () => {
 	running = false;
 	kyty = await createKyty({ print: (t) => log(t + '\n') });
+	await ensureGpu();
 	for (const { rel, bytes } of gameFiles) {
 		const path = '/app0/' + rel;
 		kyty.FS.mkdirTree(path.slice(0, path.lastIndexOf('/')));

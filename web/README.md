@@ -328,9 +328,27 @@ swizzles), R8, RG8, 16/32-bit float, RGB10A2 and BC1 to BC7 formats; level 0 of 
 S# samplers map to WebGPU samplers (wrap, mirror, clamp; point or linear filtering).
 `tests/texture_test.mjs` checks linear and tiled reads against the tiler's swizzle.
 
-Not done yet: mipmaps, arrays, cube and 3D textures, storage images, resource arrays indexed at run time, WebGPU's
-limit of 8 storage buffers per stage, and turning a game's draw packets and GPU registers into
-WebGPU pipelines and render targets.
+Not done yet: mipmaps, arrays, cube and 3D textures, storage images, resource arrays indexed at run time, and WebGPU's
+limit of 8 storage buffers per stage.
+
+### Game draws
+
+The PM4 front end in `hle_kernel.cpp` keeps the SH, context and uconfig registers that
+`SET_SH_REG`, `SET_CONTEXT_REG` and `SET_UCONFIG_REG` write (and their indirect forms), plus
+`INDEX_BASE`, `INDEX_TYPE` and `NUM_INSTANCES`. Each `DRAW_INDEX_AUTO` or `DRAW_INDEX_2`
+snapshots what a draw needs: the NGG vertex shader (`SPI_SHADER_PGM_*_ES`) and pixel shader
+addresses and user data, the pixel shader input setup, colour target 0 (`CB_COLOR0_*`), the
+viewport and the primitive type. `run.html` takes these records every frame, recompiles the
+shaders read from guest memory, renders into a WebGPU texture per guest colour target and shows
+the last one. `run.html?gpu-readback` shows frames through the 2D canvas instead, for browsers
+whose WebGPU canvas does not work (headless test runs).
+
+The "GPU command buffer draw test" program in `run.html` (from `guest/make_draw_test.py`)
+draws a triangle purely from its own command buffer; `tests/draw_test.mjs` checks the record.
+
+Not done yet: depth and stencil, blending, colour targets other than 8-bit RGBA and more than one
+target, vertex buffers fetched without the shader, compute dispatches, and copying render
+targets back to guest memory for games that read them on the CPU.
 
 ## Status
 
