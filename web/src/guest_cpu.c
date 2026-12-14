@@ -173,6 +173,12 @@ int kyty_cpu_protect(uint64_t vaddr, uint64_t size, int prot) {
 	                                                                                        : -1;
 }
 
+int kyty_cpu_query(uint64_t vaddr) {
+	if (g_cpu == NULL || !IsValidMemory(g_cpu, (i64)vaddr, 1, PROT_READ)) return -1;
+	return KYTY_CPU_PROT_READ | (IsValidMemory(g_cpu, (i64)vaddr, 1, PROT_WRITE) ? KYTY_CPU_PROT_WRITE : 0) |
+	       (IsValidMemory(g_cpu, (i64)vaddr, 1, PROT_EXEC) ? KYTY_CPU_PROT_EXEC : 0);
+}
+
 int kyty_cpu_write(uint64_t vaddr, const void* src, uint64_t size) {
 	return CopyToUser(g_cpu, (i64)vaddr, (void*)src, size);
 }

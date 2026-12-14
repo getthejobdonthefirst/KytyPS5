@@ -444,7 +444,7 @@ function reportCrash() {
 		return;
 	}
 	const lines = [`Guest crashed: ${r.signalName} (signal ${r.signal}) at ${r.rip}${r.where ? ` (${r.where})` : ''}, ${r.thread}`];
-	if (r.signal !== 4) lines.push(`Fault address: ${r.faultAddress}`);
+	if (r.signal !== 4) lines.push(`Fault address: ${r.faultAddress}${r.faultWhere ? ` (${r.faultWhere})` : ''}`);
 	lines.push(`Instruction bytes: ${r.bytes || 'unreadable'}${r.disasm ? `\nDisassembly: ${r.disasm}` : ''}`);
 	lines.push(`Registers: ${r.registers.slice(0, 9).join(' ')}`, `           ${r.registers.slice(9).join(' ')}`);
 	lines.push(`           ${r.xmm.join(' ')}`);
@@ -597,9 +597,10 @@ async function start(bytes, name, keepModule = false) {
 		$('stats').textContent = 'Not running.';
 		return;
 	}
-	log(`Loaded ${name}${result.self ? ' (SELF)' : ''} at ${result.base}, entry ${result.entry}\n`);
+	const segments = (mod) => (mod.segments ? `; segments ${mod.segments}` : '');
+	log(`Loaded ${name}${result.self ? ' (SELF)' : ''} at ${result.base}, entry ${result.entry}${segments(result.modules[0])}\n`);
 	firstImport = result.firstImport;
-	for (const mod of result.modules.slice(1)) log(`Linked ${mod.path}${mod.self ? ' (SELF)' : ''} at ${mod.base}\n`);
+	for (const mod of result.modules.slice(1)) log(`Linked ${mod.path}${mod.self ? ' (SELF)' : ''} at ${mod.base}${segments(mod)}\n`);
 	for (const mod of result.modules) {
 		if (mod.base !== '0x0' && mod.tables === 'none') {
 			log(`Warning: the loader found no symbol or relocation tables in ${mod.path}, so its addresses ` +

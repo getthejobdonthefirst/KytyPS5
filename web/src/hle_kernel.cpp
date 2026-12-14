@@ -4872,6 +4872,7 @@ void Reset(const Context& ctx) {
 	ResetVideoOut();
 	ResetPad();
 	ResetVideoDec();
+	ResetIme();
 }
 
 void TakeDraws(std::vector<DrawRecord>* out) {
@@ -5083,7 +5084,7 @@ Handler Find(const std::string& nid) {
 		return it->second;
 	}
 	for (const HandlerTable* table: {&SystemTable(), &AmprTable(), &AudioTable(), &JsonTable(), &NpTable(), &AgcTable(), &VideoOutTable(),
-	                                  &PadTable(), &VideoDecTable()}) {
+	                                  &PadTable(), &VideoDecTable(), &ImeTable()}) {
 		if (auto it = table->find(nid); it != table->end()) {
 			return it->second;
 		}
@@ -5260,6 +5261,11 @@ int DeleteKernelEvent(uint64_t eq, int16_t filter, uint64_t ident) {
 
 void SleepUntilUs(uint64_t elapsed_us) {
 	Cur().wake_ms = g_start_ms + static_cast<double>(elapsed_us) / 1000.0;
+}
+void TriggerKernelUserEvent(uint64_t eq, uint64_t ident, uint64_t udata) {
+	const uint64_t args[6] = {eq, ident, udata, 0, 0, 0};
+	uint64_t       result  = 0;
+	TriggerUserEvent(args, &result);
 }
 uint64_t OpenStereoAudioPort(int type, uint32_t frames, uint32_t freq) {
 	const uint64_t args[6] = {0, static_cast<uint64_t>(type), 0, frames, freq, 4 /* float stereo */};

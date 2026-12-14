@@ -1,4 +1,5 @@
-// AudioOut2 and Ajm (src/libs/libAudio2.cpp, src/libs/audioSpeakerArray.cpp, src/libs/ajm.cpp).
+// AudioOut2 and Ajm (src/libs/libAudio2.cpp, src/libs/audioSpeakerArray.cpp, src/libs/ajm.cpp),
+// then Audiodec, Voice, Acm and AudioIn (libAudio.cpp, libVoice.cpp, acm.cpp, audio.cpp).
 //
 // AudioOut2 is the PS5's grain-based audio output. A game makes a context with a queue of grains
 // (usually 256 or 512 samples at 48 kHz), creates channel ports and object ports on it, gives each
@@ -11,6 +12,10 @@
 // runs as it is appended. ATRAC9 is decoded with LibAtrac9 through KytyPS5's AjmAt9Decoder. MP3,
 // AAC and Opus need FFmpeg on the desktop, so here their frames are found as KytyPS5 finds them and
 // decoded to silence of the right length.
+//
+// Audiodec decodes as KytyPS5's does (AAC through Ajm's decoder, ATRAC9 and MP3 to silence), Voice
+// keeps its ports without any voice going in or out, Acm computes nothing, as in KytyPS5, and
+// AudioIn has no microphone: its ports give silence.
 
 #include "hle_internal.h"
 
@@ -21,6 +26,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -2629,9 +2635,190 @@ HLE(VoiceGetVolume) { // (uint32_t port id, float* volume)
 	return Ret(r, kOk);
 }
 
+// --- Acm (src/libs/acm.cpp) ---
+//
+// The audio compute module (FFTs, convolution reverb, panners) computes nothing in KytyPS5 either:
+// context and batch ids count up, each job moves its batch's write offset on by KytyPS5's sizes,
+// and batches are finished at once. Where KytyPS5 stops on a null pointer for the new id, the call
+// fails with EINVAL here.
+
+constexpr uint64_t kAcmInvalidPointer = 0x80020016u;
+
+struct AcmBatchInfo { // the guest's: where the next job goes in the batch buffer
+	uint64_t buffer;
+	uint64_t offset;
+	uint64_t buffer_size;
+};
+static_assert(sizeof(AcmBatchInfo) == 24);
+
+uint32_t g_acm_next_context = 1;
+uint32_t g_acm_next_batch   = 1;
+
+void AcmAdvanceBatch(uint64_t info_addr, uint64_t bytes) {
+	AcmBatchInfo info {};
+	if (!ReadStruct(info_addr, &info) || info.buffer == 0 || info.buffer_size == 0) {
+		return;
+	}
+	Write64(info_addr + offsetof(AcmBatchInfo, offset), std::min(info.buffer_size, info.offset + bytes));
+}
+// Clears the batch error (eight reserved words) and gives the batch an id.
+uint64_t AcmStartBatch(uint64_t error, uint64_t batch) {
+	static constexpr uint8_t kZero[32] = {};
+	WriteBytes(error, kZero, sizeof(kZero));
+	Write32(batch, g_acm_next_batch++);
+	return kOk;
+}
+
+HLE(AcmContextCreate) { // (uint32_t* context)
+	if (a[0] == 0) {
+		return Ret(r, kAcmInvalidPointer);
+	}
+	Write32(a[0], g_acm_next_context++);
+	return Ret(r, kOk);
+}
+HLE(AcmReturnOk) { // ContextDestroy, BatchWait, BatchJobPriority
+	return Ret(r, kOk);
+}
+HLE(AcmBatchStartBuffer) { // (context, commands, size, AcmBatchError*, uint32_t* batch)
+	return Ret(r, a[4] == 0 ? kAcmInvalidPointer : AcmStartBatch(a[3], a[4]));
+}
+HLE(AcmBatchStartBuffers) { // (context, uint32_t count, const AcmBatchInfo* const infos[], error, batch)
+	if ((static_cast<uint32_t>(a[1]) != 0 && a[2] == 0) || a[4] == 0) {
+		return Ret(r, kAcmInvalidPointer);
+	}
+	return Ret(r, AcmStartBatch(a[3], a[4]));
+}
+// A job of `Bytes` in its batch: Notification, ConvReverbSharedInput and SharedIr, Fft, Ifft and
+// Panner, each with the batch info first.
+template <uint64_t Bytes>
+Action AcmJob(const uint64_t* a, uint64_t* r) {
+	AcmAdvanceBatch(a[0], Bytes);
+	return Ret(r, kOk);
+}
+
+// --- AudioIn (the AudioIn part of src/libs/audio.cpp) ---
+//
+// The browser build has no microphone, like KytyPS5 with no input device set: ports open and
+// report that there is no device, and each input is a block of silence, paced as in KytyPS5. A
+// port opened with Open gives a block per block time (samples / rate), and one opened with HqOpen
+// waits a block time for each input. A thread waiting in an input keeps the port busy.
+
+constexpr uint64_t kAudioInInvalidHandle = 0x80260101u;
+constexpr uint64_t kAudioInInvalidSize   = 0x80260102u;
+constexpr uint64_t kAudioInInvalidFreq   = 0x80260103u;
+constexpr uint64_t kAudioInInvalidType   = 0x80260104u;
+constexpr uint64_t kAudioInInvalidParam  = 0x80260106u;
+constexpr uint64_t kAudioInPortFull      = 0x80260107u;
+constexpr uint64_t kAudioInBusy          = 0x8026010Au;
+constexpr uint64_t kAudioInDeviceNone    = 1; // AUDIO_IN_SILENT_STATE_DEVICE_NONE
+
+struct AudioInPort {
+	bool     used            = false;
+	bool     asynchronous    = false;
+	uint32_t samples         = 0;
+	uint32_t freq            = 0;
+	uint32_t bytes_per_frame = 0;
+	uint64_t last_input      = 0; // ElapsedUs when the last input with a buffer ended, else 0
+	uint64_t busy_until      = 0; // a thread waits in an input until then
+};
+
+std::array<AudioInPort, 8> g_audio_in;
+
+// The port of a handle (1 to 8), or null.
+AudioInPort* AudioInFind(uint64_t handle) {
+	const auto h = static_cast<int32_t>(handle);
+	return h > 0 && h <= static_cast<int32_t>(g_audio_in.size()) && g_audio_in[h - 1].used ? &g_audio_in[h - 1] : nullptr;
+}
+uint64_t AudioInOpenPort(const uint64_t* a, bool asynchronous) { // (user, type, index, len, freq, param)
+	const auto type  = static_cast<int32_t>(a[1]);
+	const auto index = static_cast<int32_t>(a[2]);
+	const auto len   = static_cast<uint32_t>(a[3]);
+	const auto freq  = static_cast<uint32_t>(a[4]);
+	if (type != 0 && type != 1) {
+		return kAudioInInvalidType;
+	}
+	if (index != 0) {
+		return kAudioInInvalidParam;
+	}
+	if (len != 128 && (asynchronous || len != 256)) {
+		return kAudioInInvalidSize;
+	}
+	if (freq != 48000 && (asynchronous || freq != 16000)) {
+		return kAudioInInvalidFreq;
+	}
+	uint32_t bytes_per_frame = 0;
+	switch (static_cast<uint32_t>(a[5])) {
+		case 1: bytes_per_frame = 2; break; // 16-bit mono
+		case 2: bytes_per_frame = 4; break; // 16-bit stereo
+		case 0x10:
+		case 0x11: bytes_per_frame = 4; break; // float mono
+		case 0x12: bytes_per_frame = 8; break; // float stereo
+		default: return kAudioInInvalidParam;
+	}
+	for (size_t i = 0; i < g_audio_in.size(); i++) {
+		if (!g_audio_in[i].used) {
+			g_audio_in[i] = {true, asynchronous, len, freq, bytes_per_frame, 0, 0};
+			return i + 1;
+		}
+	}
+	return kAudioInPortFull;
+}
+HLE(AudioInOpen) {
+	return Ret(r, AudioInOpenPort(a, false));
+}
+HLE(AudioInHqOpen) {
+	return Ret(r, AudioInOpenPort(a, true));
+}
+HLE(AudioInClose) { // (handle)
+	AudioInPort* port = AudioInFind(a[0]);
+	if (port == nullptr) {
+		return Ret(r, kAudioInInvalidHandle);
+	}
+	if (ElapsedUs() < port->busy_until) {
+		return Ret(r, kAudioInBusy);
+	}
+	*port = {};
+	return Ret(r, kOk);
+}
+HLE(AudioInGetSilentState) { // (handle)
+	return Ret(r, AudioInFind(a[0]) != nullptr ? kAudioInDeviceNone : kAudioInInvalidHandle);
+}
+// The frames of silence written to `dest`, or 0 for a null `dest` (which, on a port opened with
+// Open, starts the pacing over).
+HLE(AudioInInput) { // (handle, void* dest)
+	AudioInPort* port = AudioInFind(a[0]);
+	if (port == nullptr) {
+		return Ret(r, kAudioInInvalidHandle);
+	}
+	const uint64_t now = ElapsedUs();
+	if (now < port->busy_until) {
+		return Ret(r, kAudioInBusy);
+	}
+	const uint64_t block = 1000000ull * port->samples / port->freq;
+	uint64_t       wait  = 0;
+	if (port->asynchronous) {
+		wait = a[1] != 0 ? block : 0;
+	} else if (port->last_input != 0 && port->last_input + block > now) {
+		wait = port->last_input + block - now;
+	}
+	if (a[1] != 0) {
+		static const std::vector<uint8_t> kSilence(256 * 8);
+		WriteBytes(a[1], kSilence.data(), uint64_t {port->samples} * port->bytes_per_frame);
+	}
+	const uint64_t end = now + wait;
+	port->last_input   = a[1] != 0 ? end : 0;
+	port->busy_until   = end;
+	*r                 = a[1] != 0 ? port->samples : 0;
+	if (wait == 0) {
+		return Action::Return;
+	}
+	SleepUntilUs(end);
+	return Action::Yield;
+}
+
 } // namespace
 
-// The NIDs, as KytyPS5 registers them (src/libs/libAudio.cpp, src/libs/libVoice.cpp).
+// The NIDs, as KytyPS5 registers them (src/libs/libAudio.cpp, libVoice.cpp, acm.cpp, audio.cpp).
 const HandlerTable& AudioTable() {
 	static const HandlerTable table = {
 	    // AudioOut2
@@ -2723,6 +2910,25 @@ const HandlerTable& AudioTable() {
 	    {"cJLufzou6bc", VoiceGetBitRate},
 	    {"QBFoAIjJoXQ", VoiceSetVolume},
 	    {"jjkCjneOYSs", VoiceGetVolume},
+	    // Acm (src/libs/acm.cpp)
+	    {"ZIXln2K3XMk", AcmContextCreate},
+	    {"jBgBjAj02R8", AcmReturnOk}, // ContextDestroy
+	    {"tW9W+CAG4FE", AcmBatchStartBuffer},
+	    {"8fe55ktlNVo", AcmBatchStartBuffers},
+	    {"RLN3gRlXJLE", AcmReturnOk}, // BatchWait
+	    {"r7z5YQFZo+U", AcmJob<2 * 16>}, // BatchJobNotification
+	    {"GTfJ64qFCPw", AcmReturnOk},    // BatchJobPriority
+	    {"u70oWo92SYQ", AcmJob<1024>},   // ConvReverbSharedInput
+	    {"9nLbWmRDpa8", AcmJob<1024>},   // ConvReverbSharedIr
+	    {"KovqaFbmtsM", AcmJob<256>},    // Fft
+	    {"DR-ZCmvVR9Q", AcmJob<256>},    // Ifft
+	    {"LA4RCNKnFjg", AcmJob<512>},    // Panner
+	    // AudioIn (src/libs/audio.cpp)
+	    {"5NE8Sjc7VC8", AudioInOpen},
+	    {"nya-R5gDYhM", AudioInHqOpen},
+	    {"Jh6WbHhnI68", AudioInClose},
+	    {"LozEOU8+anM", AudioInInput},
+	    {"BohEAQ7DlUE", AudioInGetSilentState},
 	};
 	return table;
 }
@@ -2749,6 +2955,9 @@ void ResetAudio() {
 	g_voice_next_port   = 0;
 	g_voice_initialized = false;
 	g_voice_started     = false;
+	g_acm_next_context  = 1;
+	g_acm_next_batch    = 1;
+	g_audio_in          = {};
 }
 
 } // namespace WebHle

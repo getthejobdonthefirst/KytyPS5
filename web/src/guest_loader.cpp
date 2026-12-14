@@ -32,6 +32,7 @@ constexpr uint64_t kPageSize   = 0x1000;
 constexpr uint64_t kStackTop   = 0x0000000020000000ull;
 constexpr uint64_t kStackSize  = 0x800000; // 8 MiB (KytyPS5 gives the main thread 2 MiB)
 constexpr uint32_t kElfPtLoad  = 1;
+constexpr uint32_t kElfPtSceRelro = 0x61000010; // KytyPS5's PT_OS_RELRO
 constexpr uint32_t kElfPtProcParam = 0x61000001;
 constexpr uint32_t kElfPtGnuEhFrame = 0x6474e550;
 constexpr uint32_t kElfFlagW   = 2;
@@ -45,6 +46,26 @@ uint64_t AlignDown(uint64_t v) {
 }
 uint64_t AlignUp(uint64_t v) {
 	return (v + kPageSize - 1) & ~(kPageSize - 1);
+}
+
+// The PS5's 16 KiB pages (KytyPS5's GUEST_PAGE_SIZE).
+constexpr uint64_t kGuestPage = 0x4000;
+
+// Segments that take memory, as in KytyPS5's loader: PT_LOAD and PT_SCE_RELRO.
+bool TakesMemory(const Loader::Elf64_Phdr& p) {
+	return p.p_memsz != 0 && (p.p_type == kElfPtLoad || p.p_type == kElfPtSceRelro);
+}
+
+// A segment's size in memory rounded up to its alignment (KytyPS5's GetAlignedSize).
+uint64_t AlignedSize(const Loader::Elf64_Phdr& p) {
+	const uint64_t a = p.p_align;
+	return a > 1 && a <= (1ull << 30u) && (a & (a - 1)) == 0 ? (p.p_memsz + a - 1) & ~(a - 1) : p.p_memsz;
+}
+
+// "rw-" for KYTY_CPU_PROT_* bits.
+std::string ProtName(int prot) {
+	return std::string((prot & KYTY_CPU_PROT_READ) != 0 ? "r" : "-") + ((prot & KYTY_CPU_PROT_WRITE) != 0 ? "w" : "-") +
+	       ((prot & KYTY_CPU_PROT_EXEC) != 0 ? "x" : "-");
 }
 
 std::string Hex(uint64_t v) {
@@ -131,7 +152,8 @@ struct Module {
 	// PT_TLS
 	uint64_t tls_image = 0, tls_init_size = 0, tls_size = 0, tls_align = 1;
 	uint64_t proc_param = 0; // PT_SCE_PROCPARAM, absolute
-	uint64_t image_start = 0, image_end = 0;          // lowest and highest PT_LOAD address
+	uint64_t image_start = 0, image_end = 0; // lowest and highest segment address (module info)
+	uint64_t mapped_end = 0;                 // end of the memory the image occupies
 	uint64_t eh_frame_hdr = 0, eh_frame_hdr_size = 0; // PT_GNU_EH_FRAME, absolute
 	std::vector<WebHle::ModuleView::Segment> segments;
 
@@ -240,25 +262,36 @@ struct Linker {
 
 		// PS5 executables and modules are position independent and linked at 0; load them high,
 		// one after another. Fixed-address programs (like the bundled demos) load where linked.
-		uint64_t lowest = ~0ull, highest = 0;
+		uint64_t lowest = ~0ull, highest = 0, highest_aligned = 0;
 		for (int i = 0; i < ehdr->e_phnum; i++) {
 			const auto& p = phdr[i];
-			if (p.p_type == kElfPtLoad && p.p_memsz != 0) {
-				lowest  = std::min(lowest, p.p_vaddr);
-				highest = std::max(highest, p.p_vaddr + p.p_memsz);
+			if (TakesMemory(p)) {
+				lowest          = std::min(lowest, p.p_vaddr);
+				highest         = std::max(highest, p.p_vaddr + p.p_memsz);
+				highest_aligned = std::max(highest_aligned, p.p_vaddr + AlignedSize(p));
 			}
 		}
 		Check(lowest != ~0ull, "the file has no loadable segments");
 		m->base = lowest < 0x100000 ? next_base : 0;
-		m->end  = m->base + AlignUp(highest);
+		const uint64_t map_start = AlignDown(m->base + lowest) & ~(kGuestPage - 1);
+		const uint64_t map_end   = (m->base + highest_aligned + kGuestPage - 1) & ~(kGuestPage - 1);
+		m->end         = map_end;
 		m->image_start = m->base + lowest;
 		m->image_end   = m->base + highest;
+		m->mapped_end  = map_end;
 		if (m->base != 0) {
 			next_base = (m->end + kModuleAlign - 1) & ~(kModuleAlign - 1);
 		}
 
-		// Map and fill every PT_LOAD segment. Elf64::LoadSegment reads plain ELF and decrypted,
-		// uncompressed SELF files.
+		// Like KytyPS5's LoadProgramToMemory, the image is one block of memory from its first
+		// segment to the end of its last one in 16 KiB pages, so the gaps between segments and
+		// the rest of each segment's last page exist too. KytyPS5 keeps all of it writable on the
+		// host (SetProgramMemoryProtection maps every segment to ReadWrite or ExecuteReadWrite)
+		// and keeps each segment's own protection only for the game to query. Here everything
+		// but code is writable, and code is writable only if its segment says so, so the
+		// translator doesn't run code that a store has changed.
+		Check(kyty_cpu_map(map_start, map_end - map_start, KYTY_CPU_PROT_READ | KYTY_CPU_PROT_WRITE) == 0,
+		      "failed to map the program's memory");
 		for (int i = 0; i < ehdr->e_phnum; i++) {
 			const auto& p = phdr[i];
 			if (p.p_type == Loader::PT_TLS) {
@@ -274,21 +307,49 @@ struct Linker {
 				m->eh_frame_hdr      = m->base + p.p_vaddr;
 				m->eh_frame_hdr_size = p.p_memsz;
 			}
-			if (p.p_type != kElfPtLoad || p.p_memsz == 0) {
+			if (!TakesMemory(p)) {
 				continue;
 			}
-			const uint64_t start = AlignDown(m->base + p.p_vaddr);
-			const uint64_t end   = AlignUp(m->base + p.p_vaddr + p.p_memsz);
 			int prot = KYTY_CPU_PROT_READ;
 			prot |= (p.p_flags & kElfFlagW) != 0 ? KYTY_CPU_PROT_WRITE : 0;
 			prot |= (p.p_flags & kElfFlagX) != 0 ? KYTY_CPU_PROT_EXEC : 0;
-			Check(kyty_cpu_map(start, end - start, prot) == 0, "failed to map a segment");
 			m->segments.push_back({m->base + p.p_vaddr, p.p_memsz, prot});
+			// Elf64::LoadSegment reads plain ELF and decrypted, uncompressed SELF files.
 			if (p.p_filesz != 0) {
 				std::vector<uint8_t> data(p.p_filesz);
 				m->elf->LoadSegment(reinterpret_cast<uint64_t>(data.data()), p.p_offset, p.p_filesz);
 				Check(kyty_cpu_write(m->base + p.p_vaddr, data.data(), data.size()) == 0,
 				      "failed to copy a segment");
+			}
+		}
+		// Code pages: readable and executable, and writable only if the segment says so. A page
+		// that code shares with data stays writable and becomes executable too.
+		for (const auto& seg: m->segments) {
+			if ((seg.prot & KYTY_CPU_PROT_EXEC) == 0) {
+				continue;
+			}
+			uint64_t   a      = AlignDown(seg.addr);
+			uint64_t   e      = AlignUp(seg.addr + seg.size);
+			const auto shared = [&](uint64_t page) {
+				for (const auto& d: m->segments) {
+					if ((d.prot & KYTY_CPU_PROT_EXEC) == 0 && page < AlignUp(d.addr + d.size) &&
+					    page + kPageSize > AlignDown(d.addr)) {
+						return true;
+					}
+				}
+				return false;
+			};
+			constexpr int kRwx = KYTY_CPU_PROT_READ | KYTY_CPU_PROT_WRITE | KYTY_CPU_PROT_EXEC;
+			if (a < e && shared(a)) {
+				kyty_cpu_protect(a, kPageSize, kRwx);
+				a += kPageSize;
+			}
+			if (a < e && shared(e - kPageSize)) {
+				kyty_cpu_protect(e - kPageSize, kPageSize, kRwx);
+				e -= kPageSize;
+			}
+			if (a < e) {
+				Check(kyty_cpu_protect(a, e - a, seg.prot) == 0, "failed to protect a code segment");
 			}
 		}
 
@@ -486,7 +547,7 @@ uint64_t LoadModuleAtRuntime(const std::string& path, uint64_t* init, uint64_t* 
 
 const Module* ModuleAt(uint64_t addr) {
 	for (const auto& m: g_linker->modules) {
-		if (addr >= m->image_start && addr < m->image_end) {
+		if (addr >= m->image_start && addr < m->mapped_end) {
 			return m.get();
 		}
 	}
@@ -615,6 +676,36 @@ std::string Where(uint64_t addr) {
 		return "";
 	}
 	return m->path.substr(m->path.find_last_of('/') + 1) + "+" + Hex(addr - m->base);
+}
+
+// What lies at an address, for crash reports: the module and segment holding it, and how its
+// page is mapped. "libc.prx+0x19c0e0, in segment 3 (rw- +0x190000..+0x19c0d8), page rw-".
+std::string DescribeAddress(uint64_t addr) {
+	std::string   out;
+	const Module* m = g_linker != nullptr ? ModuleAt(addr) : nullptr;
+	if (m != nullptr) {
+		out = Where(addr) + ", outside its segments";
+		for (size_t i = 0; i < m->segments.size(); i++) {
+			const auto& seg = m->segments[i];
+			if (addr >= seg.addr && addr < seg.addr + seg.size) {
+				out = Where(addr) + ", in segment " + std::to_string(i + 1) + " (" + ProtName(seg.prot) + " +" +
+				      Hex(seg.addr - m->base) + "..+" + Hex(seg.addr + seg.size - m->base) + ")";
+			}
+		}
+		out += ", ";
+	}
+	const int prot = kyty_cpu_query(addr);
+	return out + (prot < 0 ? "page not mapped" : "page " + ProtName(prot));
+}
+
+// "r-x 0x0-0x14bf20, rw- 0x150000-0x19c0d8": a module's segments, as offsets from its base.
+std::string SegmentList(const Module& m) {
+	std::string out;
+	for (const auto& seg: m.segments) {
+		out += (out.empty() ? "" : ", ") + ProtName(seg.prot) + " " + Hex(seg.addr - m.base) + "-" +
+		       Hex(seg.addr + seg.size - m.base);
+	}
+	return out;
 }
 
 // The last system calls the guest made, for crash reports.
@@ -799,7 +890,8 @@ std::string LoadGuestImpl(const std::string& path) {
 		        "\",\"base\":\"" + Hex(m->base) + "\",\"self\":" + (m->elf->IsSelf() ? "true" : "false") +
 		        ",\"tls\":" + std::to_string(m->tls_size) + ",\"tables\":\"" + tables +
 		        "\",\"relocations\":" + std::to_string(m->rela != nullptr || m->jmprel != nullptr ? relocations : 0) +
-		        ",\"symbols\":" + std::to_string(m->symtab != nullptr ? m->symcount : 0) + "}";
+		        ",\"symbols\":" + std::to_string(m->symtab != nullptr ? m->symcount : 0) +
+		        ",\"segments\":\"" + SegmentList(*m) + "\"}";
 	}
 	mods += "]";
 	return std::string("{\"ok\":true,\"entry\":\"") + Hex(entry) + "\",\"base\":\"" + Hex(main->base) +
@@ -981,6 +1073,7 @@ emscripten::val CrashReport() {
 	o.set("rip", Hex(ip));
 	o.set("where", Where(ip));
 	o.set("faultAddress", Hex(kyty_cpu_fault_addr()));
+	o.set("faultWhere", DescribeAddress(kyty_cpu_fault_addr()));
 	o.set("thread", WebHle::CurrentThreadName());
 
 	uint8_t     bytes[16];

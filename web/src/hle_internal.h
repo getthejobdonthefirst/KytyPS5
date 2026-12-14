@@ -123,6 +123,8 @@ void StartBackgroundRead(const std::string& path, uint64_t offset, uint64_t leng
 // Puts the current thread to sleep until `elapsed_us` (ElapsedUs time); the handler then
 // returns Action::Yield with its result.
 void SleepUntilUs(uint64_t elapsed_us);
+// sceKernelTriggerUserEvent, for the libraries that report to a game's event queue.
+void TriggerKernelUserEvent(uint64_t eq, uint64_t ident, uint64_t udata);
 // sceAudioOut ports for the other audio libraries: one taking stereo float samples at `freq`,
 // `frames` per buffer (a handle, or 0 when all ports are in use), samples queued for the page,
 // and closing it.
@@ -169,7 +171,7 @@ void                ResetPad();
 const HandlerTable& AmprTable();
 void                ResetAmpr();
 
-// --- AudioOut2, Ajm, Audiodec and Voice (hle_audio.cpp) ---
+// --- AudioOut2, Ajm, Audiodec, Voice, Acm and AudioIn (hle_audio.cpp) ---
 
 const HandlerTable& AudioTable();
 void                ResetAudio();
@@ -196,6 +198,11 @@ void                ResetAgc();
 
 const HandlerTable& VideoDecTable();
 void                ResetVideoDec();
+
+// --- Ime, the on-screen and hardware keyboards (hle_ime.cpp) ---
+
+const HandlerTable& ImeTable();
+void                ResetIme();
 
 } // namespace WebHle
 

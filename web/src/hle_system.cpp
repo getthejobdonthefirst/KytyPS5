@@ -1954,14 +1954,369 @@ HLE(HttpUriBuild) {
 	}
 	return Ret(r, 0);
 }
-HLE(Http2Init) { // (memid, ssl_ctx_id, pool_size, max_requests)
-	return Ret(r, HttpNew(HttpKind::Context));
+
+// --- Http2 (src/libs/libHttp2.cpp): contexts, templates and requests, each with its own ids, and
+// the options set on templates and requests. As in KytyPS5, nothing is sent: sending a request
+// times out, so its status, headers, length and data getters give that error (BEFORE_SEND before
+// it is sent). The asynchronous calls finish at once and trigger the caller's user event. ---
+
+constexpr int32_t kHttp2ErrInvalidId    = static_cast<int32_t>(0x817B1100u);
+constexpr int32_t kHttp2ErrBeforeSend   = static_cast<int32_t>(0x817B1065u);
+constexpr int32_t kHttp2ErrTimeout      = static_cast<int32_t>(0x817B1068u);
+constexpr int32_t kHttp2ErrNullPointer  = static_cast<int32_t>(0x817B1225u);
+constexpr int32_t kHttp2ErrInvalidValue = static_cast<int32_t>(0x817B11FEu);
+
+struct Http2Options {
+	bool     auth_enabled               = false;
+	bool     auto_redirect              = false;
+	bool     inflate_gzip               = false;
+	uint32_t ssl_options                = 0;
+	uint32_t resolve_timeout_us         = 0;
+	uint32_t connect_timeout_us         = 0;
+	uint32_t connection_wait_timeout_us = 0;
+	uint32_t send_timeout_us            = 0;
+	uint32_t recv_timeout_us            = 0;
+	uint32_t timeout_us                 = 0;
+	uint64_t ssl_callback               = 0;
+	uint64_t ssl_callback_arg           = 0;
+	uint64_t redirect_callback          = 0;
+	uint64_t redirect_user_arg          = 0;
+};
+struct Http2Context {
+	int32_t  net_mem_id   = 0;
+	int32_t  ssl_ctx_id   = 0;
+	uint64_t pool_size    = 0;
+	int32_t  max_requests = 0;
+};
+struct Http2Template {
+	int32_t      context_id = 0;
+	std::string  user_agent;
+	int32_t      http_ver        = 0;
+	int32_t      auto_proxy_conf = 0;
+	Http2Options options;
+};
+struct Http2Request {
+	int32_t                                          tmpl_id = 0;
+	std::string                                      method;
+	std::string                                      url;
+	uint64_t                                         content_length = 0;
+	std::vector<std::pair<std::string, std::string>> headers;
+	int32_t                                          send_result  = kHttp2ErrBeforeSend;
+	int32_t                                          async_result = kHttp2ErrBeforeSend;
+	int32_t                                          async_event  = 0;
+	Http2Options                                     options;
+};
+
+int32_t                         g_http2_next_context  = 1;
+int32_t                         g_http2_next_template = 1;
+int32_t                         g_http2_next_request  = 1;
+std::map<int32_t, Http2Context>  g_http2_contexts;
+std::map<int32_t, Http2Template> g_http2_templates;
+std::map<int32_t, Http2Request>  g_http2_requests;
+
+// The options of the request `id`, else of the template `id` (their ids can be the same).
+Http2Options* Http2FindOptions(uint64_t id) {
+	if (auto q = g_http2_requests.find(Int(id)); q != g_http2_requests.end()) {
+		return &q->second.options;
+	}
+	if (auto t = g_http2_templates.find(Int(id)); t != g_http2_templates.end()) {
+		return &t->second.options;
+	}
+	return nullptr;
 }
-HLE(Http2CreateTemplate) {
-	return Ret(r, HttpIs(a[0], {HttpKind::Context}) ? HttpNew(HttpKind::Template) : kHttpErrInvalidId);
+Http2Request* Http2FindRequest(uint64_t id) {
+	auto q = g_http2_requests.find(Int(id));
+	return q != g_http2_requests.end() ? &q->second : nullptr;
 }
-HLE(Http2CreateRequestWithURL) { // (tmpl, method, url, content_length)
-	return Ret(r, HttpIs(a[0], {HttpKind::Template}) ? HttpNew(HttpKind::Request) : kHttpErrInvalidId);
+void Http2DeleteRequestsOf(int32_t tmpl_id) {
+	std::erase_if(g_http2_requests, [tmpl_id](const auto& q) { return q.second.tmpl_id == tmpl_id; });
+}
+// The completion event of an asynchronous call: {eq, int uniq_id, udata, reserved}, or null.
+void Http2TriggerUserEvent(uint64_t kqueue_option) {
+	if (kqueue_option != 0) {
+		TriggerKernelUserEvent(Read64(kqueue_option), Read32(kqueue_option + 8), Read64(kqueue_option + 16));
+	}
+}
+
+HLE(Http2Init) { // (int net_mem_id, int ssl_ctx_id, size_t pool_size, int max_concurrent_requests)
+	const int32_t id       = g_http2_next_context++;
+	g_http2_contexts[id] = {Int(a[0]), Int(a[1]), a[2], Int(a[3])};
+	return Ret(r, id);
+}
+HLE(Http2Term) { // (ctx)
+	auto c = g_http2_contexts.find(Int(a[0]));
+	if (c == g_http2_contexts.end()) {
+		return Ret(r, kHttp2ErrInvalidId);
+	}
+	for (auto t = g_http2_templates.begin(); t != g_http2_templates.end();) {
+		if (t->second.context_id == c->first) {
+			Http2DeleteRequestsOf(t->first);
+			t = g_http2_templates.erase(t);
+		} else {
+			++t;
+		}
+	}
+	g_http2_contexts.erase(c);
+	return Ret(r, 0);
+}
+HLE(Http2GetMemoryPoolStats) { // (ctx, {size_t pool, max_inuse, current_inuse; int reserved}*)
+	if (a[1] == 0) {
+		return Ret(r, kHttp2ErrInvalidValue);
+	}
+	auto c = g_http2_contexts.find(Int(a[0]));
+	if (c == g_http2_contexts.end()) {
+		return Ret(r, kHttp2ErrInvalidId);
+	}
+	const uint64_t stats[4] = {c->second.pool_size, 0, 0, 0}; // requests take nothing from the pool
+	WriteBytes(a[1], stats, sizeof(stats));
+	return Ret(r, 0);
+}
+HLE(Http2CreateTemplate) { // (ctx, const char* user_agent, int http_ver, int is_auto_proxy_conf)
+	if (g_http2_contexts.count(Int(a[0])) == 0) {
+		return Ret(r, kHttp2ErrInvalidId);
+	}
+	const int32_t id        = g_http2_next_template++;
+	g_http2_templates[id] = {Int(a[0]), ReadString(a[1]), Int(a[2]), Int(a[3]), {}};
+	return Ret(r, id);
+}
+HLE(Http2DeleteTemplate) { // (tmpl)
+	auto t = g_http2_templates.find(Int(a[0]));
+	if (t == g_http2_templates.end()) {
+		return Ret(r, kHttp2ErrInvalidId);
+	}
+	Http2DeleteRequestsOf(t->first);
+	g_http2_templates.erase(t);
+	return Ret(r, 0);
+}
+HLE(Http2CreateRequestWithURL) { // (tmpl, const char* method, const char* url, uint64_t content_length)
+	if (a[1] == 0 || a[2] == 0) {
+		return Ret(r, kHttp2ErrNullPointer);
+	}
+	if (g_http2_templates.count(Int(a[0])) == 0) {
+		return Ret(r, kHttp2ErrInvalidId);
+	}
+	const int32_t id       = g_http2_next_request++;
+	auto&         q        = g_http2_requests[id];
+	q.tmpl_id              = Int(a[0]);
+	q.method               = ReadString(a[1]);
+	q.url                  = ReadString(a[2], 4096);
+	q.content_length       = a[3];
+	return Ret(r, id);
+}
+HLE(Http2AddRequestHeader) { // (req, const char* name, const char* value, uint32_t mode)
+	if (a[1] == 0 || a[2] == 0) {
+		return Ret(r, kHttp2ErrNullPointer);
+	}
+	Http2Request* q = Http2FindRequest(a[0]);
+	if (q == nullptr) {
+		return Ret(r, kHttp2ErrInvalidId);
+	}
+	q->headers.emplace_back(ReadString(a[1]), ReadString(a[2], 4096));
+	return Ret(r, 0);
+}
+HLE(Http2SetRequestContentLength) { // (req, uint64_t length)
+	Http2Request* q = Http2FindRequest(a[0]);
+	if (q == nullptr) {
+		return Ret(r, kHttp2ErrInvalidId);
+	}
+	q->content_length = a[1];
+	return Ret(r, 0);
+}
+// The option setters, (id, value) or (id, callback, argument), on a request or a template.
+template <void (*Set)(Http2Options&, const uint64_t*)>
+Action Http2SetOption(const uint64_t* a, uint64_t* r) {
+	Http2Options* o = Http2FindOptions(a[0]);
+	if (o == nullptr) {
+		return Ret(r, kHttp2ErrInvalidId);
+	}
+	Set(*o, a);
+	return Ret(r, 0);
+}
+void Http2AuthEnabled(Http2Options& o, const uint64_t* a) {
+	o.auth_enabled = Int(a[1]) != 0;
+}
+void Http2AutoRedirect(Http2Options& o, const uint64_t* a) {
+	o.auto_redirect = Int(a[1]) != 0;
+}
+void Http2InflateGzip(Http2Options& o, const uint64_t* a) {
+	o.inflate_gzip = Int(a[1]) != 0;
+}
+void Http2SslEnable(Http2Options& o, const uint64_t* a) {
+	o.ssl_options |= static_cast<uint32_t>(a[1]);
+}
+void Http2SslDisable(Http2Options& o, const uint64_t* a) {
+	o.ssl_options &= ~static_cast<uint32_t>(a[1]);
+}
+void Http2SslCallback(Http2Options& o, const uint64_t* a) {
+	o.ssl_callback     = a[1];
+	o.ssl_callback_arg = a[2];
+}
+void Http2RedirectCallback(Http2Options& o, const uint64_t* a) {
+	o.redirect_callback = a[1];
+	o.redirect_user_arg = a[2];
+}
+void Http2ConnectTimeout(Http2Options& o, const uint64_t* a) {
+	o.connect_timeout_us = static_cast<uint32_t>(a[1]);
+}
+void Http2ConnectionWaitTimeout(Http2Options& o, const uint64_t* a) {
+	o.connection_wait_timeout_us = static_cast<uint32_t>(a[1]);
+}
+void Http2ResolveTimeout(Http2Options& o, const uint64_t* a) {
+	o.resolve_timeout_us = static_cast<uint32_t>(a[1]);
+}
+void Http2Timeout(Http2Options& o, const uint64_t* a) {
+	o.timeout_us = static_cast<uint32_t>(a[1]);
+}
+void Http2SendTimeout(Http2Options& o, const uint64_t* a) {
+	o.send_timeout_us = static_cast<uint32_t>(a[1]);
+}
+void Http2RecvTimeout(Http2Options& o, const uint64_t* a) {
+	o.recv_timeout_us = static_cast<uint32_t>(a[1]);
+}
+HLE(Http2SendRequest) { // (req, const void* post_data, size_t size)
+	if (a[1] == 0 && a[2] != 0) {
+		return Ret(r, kHttp2ErrNullPointer);
+	}
+	Http2Request* q = Http2FindRequest(a[0]);
+	if (q == nullptr) {
+		return Ret(r, kHttp2ErrInvalidId);
+	}
+	q->send_result = kHttp2ErrTimeout;
+	return Ret(r, q->send_result);
+}
+HLE(Http2SendRequestAsync) { // (req, post_data, size, const TriggerUserEventArgs* kqueue_option, option)
+	if (a[1] == 0 && a[2] != 0) {
+		return Ret(r, kHttp2ErrNullPointer);
+	}
+	Http2Request* q = Http2FindRequest(a[0]);
+	if (q == nullptr) {
+		return Ret(r, kHttp2ErrInvalidId);
+	}
+	q->send_result  = kHttp2ErrTimeout;
+	q->async_result = q->send_result;
+	q->async_event  = 0;
+	Http2TriggerUserEvent(a[3]);
+	return Ret(r, 0);
+}
+HLE(Http2WaitAsync) { // (req, {int event_type, req_id, result; void* reserved}*, timeout*, option)
+	if (a[1] == 0) {
+		return Ret(r, kHttp2ErrNullPointer);
+	}
+	const Http2Request* q = Http2FindRequest(a[0]);
+	if (q == nullptr) {
+		return Ret(r, kHttp2ErrInvalidId);
+	}
+	const int32_t result[6] = {q->async_event, Int(a[0]), q->async_result, 0, 0, 0};
+	WriteBytes(a[1], result, sizeof(result));
+	return Ret(r, 0);
+}
+HLE(Http2GetStatusCode) { // (req, int* status_code)
+	if (a[1] == 0) {
+		return Ret(r, kHttp2ErrNullPointer);
+	}
+	Write32(a[1], 0);
+	const Http2Request* q = Http2FindRequest(a[0]);
+	return Ret(r, q == nullptr ? kHttp2ErrInvalidId : q->send_result);
+}
+HLE(Http2GetResponseContentLength) { // (req, int* result, uint64_t* content_length)
+	if (a[1] == 0 || a[2] == 0) {
+		return Ret(r, kHttp2ErrNullPointer);
+	}
+	Write32(a[1], 0);
+	Write64(a[2], 0);
+	const Http2Request* q = Http2FindRequest(a[0]);
+	if (q == nullptr) {
+		return Ret(r, kHttp2ErrInvalidId);
+	}
+	Write32(a[1], static_cast<uint32_t>(-1));
+	return Ret(r, q->send_result);
+}
+HLE(Http2GetAllResponseHeaders) { // (req, char** header, size_t* header_size)
+	if (a[1] == 0 || a[2] == 0) {
+		return Ret(r, kHttp2ErrNullPointer);
+	}
+	Write64(a[1], 0);
+	Write64(a[2], 0);
+	const Http2Request* q = Http2FindRequest(a[0]);
+	return Ret(r, q == nullptr ? kHttp2ErrInvalidId : q->send_result);
+}
+HLE(Http2ReadData) { // (req, void* data, size_t size)
+	if (a[1] == 0 && a[2] != 0) {
+		return Ret(r, kHttp2ErrNullPointer);
+	}
+	const Http2Request* q = Http2FindRequest(a[0]);
+	return Ret(r, q == nullptr ? kHttp2ErrInvalidId : q->send_result);
+}
+HLE(Http2ReadDataAsync) { // (req, data, size, const TriggerUserEventArgs* kqueue_option, option)
+	if (a[1] == 0 && a[2] != 0) {
+		return Ret(r, kHttp2ErrNullPointer);
+	}
+	Http2Request* q = Http2FindRequest(a[0]);
+	if (q == nullptr) {
+		return Ret(r, kHttp2ErrInvalidId);
+	}
+	q->async_result = q->send_result;
+	q->async_event  = 1;
+	Http2TriggerUserEvent(a[3]);
+	return Ret(r, 0);
+}
+HLE(Http2DeleteRequest) { // (req)
+	return Ret(r, g_http2_requests.erase(Int(a[0])) != 0 ? 0 : kHttp2ErrInvalidId);
+}
+
+// --- Share (src/libs/libShare.cpp, and libNet.cpp's Initialize and Terminate): nothing is
+// captured or shared. Screenshots, video clips and the share menu aren't supported; the rest
+// checks its arguments and succeeds. ---
+
+constexpr int32_t kShareErrInvalidParam = static_cast<int32_t>(0x81960002u);
+constexpr int32_t kShareErrNotSupported = static_cast<int32_t>(0x81960007u);
+
+HLE(ShareCapture) { // CaptureScreenshot, CaptureVideoClip and their Extended: (param, int32_t* req_id)
+	Write32(a[1], static_cast<uint32_t>(-1)); // SHARE_REQUEST_ID_INVALID
+	return Ret(r, kShareErrNotSupported);
+}
+HLE(ShareNotSupported) { // OpenMenuForContent
+	return Ret(r, kShareErrNotSupported);
+}
+// FeaturePermit, FeatureProhibit and SetCaptureSource: (uint32_t feature_flags, ...)
+HLE(ShareCheckFeatures) {
+	return Ret(r, static_cast<uint32_t>(a[0]) != 0 ? 0 : kShareErrInvalidParam);
+}
+HLE(ShareCheckPointer) { // SetContentParam(const char*), SetContentParamForApplicationTitle(const char*)
+	return Ret(r, a[0] != 0 ? 0 : kShareErrInvalidParam);
+}
+HLE(ShareGetCurrentStatus) { // (uint32_t feature_flag, ShareCurrentStatus* status): 16 bytes
+	if (static_cast<uint32_t>(a[0]) == 0 || a[1] == 0) {
+		return Ret(r, kShareErrInvalidParam);
+	}
+	Zero(a[1], 16);
+	return Ret(r, 0);
+}
+HLE(ShareGetRunningStatus) { // (uint32_t* feature_flags)
+	if (a[0] == 0) {
+		return Ret(r, kShareErrInvalidParam);
+	}
+	Write32(a[0], 0);
+	return Ret(r, 0);
+}
+
+// --- ContentExport (src/libs/libs.cpp) ---
+
+HLE(ContentExportInit2) { // (const ContentExportInitParam2*)
+	return Ret(r, a[0] != 0 ? 0 : static_cast<int32_t>(0x809D3016u)); // CONTENT_EXPORT_ERROR_INVALID_PARAM
+}
+
+// --- ConvertKeycode (src/libs/libConvertKeycode.cpp) ---
+
+HLE(ConvertKeycodeGetImeKeyboardType) { // (int32_t user_id, uint32_t* type)
+	if (a[1] == 0) {
+		return Ret(r, static_cast<int32_t>(0x80bc0031u)); // INVALID_ADDRESS
+	}
+	if (Int(a[0]) < 0) {
+		return Ret(r, static_cast<int32_t>(0x80bc0010u)); // INVALID_USER_ID
+	}
+	Write32(a[1], 0);
+	return Ret(r, 0);
 }
 
 
@@ -3446,14 +3801,59 @@ const HandlerTable& SystemTable() {
 	    {"IWalAn-guFs", HttpUriParse},
 	    {"YuOW3dDAKYc", HttpUriEscape},
 	    {"5LZA+KPISVA", HttpUriBuild},
-	    // Http2
+	    // Http2 (src/libs/libHttp2.cpp)
 	    {"3JCe3lCbQ8A", Http2Init},
-	    {"YiBUtz-pGkc", HttpDelete<HttpKind::Context>},
+	    {"YiBUtz-pGkc", Http2Term},
+	    {"otUQuZa-mv0", Http2GetMemoryPoolStats},
 	    {"+wCt7fCijgk", Http2CreateTemplate},
-	    {"pDom5-078DA", HttpDelete<HttpKind::Template>},
+	    {"pDom5-078DA", Http2DeleteTemplate},
 	    {"mmyOCxQMVYQ", Http2CreateRequestWithURL},
-	    {"rbqZig38AT8", HttpSendRequest},
-	    {"c8D9qIjo8EY", HttpDelete<HttpKind::Request>},
+	    {"nrPfOE8TQu0", Http2AddRequestHeader},
+	    {"FSAFOzi0FpM", Http2SetRequestContentLength},
+	    {"jjFahkBPCYs", Http2SetOption<Http2AuthEnabled>},
+	    {"b9AvoIaOuHI", Http2SetOption<Http2AutoRedirect>},
+	    {"uRosf8GQbHQ", Http2SetOption<Http2InflateGzip>},
+	    {"B37SruheQ5Y", Http2SetOption<Http2SslDisable>},
+	    {"EWcwMpbr5F8", Http2SetOption<Http2SslEnable>},
+	    {"BJgi0CH7al4", Http2SetOption<Http2RedirectCallback>},
+	    {"izvHhqgDt44", Http2SetOption<Http2RecvTimeout>},
+	    {"XPtW45xiLHk", Http2SetOption<Http2SendTimeout>},
+	    {"-HIO4VT87v8", Http2SetOption<Http2ConnectTimeout>},
+	    {"n8hMLe31OPA", Http2SetOption<Http2ConnectionWaitTimeout>},
+	    {"ACjtE27aErY", Http2SetOption<Http2ResolveTimeout>},
+	    {"Gcjh+CisAZM", Ok}, // SetResolveRetry
+	    {"VYMxTcBqSE0", Http2SetOption<Http2Timeout>},
+	    {"YrWX+DhPHQY", Http2SetOption<Http2SslCallback>},
+	    {"rbqZig38AT8", Http2SendRequest},
+	    {"A+NVAFu4eCg", Http2SendRequestAsync},
+	    {"o0DBQpFE13o", Http2GetResponseContentLength},
+	    {"9XYJwCf3lEA", Http2GetStatusCode},
+	    {"-rdXUi2XW90", Http2GetAllResponseHeaders},
+	    {"QygCNNmbGss", Http2ReadData},
+	    {"bGN-6zbo7ms", Http2ReadDataAsync},
+	    {"c8D9qIjo8EY", Http2DeleteRequest},
+	    {"MOp-AUhdfi8", Http2WaitAsync},
+	    // Share (src/libs/libShare.cpp; Initialize and Terminate in libNet.cpp)
+	    {"nBDD66kiFW8", Ok}, // Initialize
+	    {"0IL1keINExQ", Ok}, // Terminate
+	    {"ErH6tKS7fzE", ShareCapture}, // CaptureScreenshot
+	    {"GQTObcITIXI", ShareCapture}, // CaptureScreenshotExtended
+	    {"4jt8pMDudgk", ShareCapture}, // CaptureVideoClip
+	    {"AcDNpEpoT9U", ShareCapture}, // CaptureVideoClipExtended
+	    {"8qAJ0Jd58-Q", ShareNotSupported}, // OpenMenuForContent
+	    {"Sygnk9dr5WQ", Ok}, // RegisterContentEventCallback
+	    {"KnsfHKmZqFA", Ok}, // UnregisterContentEventCallback
+	    {"T64o-315wbg", Ok}, // SetScreenshotOverlayImage
+	    {"kCurUZVFqcI", ShareCheckFeatures}, // SetCaptureSource
+	    {"YBiIdcDPrxs", ShareCheckFeatures}, // FeaturePermit
+	    {"5wjxESwX68I", ShareCheckFeatures}, // FeatureProhibit
+	    {"7QZtURYnXG4", ShareCheckPointer},  // SetContentParam
+	    {"ORspsWDXPps", ShareCheckPointer},  // SetContentParamForApplicationTitle
+	    {"QNop2YAtIDE", ShareGetCurrentStatus},
+	    {"crFxyW3HdK0", ShareGetRunningStatus},
+	    // ContentExport and ConvertKeycode
+	    {"0GnN4QCgIfs", ContentExportInit2},
+	    {"mUuUOWI-C+0", ConvertKeycodeGetImeKeyboardType},
 	    // CommonDialog
 	    {"uoUpLGNkygk", Ok}, // Initialize
 	    {"BQ3tey0JmQM", Ok}, // IsUsed: false
@@ -3556,6 +3956,12 @@ void ResetSystem() {
 	g_net_next_id    = 1;
 	g_http.clear();
 	g_http_next          = 1;
+	g_http2_contexts.clear();
+	g_http2_templates.clear();
+	g_http2_requests.clear();
+	g_http2_next_context  = 1;
+	g_http2_next_template = 1;
+	g_http2_next_request  = 1;
 	g_msg_status         = kDialogNone;
 	g_msg_mode           = 0;
 	ResetSaveDialog(kDialogNone);

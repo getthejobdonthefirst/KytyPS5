@@ -35,6 +35,8 @@ int kyty_cpu_map(uint64_t vaddr, uint64_t size, int prot);
 int kyty_cpu_unmap(uint64_t vaddr, uint64_t size);
 // Changes the protection of mapped pages. Returns 0 on success.
 int kyty_cpu_protect(uint64_t vaddr, uint64_t size, int prot);
+// How the page holding vaddr is mapped: KYTY_CPU_PROT_* bits, or -1 if it isn't.
+int kyty_cpu_query(uint64_t vaddr);
 
 int kyty_cpu_write(uint64_t vaddr, const void* src, uint64_t size);
 int kyty_cpu_read(uint64_t vaddr, void* dst, uint64_t size);

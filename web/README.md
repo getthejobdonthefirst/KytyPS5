@@ -69,8 +69,12 @@ page no storage, a picked game folder's files are kept only for the visit.
 
 ## How guest code runs
 
-1. `web/src/guest_loader.cpp` parses the ELF with `Loader::Elf64`, maps each `PT_LOAD` segment
-   into guest memory, and sets up an 8 MiB stack (KytyPS5 gives the main thread 2 MiB).
+1. `web/src/guest_loader.cpp` parses the ELF with `Loader::Elf64` and lays the program out in
+   guest memory as KytyPS5's `LoadProgramToMemory` does: one block from the first `PT_LOAD` or
+   `PT_SCE_RELRO` segment to the end of the last, in 16 KiB pages, filled from each segment.
+   KytyPS5 keeps all of it writable on the host and each segment's protection only for the game
+   to query; here everything but code is writable too, and code is readable and executable. It
+   also sets up an 8 MiB stack (KytyPS5 gives the main thread 2 MiB).
 2. Imports are resolved through a table at a fixed guest address (`web/guest/hle_abi.h`). Each
    entry points to a trap stub. A test program can also ask for any PS5 function by NID
    (`resolve`), which gets a stub like a real import. This stands in for KytyPS5's runtime linker, which resolves real
@@ -306,7 +310,7 @@ has its own TLS block per thread: `__tls_get_addr` finds the module from the `DT
 
 ### The other system libraries
 
-`src/hle_system.cpp` has about 300 functions from the libraries games call while they start,
+`src/hle_system.cpp` has about 350 functions from the libraries games call while they start,
 each following the KytyPS5 function of the same name and registered under the same NID:
 
 - **SystemService, UserService, AppContent:** one user (id 1000, "Player") who is logged in,
@@ -323,7 +327,9 @@ each following the KytyPS5 function of the same name and registered under the sa
   and calls the game's callbacks once to say so, Net sockets exist but nothing arrives, numeric
   addresses resolve, Ssl and Http create contexts, templates, connections and requests whose
   sending times out, and NpManager answers that the user is signed out, through state callbacks
-  and requests. The other PSN libraries (`src/hle_np.cpp`) follow: NpWebApi2 requests fail with
+  and requests. Http2 (`libHttp2.cpp`) has its own contexts, templates and requests with their
+  options; sending and reading time out, and the asynchronous calls finish at once and fire the
+  game's user event. The other PSN libraries (`src/hle_np.cpp`) follow: NpWebApi2 requests fail with
   NOT_SIGNED_IN, NpAuth requests finish with SIGNED_OUT, the store dialog (NpCommerce) is
   cancelled, NpEntitlementAccess reports the full game, KytyPS5's add-on licenses and no server
   entitlements, NpGameIntent has no intent, and Universal Data System events (how PS5 games report
@@ -334,6 +340,12 @@ each following the KytyPS5 function of the same name and registered under the sa
   with sorting and wildcards, save data memory, events). They last until the page is closed.
 - **Dialogs:** message, save data, error and text input dialogs finish as if the player pressed
   OK; what they would show goes to the log.
+- **Share, ContentExport and ConvertKeycode:** screenshots and video capture report that they
+  aren't supported, as on KytyPS5, and feature and parameter calls are checked.
+- **Ime** (`src/hle_ime.cpp`, from `ime.cpp`): the on-screen keyboard and the hardware keyboard
+  open with all of KytyPS5's checks, the game's text goes into its work area and back, and
+  `sceImeUpdate` hands the open events to the game's handlers. Nobody can type into it in the
+  browser build, so the text stays as the game set it.
 
 `src/hle_ampr.cpp` ports Ampr and the libkernel `sceKernelApr*` functions (`src/libs/libAmpr.cpp`),
 which games use to load data in the background: file ids, command buffers, and the I/O (APR) and
@@ -343,8 +355,9 @@ from a file that stays in the picked folder goes to JavaScript, which reads it i
 the background while the game runs on; finished buffers write their result, fire AMPR events on
 the game's event queues and wake threads waiting on them.
 
-`src/hle_audio.cpp` ports AudioOut2, Ajm, Audiodec and Voice (`src/libs/libAudio2.cpp`,
-`audioSpeakerArray.cpp`, `ajm.cpp`, `libAudio.cpp` and `libVoice.cpp`):
+`src/hle_audio.cpp` ports AudioOut2, Ajm, Audiodec, Voice, Acm and AudioIn
+(`src/libs/libAudio2.cpp`, `audioSpeakerArray.cpp`, `ajm.cpp`, `libAudio.cpp`, `libVoice.cpp`,
+`acm.cpp` and `audio.cpp`):
 
 - **AudioOut2:** users, contexts with their grain queue (which drains in real time, as on
   KytyPS5), channel and object ports, PCM, gain, position, spread and ambisonic attributes, port,
@@ -362,6 +375,9 @@ the game's event queues and wake threads waiting on them.
   come out as silence of a frame's length, as on KytyPS5.
 - **Voice:** voice chat ports with their types, bit rates, volumes, connections and attributes.
   No voice comes in or goes out, as on KytyPS5.
+- **Acm:** contexts and batches; each job moves its batch on by its size, as on KytyPS5.
+- **AudioIn:** ports with KytyPS5's checks, and no microphone: input is silence, paced like a
+  real one.
 
 `src/hle_videodec.cpp` ports the video decoders games use for cut scenes and menus, Vdecsw
 (`src/libs/libVdecsw.cpp`) and Videodec2 (`libVideoDec2.cpp` and `videoDec2Decoder.cpp`):
@@ -438,7 +454,10 @@ decoders on real streams from FFmpeg's encoders (`guest/make_media_streams.py` w
 `guest/media_streams.h`): H.264 with B-frames, cropping, a sample aspect ratio and BT.709 colour,
 HEVC Main 10, and VP9 with hidden frames in superframes and a picture shown again. Each picture
 must come out once, in display order, with the size and picture information ffprobe reports.
-`tests/module_test.mjs` also checks that a
+`guest/misc_test.c` (290 checks) covers the last libraries in a commercial game's import list:
+Acm batches, AudioIn ports and their pacing, Http2 with its asynchronous events, Share,
+ContentExport, ConvertKeycode, and Ime with every check of opening it, its text and the events
+`sceImeUpdate` hands to the program's handler. `tests/module_test.mjs` also checks that a
 program can call a function in a module it loads at run time, and that the function's
 `__tls_get_addr` gets the module's own TLS rather than the program's.
 
@@ -459,6 +478,7 @@ node web/tests/kernel_test.mjs agc_test.elf
 node web/tests/kernel_test.mjs videoout_test.elf
 node web/tests/kernel_test.mjs pad_test.elf
 node web/tests/kernel_test.mjs media_test.elf
+node web/tests/kernel_test.mjs misc_test.elf
 python3 web/guest/make_video_test.py /tmp/videotest && node web/tests/video_test.mjs /tmp/videotest
 python3 web/guest/make_gpu_test.py /tmp/gputest && node web/tests/gpu_test.mjs /tmp/gputest
 python3 web/guest/make_audio_test.py /tmp/audiotest && node web/tests/audio_test.mjs /tmp/audiotest
@@ -653,18 +673,19 @@ pipeline (`tests/draw_test.mjs` checks this).
 ## Status
 
 What runs in the browser today: loading decrypted PS5 executables and the game's own modules,
-linking (including modules loaded at run time), TLS, about 1,400 system functions (all of
+linking (including modules loaded at run time), TLS, about 1,480 system functions (all of
 KytyPS5's libkernel and POSIX ones, VideoOut and VideoOutVrrStatus, AGC
 and its command builders, Psml, Pad, Mouse and Keyboard, AudioOut, AudioOut2,
-Ajm, Audiodec, Voice, the video decoders, Ampr, Json2, and the services, PlayGo, Rtc, offline
-network and PSN, save data and dialog libraries), threads
+Ajm, Audiodec, Voice, Acm, AudioIn, the video decoders, Ampr, Json2, Ime, and the services,
+PlayGo, Rtc, offline network (Http and Http2) and PSN, save data, Share and dialog libraries), threads
 taking turns on one core, game files read on demand, CPU-drawn frames on the canvas, GPU draws and
 compute dispatches through WebGPU, sound through WebAudio and controller input, with x86-64 code
 translated to WebAssembly at roughly 400 million instructions per second.
 
 What doesn't: much of what the PS5 GPU draws (see "Not done yet" above), MP3, AAC and Opus sound
 (decoded as silence), video pictures (found and timed from the streams, but black), a real
-network, the remaining system libraries (the trophy list, IME and others), translating AVX code (it runs in
+network, typing into the on-screen keyboard, the remaining system libraries (the trophy list and
+others), translating AVX code (it runs in
 the interpreter), and real parallelism. In practice a commercial game soon calls functions the browser build doesn't have. By default those
 return 0 and the game runs on, which gets it further but often into a crash or a wait that never
 ends; the log lists every function it skipped.
