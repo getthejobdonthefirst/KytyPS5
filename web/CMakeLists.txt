@@ -53,6 +53,7 @@ add_executable(kyty_web
 	src/web_main.cpp
 	src/web_platform.cpp
 	src/guest_loader.cpp
+	src/hle_kernel.cpp
 	src/guest_cpu.c
 	src/jit/translator.cpp
 	src/jit/sse.cpp

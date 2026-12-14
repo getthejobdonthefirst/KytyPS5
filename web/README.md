@@ -184,6 +184,19 @@ interpreter). Before the entry point, libc's `DT_INIT` runs; it returns to an in
 starts the next call. The entry point gets the parameter block (`argc`, `argv`) in `rdi` and an
 exit handler in `rsi`.
 
+### libkernel in the browser
+
+`src/hle_kernel.cpp` implements about 75 libkernel functions behind the import traps, following
+KytyPS5's versions in `src/libs/libKernel.cpp` and `src/kernel/` but reading and writing guest
+memory through `kyty_cpu_read`/`kyty_cpu_write`. They cover time (process time, TSC,
+`clock_gettime`, `gettimeofday`; sleeps return at once), `__error`, `__tls_get_addr`, the procparam,
+`exit`, threads for a single guest thread (mutexes, condition variables and rwlocks always succeed,
+`pthread_once`, thread keys), flexible and direct memory (fresh zeroed mappings; Blink only backs
+pages that are touched) and files (`sceKernelOpen`/`Read`/`Write`/`Lseek`/`Stat`/`Fstat` on the
+in-browser file system, with `/app0` as the game folder and other mount points under `/ps5`).
+Writes to stdout and stderr show up in `run.html`'s log. Imports without a handler still stop the
+program and are reported. Creating threads isn't supported.
+
 At build time `tools/gen_nid_table.py` scans KytyPS5's `src/libs` for `LIB_NAME`/`LIB_FUNC` and
 writes `kyty_nids.json`, which maps the 1,765 NIDs KytyPS5 implements to their library and C++
 function. When a program loads, `run.html` lists its unresolved imports per library with how many
@@ -197,9 +210,13 @@ loader applies the relocations and stops at each import with the right NID, libr
 the program calls a function exported by libc, libc's initializer has to run first, and the program
 reads a TLS variable through `fs`. `tests/link_test.mjs` checks all three:
 
+`guest/make_hle_test.py` writes a program that maps flexible memory, reads a file from `/app0`,
+calls `pthread_once` twice and calls `__error`; `tests/hle_test.mjs` checks the results.
+
 ```bash
 node web/tests/import_test.mjs
 python3 web/guest/make_link_test.py /tmp/linktest && node web/tests/link_test.mjs /tmp/linktest
+python3 web/guest/make_hle_test.py /tmp/hletest && node web/tests/hle_test.mjs /tmp/hletest
 ```
 
 ## Why games don't run in the browser
@@ -219,10 +236,13 @@ it on the host CPU. Running that in a browser needs:
 4. **Threads, audio, video and input** on top of Web Workers, Web Audio, WebCodecs and the Gamepad
    API, in place of host threads, OpenAL, FFmpeg and SDL3.
 
-5. **The system libraries.** The loader resolves a game's imports to traps, but KytyPS5's library
-   code can't run behind them yet. It dereferences guest pointers directly, because on the desktop
+5. **The system libraries.** The loader resolves a game's imports to traps, and about 75 simple
+   libkernel functions run behind them, but the rest of KytyPS5's library code can't run there
+   yet. It dereferences guest pointers directly, because on the desktop
    guest and host addresses are the same, and here guest memory lives in Blink's page table. Each
-   library function would need to copy its arguments in and out of guest memory. Games also load
+   library function needs a version that copies its arguments in and out of guest memory, the
+   way `src/hle_kernel.cpp` does. Only `eboot.bin`, `sce_module` and `sce_sys` files are kept from
+   the game folder, so games that read data files from `/app0` won't find them. Games also load
    more modules from `sce_module` at run time through `sceKernelLoadStartModule`, and use several
    threads.
 

@@ -6,6 +6,7 @@
 
 #include "guest/hle_abi.h"
 #include "guest_cpu.h"
+#include "hle_kernel.h"
 #include "common/file.h"
 #include "loader/elf.h"
 
@@ -30,6 +31,7 @@ constexpr uint64_t kPageSize   = 0x1000;
 constexpr uint64_t kStackTop   = 0x0000000020000000ull;
 constexpr uint64_t kStackSize  = 0x100000; // 1 MiB
 constexpr uint32_t kElfPtLoad  = 1;
+constexpr uint32_t kElfPtProcParam = 0x61000001;
 constexpr uint32_t kElfFlagW   = 2;
 constexpr uint32_t kElfFlagX   = 1;
 
@@ -70,7 +72,8 @@ struct Import {
 	std::string module;
 };
 
-std::vector<Import> g_imports;
+std::vector<Import>          g_imports;
+std::vector<WebHle::Handler> g_import_handlers; // per import; nullptr when the web build has none
 
 // Stub slots: KYTY_WEB_HLE_COUNT web HLE calls, then the internal "next" stub that starts the
 // next queued call (module initializers before the entry point), then one per import.
@@ -115,6 +118,7 @@ struct Module {
 	IdNames                        modules; // needed modules and this module
 	// PT_TLS
 	uint64_t tls_image = 0, tls_init_size = 0, tls_size = 0, tls_align = 1;
+	uint64_t proc_param = 0; // PT_SCE_PROCPARAM, absolute
 
 	template <class T>
 	T Data(Loader::Elf64_Sxword tag) const {
@@ -203,6 +207,9 @@ struct Linker {
 				m->tls_align     = std::max<uint64_t>(p.p_align, 1);
 				m->tls_size      = (p.p_memsz + m->tls_align - 1) & ~(m->tls_align - 1);
 			}
+			if (p.p_type == kElfPtProcParam) {
+				m->proc_param = m->base + p.p_vaddr;
+			}
 			if (p.p_type != kElfPtLoad || p.p_memsz == 0) {
 				continue;
 			}
@@ -265,6 +272,7 @@ struct Linker {
 		}
 		import_keys.push_back(key);
 		g_imports.push_back({nid, lib, mod});
+		g_import_handlers.push_back(WebHle::Find(nid));
 		return StubAddress(kFirstImportStub + import_keys.size() - 1);
 	}
 
@@ -388,12 +396,13 @@ uint64_t SetupTls(const Module* main) {
 	const uint64_t self[2] = {tcb, 0};
 	Check(kyty_cpu_write(tcb, self, sizeof(self)) == 0, "TCB write");
 	kyty_cpu_set_fs_base(tcb);
-	return tcb;
+	return block;
 }
 
 std::string LoadGuestImpl(const std::string& path) {
 	Check(kyty_cpu_init() == 0, "failed to create the guest CPU");
 	g_imports.clear();
+	g_import_handlers.clear();
 	g_start_queue.clear();
 
 	Linker linker;
@@ -440,7 +449,11 @@ std::string LoadGuestImpl(const std::string& path) {
 	Check(kyty_cpu_write(params, entry_params, sizeof(entry_params)) == 0, "params write");
 	Check(kyty_cpu_write(argv0, name, sizeof(name)) == 0, "argv write");
 
-	SetupTls(main);
+	WebHle::Context hle;
+	hle.tls_block  = SetupTls(main);
+	hle.proc_param = main->proc_param;
+	hle.exit_stub  = StubAddress(KYTY_WEB_HLE_EXIT);
+	WebHle::Reset(hle);
 
 	if (libc != nullptr && libc->init != 0) {
 		g_start_queue.push_back({libc->init, {0, 0, 0}});
@@ -506,9 +519,28 @@ int RunGuest(double budget) {
 		const int status  = kyty_cpu_run(static_cast<uint64_t>(budget), &executed);
 		g_total_instructions += executed;
 		// A module initializer returned: start the next queued call without involving JS.
-		if (status == KYTY_CPU_HLE_CALL && kyty_cpu_hle_index() == kNextStub && StartNext()) {
-			budget = std::max(1.0, budget - static_cast<double>(executed));
+		budget = std::max(1.0, budget - static_cast<double>(executed));
+		if (status != KYTY_CPU_HLE_CALL) {
+			return status;
+		}
+		const uint32_t index = kyty_cpu_hle_index();
+		if (index == kNextStub && StartNext()) {
 			continue;
+		}
+		// Imports the web build implements are served here; the rest go to JavaScript.
+		if (index >= kFirstImportStub && index - kFirstImportStub < g_import_handlers.size()) {
+			if (auto* handler = g_import_handlers[index - kFirstImportStub]; handler != nullptr) {
+				uint64_t args[6];
+				for (int i = 0; i < 6; i++) {
+					args[i] = kyty_cpu_arg(i);
+				}
+				uint64_t result = 0;
+				WebHle::CountCall();
+				if (handler(args, &result) == WebHle::Action::Return) {
+					kyty_cpu_return(result);
+				}
+				continue;
+			}
 		}
 		return status;
 	}
@@ -548,8 +580,13 @@ emscripten::val ImportInfo(int i) {
 		arr.call<void>("push", g_imports[i].nid);
 		arr.call<void>("push", g_imports[i].library);
 		arr.call<void>("push", g_imports[i].module);
+		arr.call<void>("push", g_import_handlers[i] != nullptr);
 	}
 	return arr;
+}
+
+double HleCalls() {
+	return static_cast<double>(WebHle::CallCount());
 }
 
 int ImportCount() {
@@ -598,6 +635,7 @@ EMSCRIPTEN_BINDINGS(kyty_web_guest) {
 	emscripten::function("setJit", &SetJit);
 	emscripten::function("importInfo", &ImportInfo);
 	emscripten::function("importCount", &ImportCount);
+	emscripten::function("hleCalls", &HleCalls);
 	emscripten::function("setJitMaxBlock", &kyty_jit_set_max_block);
 	emscripten::function("jitBlocks", &JitBlocks);
 	emscripten::function("guestState", &GuestState);

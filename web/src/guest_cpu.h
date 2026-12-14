@@ -35,6 +35,7 @@ void kyty_cpu_set_stubs(uint64_t base, uint64_t stride, uint32_t count);
 
 void     kyty_cpu_set_ip(uint64_t ip);
 uint64_t kyty_cpu_get_ip(void);
+uint64_t kyty_cpu_get_sp(void);
 void     kyty_cpu_set_sp(uint64_t sp);
 
 // System V argument registers (index 0..5 = rdi, rsi, rdx, rcx, r8, r9).

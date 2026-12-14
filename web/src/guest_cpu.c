@@ -181,6 +181,10 @@ uint64_t kyty_cpu_get_ip(void) {
 	return g_cpu->ip;
 }
 
+uint64_t kyty_cpu_get_sp(void) {
+	return Get64(g_cpu->sp);
+}
+
 void kyty_cpu_set_sp(uint64_t sp) {
 	Put64(g_cpu->sp, sp);
 }

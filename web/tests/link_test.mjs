@@ -21,11 +21,12 @@ assert.strictEqual(r.modules.length, 2);
 assert.strictEqual(r.resolvedImports, 1);
 assert.strictEqual(r.imports, 1);
 
+assert.deepStrictEqual(m.importInfo(0), ['1jfXLRVzisc', 'libkernel', 'libkernel', true]);
 assert.strictEqual(m.runGuest(1e6), 1);
-assert.strictEqual(m.hleIndex(), r.firstImport, 'stops at sceKernelUsleep');
-assert.deepStrictEqual(m.importInfo(0), ['1jfXLRVzisc', 'libkernel', 'libkernel']);
+assert.strictEqual(m.hleIndex(), 4, 'sceKernelUsleep is served by the web HLE, then the program exits');
+assert.strictEqual(m.hleCalls(), 1);
 const s = m.guestState().map(BigInt);
-assert.strictEqual(s[0], 42n, 'libc init ran and the libc export was called');
+assert.strictEqual(s[3], 42n, 'libc init ran and the libc export was called');
 assert.strictEqual(s[2], 0x1234n, 'TLS variable read through fs');
 assert.ok(s[1] > 0n, 'fs:[0] holds the TCB');
 console.log('OK: tcb', '0x' + s[1].toString(16));

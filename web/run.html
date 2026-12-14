@@ -184,9 +184,9 @@ async function loadNidTable() {
 }
 
 function describeImport(i) {
-	const [nid, library, module] = kyty.importInfo(i);
+	const [nid, library, module, web] = kyty.importInfo(i);
 	const known = nidTable?.[nid];
-	return { nid, library, module, known, name: known ? known[2] : nid };
+	return { nid, library, module, known, web, name: known ? known[2] : nid };
 }
 
 // Lists a program's imports per library, with how many of them KytyPS5 implements.
@@ -195,16 +195,19 @@ function reportImports(count) {
 	const libs = new Map();
 	for (let i = 0; i < count; i++) {
 		const d = describeImport(i);
-		const e = libs.get(d.library) ?? { total: 0, known: 0 };
+		const e = libs.get(d.library) ?? { total: 0, known: 0, web: 0 };
 		e.total++;
 		if (d.known) e.known++;
+		if (d.web) e.web++;
 		libs.set(d.library, e);
 	}
-	let known = 0;
-	for (const e of libs.values()) known += e.known;
-	log(`${count} function${count === 1 ? ' is' : 's are'} still unresolved, from ${libs.size} librar${libs.size === 1 ? 'y' : 'ies'}; KytyPS5 implements ${known} of them:\n`);
+	let known = 0, web = 0;
+	for (const e of libs.values()) { known += e.known; web += e.web; }
+	log(`${count} system function${count === 1 ? '' : 's'} from ${libs.size} librar${libs.size === 1 ? 'y' : 'ies'}. ` +
+		`KytyPS5 implements ${known}; the browser build runs ${web} so far:\n`);
+	log(`  ${'library'.padEnd(28)} ${'browser'.padStart(7)} ${'KytyPS5'.padStart(7)} ${'total'.padStart(6)}\n`);
 	for (const [lib, e] of [...libs].sort((a, b) => b[1].total - a[1].total)) {
-		log(`  ${lib.padEnd(28)} ${String(e.known).padStart(4)} / ${e.total}\n`);
+		log(`  ${lib.padEnd(28)} ${String(e.web).padStart(7)} ${String(e.known).padStart(7)} ${String(e.total).padStart(6)}\n`);
 	}
 }
 
@@ -213,7 +216,7 @@ function reportImportCall(i) {
 	const args = [0, 1, 2, 3].map((k) => '0x' + BigInt.asUintN(64, BigInt(kyty.hleArg(k))).toString(16));
 	log(`\nThe program called ${d.name} (${d.nid}) from ${d.library}, args ${args.join(', ')}.\n`);
 	log(d.known
-		? `KytyPS5 implements this function, but the web build can't run KytyPS5's system libraries yet, so it stops here.\n`
+		? `KytyPS5 implements this function, but the browser build doesn't have it yet, so it stops here (after ${kyty.hleCalls()} system calls served in the browser).\n`
 		: `KytyPS5 doesn't implement this function either, so it stops here.\n`);
 }
 
@@ -225,13 +228,13 @@ function updateStats(force = false) {
 	const fps = (frames - lastStats.frames) / dt;
 	const mips = (insns - lastStats.insns) / dt / 1e6;
 	$('stats').textContent = `${fps.toFixed(1)} fps · ${mips.toFixed(1)} million x86 instructions/s · ` +
-		`${(insns / 1e6).toFixed(1)}M executed · ${kyty.jitBlocks()} translated blocks · rip ${kyty.guestIp()}`;
+		`${(insns / 1e6).toFixed(1)}M executed · ${kyty.jitBlocks()} translated blocks · ${kyty.hleCalls()} system calls · rip ${kyty.guestIp()}`;
 	lastStats = { time: now, frames, insns };
 }
 
 async function start(bytes, name, keepModule = false) {
 	// A fresh module per run gives the guest a clean address space.
-	if (!keepModule) kyty = await createKyty();
+	if (!keepModule) kyty = await createKyty({ print: (t) => log(t + '\n') });
 	kyty.FS.writeFile('/guest.elf', bytes);
 	const result = JSON.parse(kyty.loadGuest('/guest.elf'));
 	kyty.setJit($('jit').checked);
@@ -386,7 +389,7 @@ $('game-forget').addEventListener('click', async () => {
 
 $('game-run').addEventListener('click', async () => {
 	running = false;
-	kyty = await createKyty();
+	kyty = await createKyty({ print: (t) => log(t + '\n') });
 	for (const { rel, bytes } of gameFiles) {
 		const path = '/app0/' + rel;
 		kyty.FS.mkdirTree(path.slice(0, path.lastIndexOf('/')));

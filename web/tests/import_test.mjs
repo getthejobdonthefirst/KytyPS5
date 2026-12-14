@@ -1,6 +1,7 @@
 // Loads guest/import_test.elf (a hand-made PS5-style executable, see guest/make_import_test.py)
-// and checks relocations and import traps: the program must stop at sceKernelUsleep(1000), then
-// at a made-up function, with the RELATIVE-relocated pointer in rax.
+// and checks relocations and import traps: the program calls sceKernelUsleep(1000), then stops
+// at a made-up function, with the RELATIVE-relocated pointer in rax. sceKernelUsleep is served by
+// the web build's own libkernel functions (src/hle_kernel.cpp).
 //
 // Usage: node web/tests/import_test.mjs   (KYTY_WEB_JS overrides the path to kyty_web.js)
 
@@ -17,15 +18,12 @@ assert.strictEqual(r.imports, 2);
 assert.strictEqual(r.unsupportedRelocations, 0);
 const base = BigInt(r.base);
 
-assert.strictEqual(m.runGuest(1000), 1);
-assert.strictEqual(m.hleIndex(), r.firstImport);
-assert.deepStrictEqual(m.importInfo(0), ['1jfXLRVzisc', 'libkernel', 'libkernel']);
-assert.strictEqual(m.hleArg(0), 1000);
-m.hleReturn(0);
-
+// sceKernelUsleep is served inside the web build, so the first stop is the made-up function.
+assert.deepStrictEqual(m.importInfo(0), ['1jfXLRVzisc', 'libkernel', 'libkernel', true]);
 assert.strictEqual(m.runGuest(1000), 1);
 assert.strictEqual(m.hleIndex(), r.firstImport + 1);
-assert.deepStrictEqual(m.importInfo(1), ['AAAAAAAAAAA', 'libSceMadeUp', 'libkernel']);
+assert.deepStrictEqual(m.importInfo(1), ['AAAAAAAAAAA', 'libSceMadeUp', 'libkernel', false]);
+assert.strictEqual(m.hleCalls(), 1);
 assert.strictEqual(BigInt(m.guestState()[0]), base + 0x1000n, 'rax should hold the relocated pointer');
 m.hleReturn(0);
 

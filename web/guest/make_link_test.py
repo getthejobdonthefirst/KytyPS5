@@ -10,9 +10,10 @@ libc.prx:
 
 eboot.bin:
     entry:   mov edi, 41 ; call [GOT0]                    (answer -> 42 if init ran)
+             mov rbx, rax
              mov rcx, fs:[0]                              (TCB self pointer)
              mov rdx, fs:[-8]                             (TLS variable, 0x1234 in the TLS image)
-             call [GOT1]                                  (sceKernelUsleep, unresolved -> stops)
+             call [GOT1]                                  (sceKernelUsleep, served by the web HLE)
              ret
 
 The files are hand-made test data, not from any game. Usage: python3 make_link_test.py <out dir>
@@ -116,6 +117,7 @@ def main():
     code = bytearray()
     code += b"\xbf" + struct.pack("<I", 41)                         # mov edi, 41
     code += b"\xff\x15" + rel(CODE + len(code) + 6, got)            # call [GOT0]
+    code += b"\x48\x89\xc3"                                          # mov rbx, rax
     code += b"\x64\x48\x8b\x0c\x25" + struct.pack("<i", 0)          # mov rcx, fs:[0]
     code += b"\x64\x48\x8b\x14\x25" + struct.pack("<i", -8)         # mov rdx, fs:[-8]
     code += b"\xff\x15" + rel(CODE + len(code) + 6, got + 8)        # call [GOT1]
