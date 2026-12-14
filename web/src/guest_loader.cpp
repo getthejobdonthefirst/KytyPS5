@@ -893,6 +893,9 @@ EMSCRIPTEN_BINDINGS(kyty_web_guest) {
 	emscripten::function("frameAddress", &FrameAddress);
 	emscripten::function("gpuStats", &GpuStats);
 	emscripten::function("takeDraws", &TakeDraws);
+	emscripten::function("drawBatch", &WebHle::DrawBatch);
+	emscripten::function("completeDrawBatch", &WebHle::CompleteDrawBatch);
+	emscripten::function("setGpuFenceDeferral", &WebHle::SetGpuFenceDeferral);
 	emscripten::function("readShaderCode", &ReadShaderCode);
 	emscripten::function("setPad", &SetPad);
 	emscripten::function("addLazyFile", &AddLazyFile);

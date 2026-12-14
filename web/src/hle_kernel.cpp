@@ -1073,7 +1073,7 @@ constexpr int16_t kEvfiltGraphics = -14;
 uint64_t g_gpu_submits = 0, g_gpu_packets = 0, g_gpu_draws = 0, g_gpu_dispatches = 0;
 uint64_t g_gpu_labels = 0, g_gpu_unknown = 0;
 
-void GpuReleaseMem(uint32_t data_sel, uint32_t int_sel, uint64_t addr, uint64_t data) {
+void GpuReleaseMemNow(uint32_t data_sel, uint32_t int_sel, uint64_t addr, uint64_t data) {
 	g_gpu_labels++;
 	if (addr != 0 && int_sel != 4) {
 		switch (data_sel) {
@@ -1092,6 +1092,26 @@ void GpuReleaseMem(uint32_t data_sel, uint32_t int_sel, uint64_t addr, uint64_t 
 			}
 		}
 	}
+}
+
+// Fences that wait for the browser GPU (SetGpuFenceDeferral): a RELEASE_MEM / EVENT_WRITE_EOP
+// behind recorded draws is held until the page reports that batch finished, write-backs included.
+struct DeferredRelease {
+	uint32_t data_sel, int_sel;
+	uint64_t addr, data;
+	uint32_t batch; // 0 while its draws are still waiting to be taken
+};
+std::vector<DrawRecord>      g_draws;
+bool                         g_defer_fences = false;
+std::vector<DeferredRelease> g_deferred;
+uint32_t                     g_draw_batch = 0;
+
+void GpuReleaseMem(uint32_t data_sel, uint32_t int_sel, uint64_t addr, uint64_t data) {
+	if (g_defer_fences && (!g_draws.empty() || !g_deferred.empty())) {
+		g_deferred.push_back({data_sel, int_sel, addr, data, 0});
+		return;
+	}
+	GpuReleaseMemNow(data_sel, int_sel, addr, data);
 }
 
 void GpuDmaData(const uint32_t* b) {
@@ -1127,7 +1147,6 @@ struct GpuRegisters {
 	uint32_t index_type = 0, instances = 1;
 };
 GpuRegisters             g_regs;
-std::vector<DrawRecord>  g_draws;
 
 constexpr uint32_t kRegSelectorMask = 0x70000000u;
 
@@ -1862,6 +1881,8 @@ void Reset(const Context& ctx) {
 	g_gpu_submits = g_gpu_packets = g_gpu_draws = g_gpu_dispatches = g_gpu_labels = g_gpu_unknown = 0;
 	g_regs = {};
 	g_draws.clear();
+	g_deferred.clear();
+	g_draw_batch = 0;
 	g_flip_count     = 0;
 	g_vblank_count   = 0;
 	g_current_buffer = -1;
@@ -1915,6 +1936,25 @@ void Reset(const Context& ctx) {
 void TakeDraws(std::vector<DrawRecord>* out) {
 	out->swap(g_draws);
 	g_draws.clear();
+	g_draw_batch++;
+	for (auto& r: g_deferred)
+		if (r.batch == 0) r.batch = g_draw_batch;
+}
+
+uint32_t DrawBatch() { return g_draw_batch; }
+
+void SetGpuFenceDeferral(bool enabled) {
+	g_defer_fences = enabled;
+	if (!enabled) CompleteDrawBatch(UINT32_MAX);
+}
+
+void CompleteDrawBatch(uint32_t batch) {
+	size_t done = 0;
+	while (done < g_deferred.size() && g_deferred[done].batch != 0 && g_deferred[done].batch <= batch) {
+		const auto& r = g_deferred[done++];
+		GpuReleaseMemNow(r.data_sel, r.int_sel, r.addr, r.data);
+	}
+	g_deferred.erase(g_deferred.begin(), g_deferred.begin() + static_cast<ptrdiff_t>(done));
 }
 
 GpuStats GetGpuStats() {

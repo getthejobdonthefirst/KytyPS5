@@ -17,8 +17,10 @@ m.FS.mkdirTree('/app0');
 m.FS.writeFile('/app0/eboot.bin', fs.readFileSync(path.join(dir, 'eboot.bin')));
 const r = JSON.parse(m.loadGuest('/app0/eboot.bin'));
 assert.ok(r.ok, r.error);
+// Without a page to run the GPU work, fences signal at once and the program exits with 0.
 assert.strictEqual(m.runGuest(1e6), 1);
 assert.strictEqual(m.hleIndex(), 4);
+assert.strictEqual(m.hleArg(0), 0);
 
 const BASE = 0x800000000, DATA = 0x2000;
 const draws = m.takeDraws();
@@ -40,4 +42,21 @@ assert.ok(c.bindings.buffers[0].written, 'the output buffer is marked written');
 const w = toWgsl(c.spirv, 0);
 assert.ok(w.ok, w.error);
 assert.match(w.wgsl, /@compute @workgroup_size\(64, 1, 1\)/);
+// With fence deferral on (as run.html sets it), the label waits for completeDrawBatch.
+const m2 = await factory({ print: () => {}, printErr: () => {} });
+m2.FS.mkdirTree('/app0');
+m2.FS.writeFile('/app0/eboot.bin', fs.readFileSync(path.join(dir, 'eboot.bin')));
+assert.ok(JSON.parse(m2.loadGuest('/app0/eboot.bin')).ok);
+m2.setGpuFenceDeferral(true);
+assert.strictEqual(m2.runGuest(1e6), 0, 'still spinning on the label');
+assert.strictEqual(m2.takeDraws().length, 1);
+const batch = m2.drawBatch();
+assert.strictEqual(m2.runGuest(1e6), 0, 'the label stays unsignalled until the batch completes');
+const results = new Uint8Array(256);
+for (let i = 0; i < 64; i++) new DataView(results.buffer).setUint32(i * 4, 100 + i, true);
+assert.ok(m2.writeGuest(BASE + DATA + 0x400, results));
+m2.completeDrawBatch(batch);
+assert.strictEqual(m2.runGuest(1e6), 1);
+assert.strictEqual(m2.hleIndex(), 4);
+assert.strictEqual(m2.hleArg(0), 105);
 console.log('OK: dispatch recorded and the compute shader translated to WGSL');

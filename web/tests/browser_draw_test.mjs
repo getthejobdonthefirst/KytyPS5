@@ -64,9 +64,11 @@ try {
 			out: [...new Uint32Array(window.kyty.readGuest(0x800000000 + 0x2000 + 0x400, 256).slice().buffer)] };
 	});
 	assert.deepStrictEqual(compute.errors, [], 'no dispatch was skipped');
+	const computeLog = await page.evaluate(() => document.getElementById('log').textContent);
+	assert.match(computeLog, /exited with code 105/, 'the fence waited for the GPU results');
 	assert.deepStrictEqual(compute.out, Array.from({ length: 64 }, (_, i) => i + 100), 'compute results in guest memory');
 	assert.deepStrictEqual(errors, []);
-	console.log(`OK: compute dispatch wrote 64 values back to guest memory (${compute.stats.writebacks} write-back)`);
+	console.log(`OK: compute dispatch wrote 64 values back to guest memory (${compute.stats.writebacks} write-back) before its fence signalled`);
 } finally {
 	await browser.close();
 	server.close();

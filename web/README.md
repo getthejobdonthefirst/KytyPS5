@@ -364,15 +364,18 @@ pixels that reach the screen.
 `COMPUTE_NUM_THREAD_*`, `COMPUTE_PGM_RSRC2`), compiled with the compute input setup of KytyPS5's
 `ShaderGetStaticInputInfoCS` and run as a WebGPU compute pass. Buffers a shader writes stay on
 the GPU for later draws and dispatches in the batch and are copied back to guest memory
-afterwards. That copy is asynchronous (WebGPU can't wait), so a game that reads results on the
-CPU right after its fence may still see old data, and the whole 256-byte-aligned range is
-written back. The "GPU compute dispatch test" program (`guest/make_compute_test.py`,
-`tests/compute_test.mjs`) stores 64 values with `buffer_store_dword`; the browser test checks
-they reach guest memory.
+afterwards (the whole 256-byte-aligned range). WebGPU can't block, so `run.html` turns on fence
+deferral: a `RELEASE_MEM` / `EVENT_WRITE_EOP` behind recorded draws is held in `hle_kernel.cpp`
+until the page reports that batch's GPU work and write-backs are done (`completeDrawBatch`), and
+only then is the label written and the graphics event triggered. A game polling or waiting on
+its fence keeps running in the meantime and sees the results once it is signalled. The "GPU
+compute dispatch test" program (`guest/make_compute_test.py`) stores 64 values with
+`buffer_store_dword`, spins on its label and exits with thread 5's value; `tests/compute_test.mjs`
+checks the deferral and the browser test checks the program exits with 105.
 
 Not done yet: stencil, scissors, more than one colour target, dual-source blending, colour
 targets with unusual channel orders, shaders that write integer targets, indirect dispatches,
-fences that wait for GPU results, depth buffers used as textures, mipmaps, and copying render targets back to guest memory
+GPU-side waits (`WAIT_REG_MEM`), depth buffers used as textures, mipmaps, and copying render targets back to guest memory
 for games that read them on the CPU.
 
 Shaders are cached the way KytyPS5's shader cache works: `kyty_web.wasm` extracts a shader's

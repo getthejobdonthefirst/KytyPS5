@@ -209,13 +209,14 @@ async function ensureGpu() {
 	window.kyty = kyty; // for tests and the console
 	$('gpu-screen').hidden = true;
 	$('screen').hidden = false;
-	if (gpu) { gpu.reset(kyty); return; }
+	if (gpu) { gpu.reset(kyty); kyty.setGpuFenceDeferral(true); return; }
 	if (gpuFailed) return;
 	try {
 		gpu = await GpuWeb.create(kyty);
 		if (!gpuReadback) gpuCtx = $('gpu-screen').getContext('webgpu');
 		gpuCtx?.configure({ device: gpu.device, format: navigator.gpu.getPreferredCanvasFormat(), alphaMode: 'opaque' });
 		window.kytyGpu = gpu;
+		kyty.setGpuFenceDeferral(true);
 		if (gpuReadback) log('Showing GPU frames by reading them back to the CPU (slow, for testing).\n');
 	} catch (e) {
 		gpuFailed = true;
@@ -227,8 +228,14 @@ async function ensureGpu() {
 // colour target drawn is shown (simple test programs never flip).
 function flushDraws() {
 	const draws = kyty.takeDraws();
-	if (!gpu || !draws.length) return;
+	const batch = kyty.drawBatch(), module = kyty;
+	if (!gpu || !draws.length) {
+		kyty.completeDrawBatch(batch);
+		return;
+	}
 	gpu.executeDraws(draws);
+	// Fences behind these draws signal once the GPU's results are back in guest memory.
+	gpu.writebacks.then(() => { if (kyty === module) module.completeDrawBatch(batch); });
 	if (!gpuFlipSeen && gpu.lastTarget) showGpuTarget(gpu.lastTarget);
 }
 

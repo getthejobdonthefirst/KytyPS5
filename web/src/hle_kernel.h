@@ -101,6 +101,11 @@ struct DrawRecord {
 };
 // Draws recorded since the last call (at most 4096 are kept).
 void TakeDraws(std::vector<DrawRecord>* out);
+// With deferral on, GPU fences (label writes and graphics events) behind recorded draws wait for
+// CompleteDrawBatch(n), n being DrawBatch() right after the TakeDraws that took those draws.
+void     SetGpuFenceDeferral(bool enabled);
+uint32_t DrawBatch();
+void     CompleteDrawBatch(uint32_t batch);
 
 struct GpuStats {
 	uint64_t submits = 0, packets = 0, draws = 0, dispatches = 0, labels = 0;

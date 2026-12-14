@@ -4,7 +4,9 @@
 The DCB sets the compute shader (COMPUTE_PGM_LO/HI), its user data (a V# for a 256-byte buffer at
 OUT), COMPUTE_NUM_THREAD_X = 64 and COMPUTE_PGM_RSRC2 (2 user SGPRs, one thread id), then
 DISPATCH_DIRECT 1x1x1. The hand-assembled RDNA2 shader stores thread_id + 100 at OUT + 4 * thread_id
-with buffer_store_dword. tests/compute_test.mjs checks the recorded dispatch and that the shader
+with buffer_store_dword, followed by a RELEASE_MEM label. The program spins on the label, then
+exits with thread 5's value: 105 only if the fence waited for the GPU's results to reach guest
+memory. tests/compute_test.mjs checks the recorded dispatch and that the shader
 translates; tests/browser_draw_test.mjs checks the values written back to guest memory.
 
 Usage: python3 make_compute_test.py <out dir>
@@ -19,7 +21,7 @@ from make_hle_test import Asm  # noqa: E402
 from make_link_test import CODE, DATA, write_elf  # noqa: E402
 from make_draw_test import BASE, END, pm4, vop2  # noqa: E402
 
-PACKET, CS, DCB, OUT = DATA + 0x40, DATA + 0x100, DATA + 0x200, DATA + 0x400
+PACKET, LABEL, CS, DCB, OUT = DATA + 0x40, DATA + 0x60, DATA + 0x100, DATA + 0x200, DATA + 0x400
 THREADS = 64
 
 
@@ -46,11 +48,19 @@ def main():
     dcb += pm4(0x76, [0x207, THREADS, 1, 1])
     dcb += pm4(0x76, [0x240] + vsharp)
     dcb += pm4(0x15, [1, 1, 1, 1])     # DISPATCH_DIRECT 1x1x1, COMPUTE_SHADER_EN
+    label = BASE + LABEL
+    dcb += pm4(0x49, [0x14, (2 << 29), label & 0xffffffff, label >> 32, 1, 0, 0])  # RELEASE_MEM label = 1
 
     a = Asm()
     a.emit(b"\x48\x83\xec\x08")
     a.rip(b"\x48\x8d\x3d", PACKET)     # lea rdi, [packet]
     a.rip(b"\xff\x15", DATA)           # call [got]
+    a.label("wait")                    # spin until the GPU signals the label
+    a.rip(b"\x8b\x05", LABEL)          # mov eax, [label]
+    a.emit(b"\x85\xc0")                # test eax, eax
+    a.rip(b"\x0f\x84", "wait")         # jz wait
+    a.rip(b"\x8b\x05", OUT + 20)       # mov eax, [out + 20]: thread 5's value
+    a.emit(b"\x89\xc7")                # mov edi, eax: the exit code (the return goes to the exit stub)
     a.emit(b"\x48\x83\xc4\x08\xc3")
 
     data = bytearray(OUT - DATA + 256)
