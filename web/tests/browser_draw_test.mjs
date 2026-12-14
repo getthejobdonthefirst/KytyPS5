@@ -53,8 +53,20 @@ try {
 	assert.deepStrictEqual(result.inside, [255, 0, 0, 255], 'depth, blending and render-target sampling');
 	assert.deepStrictEqual(result.outside, [0, 0, 0, 255]);
 	assert.deepStrictEqual(result.screen, [64, 64, 255, 0, 0, 255], 'the flipped target is on screen');
-	assert.deepStrictEqual(errors, []);
 	console.log(`OK: 4 draws, ${result.stats.compiled} shader variants compiled, ${result.stats.reused} reused`);
+
+	// Compute: the dispatch's buffer_store_dword results must come back to guest memory.
+	await page.selectOption('#program', 'compute_test.elf');
+	await page.waitForFunction(() => /Loaded compute_test[\s\S]*(exited|Error|crashed)/.test(document.getElementById('log').textContent), null, { timeout: 30000 });
+	const compute = await page.evaluate(async () => {
+		await window.kytyGpu.writebacks;
+		return { errors: [...window.kytyGpu.drawErrors], stats: window.kytyGpu.stats,
+			out: [...new Uint32Array(window.kyty.readGuest(0x800000000 + 0x2000 + 0x400, 256).slice().buffer)] };
+	});
+	assert.deepStrictEqual(compute.errors, [], 'no dispatch was skipped');
+	assert.deepStrictEqual(compute.out, Array.from({ length: 64 }, (_, i) => i + 100), 'compute results in guest memory');
+	assert.deepStrictEqual(errors, []);
+	console.log(`OK: compute dispatch wrote 64 values back to guest memory (${compute.stats.writebacks} write-back)`);
 } finally {
 	await browser.close();
 	server.close();

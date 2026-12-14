@@ -769,6 +769,12 @@ int ImportCount() {
 	return static_cast<int>(g_imports.size());
 }
 
+// Copies a Uint8Array into guest memory (GPU results written back). True if all of it landed.
+bool WriteGuest(double addr, const emscripten::val& bytes_js) {
+	const auto bytes = emscripten::convertJSArrayToNumberVector<uint8_t>(bytes_js);
+	return kyty_cpu_write(static_cast<uint64_t>(addr), bytes.data(), bytes.size()) == 0;
+}
+
 emscripten::val ReadGuest(double addr, double size) {
 	const auto n = static_cast<uint64_t>(size);
 	g_scratch.resize(n);
@@ -817,6 +823,17 @@ emscripten::val TakeDraws() {
 	};
 	for (const auto& d: draws) {
 		auto o = emscripten::val::object();
+		o.set("kind", d.kind);
+		if (d.kind == 1) {
+			o.set("csAddr", static_cast<double>(d.vs_addr));
+			o.set("csUserData", u32s(d.vs_user_data, 16));
+			o.set("groups", u32s(d.groups, 3));
+			o.set("threads", u32s(d.threads, 3));
+			o.set("csRsrc2", d.cs_rsrc2);
+			o.set("initiator", d.initiator);
+			out.call<void>("push", o);
+			continue;
+		}
 		o.set("vsAddr", static_cast<double>(d.vs_addr));
 		o.set("psAddr", static_cast<double>(d.ps_addr));
 		o.set("vsUserData", u32s(d.vs_user_data, 32));
@@ -895,5 +912,6 @@ EMSCRIPTEN_BINDINGS(kyty_web_guest) {
 	emscripten::function("guestIp", &GuestIp);
 	emscripten::function("faultInfo", &FaultInfo);
 	emscripten::function("readGuest", &ReadGuest);
+	emscripten::function("writeGuest", &WriteGuest);
 	emscripten::function("readGuestString", &ReadGuestString);
 }

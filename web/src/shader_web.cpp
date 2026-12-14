@@ -224,12 +224,14 @@ emscripten::val CompileShader(const emscripten::val& code_js, int stage, bool wa
 		// settings, inputAddr } } with the registers KytyPS5's shader.cpp reads for pixel inputs.
 		emscripten::val user_data_js = options_js;
 		emscripten::val pixel_js     = emscripten::val::undefined();
+		emscripten::val compute_js   = emscripten::val::undefined();
 		uint64_t        shader_base  = 0;
 		bool            spirv_if_new = false; // leave out SPIR-V the caller has seen (by variant id)
 		if (!options_js.isUndefined() && !options_js.isNull() && options_js["length"].isUndefined()) {
 			user_data_js = options_js["userData"];
 			spirv_if_new = !options_js["spirvIfNew"].isUndefined() && options_js["spirvIfNew"].as<bool>();
 			pixel_js     = options_js["pixel"];
+			compute_js   = options_js["compute"];
 			if (!options_js["shaderBase"].isUndefined()) shader_base = static_cast<uint64_t>(options_js["shaderBase"].as<double>());
 		}
 		std::array<uint32_t, 64> user_data {};
@@ -265,6 +267,27 @@ emscripten::val CompileShader(const emscripten::val& code_js, int stage, bool wa
 			pixel.ps_ancillary      = (in & 0x2000u) != 0;
 			pixel.ps_no_perspective = (in & 0x20u) != 0;
 		}
+		// Compute: as KytyPS5's ShaderGetStaticInputInfoCS, from COMPUTE_NUM_THREAD_* and
+		// COMPUTE_PGM_RSRC2 ({ threads: [x, y, z], rsrc2, waveSize }).
+		ShaderComputeInputInfo compute {};
+		compute.threads_num[0] = compute.threads_num[1] = compute.threads_num[2] = 1;
+		std::string compute_key;
+		if (!compute_js.isUndefined() && !compute_js.isNull()) {
+			const auto threads = emscripten::convertJSArrayToNumberVector<uint32_t>(compute_js["threads"]);
+			for (size_t i = 0; i < 3 && i < threads.size(); ++i) compute.threads_num[i] = std::max(threads[i], 1u);
+			const uint32_t rsrc2 = compute_js["rsrc2"].as<uint32_t>();
+			compute.lds_size_dwords    = ((rsrc2 >> 15u) & 0x1ffu) * 128u;
+			compute.group_id[0]        = ((rsrc2 >> 7u) & 1u) != 0;
+			compute.group_id[1]        = ((rsrc2 >> 8u) & 1u) != 0;
+			compute.group_id[2]        = ((rsrc2 >> 9u) & 1u) != 0;
+			compute.tg_size_en         = ((rsrc2 >> 10u) & 1u) != 0;
+			compute.thread_ids_num     = static_cast<int>((rsrc2 >> 11u) & 3u) + 1;
+			compute.workgroup_register = static_cast<int>((rsrc2 >> 1u) & 0x1fu);
+			compute.lds_storage        = compute.lds_size_dwords != 0;
+			if (!compute_js["waveSize"].isUndefined()) compute.wave_size = compute_js["waveSize"].as<uint32_t>();
+			compute_key = std::to_string(compute.threads_num[0]) + "," + std::to_string(compute.threads_num[1]) + "," +
+			              std::to_string(compute.threads_num[2]) + "," + std::to_string(rsrc2) + "," + std::to_string(compute.wave_size);
+		}
 		CompileOptions options;
 		options.stage     = static_cast<ShaderType>(stage);
 		options.dump_ir   = want_ir;
@@ -272,6 +295,10 @@ emscripten::val CompileShader(const emscripten::val& code_js, int stage, bool wa
 		ShaderVertexInputInfo vertex {};
 		if (options.stage == ShaderType::Pixel) options.input_info.pixel = &pixel;
 		if (options.stage == ShaderType::Vertex) options.input_info.vertex = &vertex;
+		if (options.stage == ShaderType::Compute) {
+			options.input_info.compute = &compute;
+			options.wave_size          = compute.wave_size;
+		}
 		IR::ResourceSnapshot       resources;
 		IR::ResourceSpecialization specialization;
 		const IR::SrtRuntime       runtime {.user_data = options.user_data,
@@ -282,7 +309,7 @@ emscripten::val CompileShader(const emscripten::val& code_js, int stage, bool wa
 		const auto compile = [&](TranslateResult translated) {
 			return CompileProgram(std::move(translated), options, specialization, IR::PushData::Window {.begin = 0, .end = 0});
 		};
-		const auto key = ShaderKey(stage, code, options.stage == ShaderType::Pixel ? &pixel : nullptr, input_addr);
+		const auto key = ShaderKey(stage, code, options.stage == ShaderType::Pixel ? &pixel : nullptr, input_addr) + compute_key;
 		auto       it  = want_ir ? g_shader_cache.end() : g_shader_cache.find(key);
 		std::optional<TranslateResult> translated;
 		IR::ResourcePlan               fresh_plan;

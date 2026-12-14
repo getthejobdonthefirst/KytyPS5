@@ -1198,6 +1198,23 @@ void GpuRecordDraw(uint32_t vertex_count, uint64_t index_addr) {
 	g_draws.push_back(d);
 }
 
+void GpuRecordDispatch(const uint32_t* b) {
+	namespace P = Libs::Graphics::Pm4;
+	if (g_draws.size() >= 4096) return;
+	const auto& sh = g_regs.sh;
+	DrawRecord  d;
+	d.kind    = 1;
+	d.vs_addr = (static_cast<uint64_t>(sh[P::COMPUTE_PGM_LO]) << 8u) | (static_cast<uint64_t>(sh[P::COMPUTE_PGM_HI] & 0xffu) << 40u);
+	std::copy_n(&sh[P::COMPUTE_USER_DATA_0], 16, d.vs_user_data);
+	for (int i = 0; i < 3; ++i) {
+		d.groups[i]  = b[i];
+		d.threads[i] = sh[P::COMPUTE_NUM_THREAD_X + i] & 0x3ffu;
+	}
+	d.cs_rsrc2  = sh[P::COMPUTE_PGM_RSRC2];
+	d.initiator = b[3];
+	g_draws.push_back(d);
+}
+
 void GpuProcess(uint64_t addr, uint32_t num_dw, int depth = 0) {
 	if (addr == 0 || num_dw == 0 || num_dw > (16u << 20u) || depth > 8) {
 		return;
@@ -1270,7 +1287,11 @@ void GpuProcess(uint64_t addr, uint32_t num_dw, int depth = 0) {
 				case 0x24: case 0x25: case 0x2C: case 0x35: case 0x38: case 0x3A:
 					g_gpu_draws++;
 					break;
-				case 0x15: case 0x16: case 0x8D: g_gpu_dispatches++; break;
+				case 0x15: // DISPATCH_DIRECT: x, y, z, initiator
+					g_gpu_dispatches++;
+					if (avail >= 4) GpuRecordDispatch(b);
+					break;
+				case 0x16: case 0x8D: g_gpu_dispatches++; break;
 				default: break;
 			}
 		} else if (type == 2) {

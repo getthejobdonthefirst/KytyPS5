@@ -41,6 +41,7 @@
 		<option value="sse_demo.elf">SSE float demo (Julia set)</option>
 		<option value="import_test.elf">PS5-style import test</option>
 		<option value="draw_test.elf">GPU command buffer draw test (WebGPU)</option>
+		<option value="compute_test.elf">GPU compute dispatch test (WebGPU)</option>
 	</select>
 	Run your own: <input type="file" id="elf-file">
 </p>
@@ -205,6 +206,7 @@ const gpuReadback = new URLSearchParams(location.search).has('gpu-readback');
 let readbackBusy = false, gpuFlipSeen = false;
 async function ensureGpu() {
 	gpuFlipSeen = false;
+	window.kyty = kyty; // for tests and the console
 	$('gpu-screen').hidden = true;
 	$('screen').hidden = false;
 	if (gpu) { gpu.reset(kyty); return; }

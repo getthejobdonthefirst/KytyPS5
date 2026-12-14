@@ -35,6 +35,9 @@ export class GpuWeb {
 		for (const t of this.depthTargets?.values() ?? []) t.texture.destroy();
 		for (const t of this.textures?.values() ?? []) t.texture.destroy();
 		this.textures = new Map(); // T# -> { texture, address, size, hash, batch }
+		this.gpuBuffers = new Map(); // "address:size" -> GPUBuffer shaders wrote, until written back
+		this.pendingWrites = [];
+		this.writebacks = Promise.resolve();
 		this.batch = 0;
 		this.targets = new Map(); // guest render target address -> { texture, width, height, format }
 		this.depthTargets = new Map(); // guest depth buffer address -> { texture, width, height, format }
@@ -103,7 +106,20 @@ export class GpuWeb {
 			else if (binding === r.flattenedSrtBinding) words = r.flattenedSrt;
 			else if (binding === r.buffersBinding) {
 				const b = r.buffers.find((x) => x.element === element);
+				const key = b && `${b.address}:${b.size}`;
+				const onGpu = key && this.gpuBuffers.get(key);
+				if (onGpu) {
+					entries.push({ binding: slot, resource: { buffer: onGpu } });
+					continue;
+				}
 				bytes = b && b.size ? this.kyty.readShaderMemory(b.address, b.size) : new Uint8Array(4);
+				if (b && b.size && b.written) {
+					const buffer = this.upload(bytes, GPUBufferUsage.COPY_SRC);
+					this.gpuBuffers.set(key, buffer);
+					this.pendingWrites.push({ key, buffer, address: b.address, size: b.size, kyty: this.kyty });
+					entries.push({ binding: slot, resource: { buffer } });
+					continue;
+				}
 			} else if (r.images.some((x) => x.binding === binding)) {
 				const image = r.images.find((x) => x.binding === binding && x.element === element);
 				entries.push({ binding: slot, resource: this.texture(image).createView() });
@@ -166,7 +182,8 @@ export class GpuWeb {
 		const encoder = this.device.createCommandEncoder();
 		for (const d of records) {
 			try {
-				this.encodeDraw(encoder, d);
+				if (d.kind === 1) this.encodeDispatch(encoder, d);
+				else this.encodeDraw(encoder, d);
 				drawn++;
 			} catch (e) {
 				const key = String(e.message || e);
@@ -175,7 +192,56 @@ export class GpuWeb {
 		}
 		this.device.queue.submit([encoder.finish()]);
 		this.stats.drawn = (this.stats.drawn || 0) + drawn;
+		this.writeBack();
 		return drawn;
+	}
+
+	// Compute dispatch (DISPATCH_DIRECT) with KytyPS5's compute input setup.
+	encodeDispatch(encoder, d) {
+		if (!d.csAddr) throw new Error('dispatch without a compute shader');
+		const code = this.kyty.readShaderCode(d.csAddr);
+		const cs = this.translate(code, ShaderStage.Compute, { userData: d.csUserData, shaderBase: d.csAddr,
+			compute: { threads: [...d.threads], rsrc2: d.csRsrc2, waveSize: (d.initiator >>> 15) & 1 ? 32 : 64 } });
+		const key = `compute|${cs.id}`;
+		let pipeline = this.pipelines.get(key);
+		if (!pipeline) {
+			pipeline = this.device.createComputePipeline({ layout: 'auto', compute: { module: cs.module, entryPoint: 'main' } });
+			this.pipelines.set(key, pipeline);
+		}
+		const entries = this.bindingEntries(cs);
+		const pass = encoder.beginComputePass();
+		pass.setPipeline(pipeline);
+		if (entries.length) pass.setBindGroup(0, this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries }));
+		pass.dispatchWorkgroups(Math.max(1, d.groups[0]), Math.max(1, d.groups[1]), Math.max(1, d.groups[2]));
+		pass.end();
+	}
+
+	// Buffers shaders wrote stay on the GPU for later draws in the batch and are copied back to
+	// guest memory once the GPU is done (asynchronously, so the game may still read stale
+	// data if it looks before then). this.writebacks resolves when the copies have landed.
+	writeBack() {
+		if (!this.pendingWrites.length) return;
+		const writes = this.pendingWrites;
+		this.pendingWrites = [];
+		const encoder = this.device.createCommandEncoder();
+		const staged = writes.map((w) => {
+			const staging = this.device.createBuffer({ size: w.buffer.size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+			encoder.copyBufferToBuffer(w.buffer, 0, staging, 0, w.buffer.size);
+			return { ...w, staging };
+		});
+		this.device.queue.submit([encoder.finish()]);
+		const done = staged.map(async (w) => {
+			await w.staging.mapAsync(GPUMapMode.READ);
+			const bytes = new Uint8Array(w.staging.getMappedRange()).slice(0, w.size);
+			w.staging.unmap();
+			w.staging.destroy();
+			if (this.kyty === w.kyty) this.kyty.writeGuest(w.address, bytes);
+			if (this.gpuBuffers.get(w.key) === w.buffer) this.gpuBuffers.delete(w.key);
+			this.stats.writebacks = (this.stats.writebacks || 0) + 1;
+		});
+		this.writebacks = Promise.all([this.writebacks, ...done]).catch((e) => {
+			this.drawErrors.set(`write back failed: ${e.message || e}`, 1);
+		});
 	}
 
 	encodeDraw(encoder, d) {
@@ -353,9 +419,9 @@ struct Out { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		});
 	}
 
-	upload(bytes) {
+	upload(bytes, extraUsage = 0) {
 		const size = Math.max(16, (bytes.byteLength + 3) & ~3);
-		const buffer = this.device.createBuffer({ size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, mappedAtCreation: true });
+		const buffer = this.device.createBuffer({ size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | extraUsage, mappedAtCreation: true });
 		new Uint8Array(buffer.getMappedRange()).set(bytes);
 		buffer.unmap();
 		return buffer;

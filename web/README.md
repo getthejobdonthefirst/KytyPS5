@@ -360,9 +360,19 @@ it as a texture, then flips to the second. `tests/draw_test.mjs` checks the reco
 `tests/browser_draw_test.mjs` (Playwright, headless Chromium with SwiftShader WebGPU) checks the
 pixels that reach the screen.
 
+`DISPATCH_DIRECT` is recorded in the same stream (compute program, user data,
+`COMPUTE_NUM_THREAD_*`, `COMPUTE_PGM_RSRC2`), compiled with the compute input setup of KytyPS5's
+`ShaderGetStaticInputInfoCS` and run as a WebGPU compute pass. Buffers a shader writes stay on
+the GPU for later draws and dispatches in the batch and are copied back to guest memory
+afterwards. That copy is asynchronous (WebGPU can't wait), so a game that reads results on the
+CPU right after its fence may still see old data, and the whole 256-byte-aligned range is
+written back. The "GPU compute dispatch test" program (`guest/make_compute_test.py`,
+`tests/compute_test.mjs`) stores 64 values with `buffer_store_dword`; the browser test checks
+they reach guest memory.
+
 Not done yet: stencil, scissors, more than one colour target, dual-source blending, colour
-targets with unusual channel orders, shaders that write integer targets, compute dispatches,
-depth buffers used as textures, mipmaps, and copying render targets back to guest memory
+targets with unusual channel orders, shaders that write integer targets, indirect dispatches,
+fences that wait for GPU results, depth buffers used as textures, mipmaps, and copying render targets back to guest memory
 for games that read them on the CPU.
 
 Shaders are cached the way KytyPS5's shader cache works: `kyty_web.wasm` extracts a shader's

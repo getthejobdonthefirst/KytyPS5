@@ -149,15 +149,17 @@ foreach(guest demo.elf sse_demo.elf import_test.elf)
 	endif()
 endforeach()
 
-# A small program whose command buffer draws one triangle, for run.html's GPU path.
+# Small programs whose command buffers draw and dispatch, for run.html's GPU path.
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
-add_custom_command(
-	OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/draw_test.elf
-	COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/guest/make_draw_test.py ${CMAKE_CURRENT_BINARY_DIR}/draw_test
-	COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_CURRENT_BINARY_DIR}/draw_test/eboot.bin ${CMAKE_CURRENT_BINARY_DIR}/draw_test.elf
-	DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/guest/make_draw_test.py
-	COMMENT "Building draw_test.elf")
-add_custom_target(draw_test_elf ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/draw_test.elf)
+foreach(test draw compute)
+	add_custom_command(
+		OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${test}_test.elf
+		COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/guest/make_${test}_test.py ${CMAKE_CURRENT_BINARY_DIR}/${test}_test
+		COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_CURRENT_BINARY_DIR}/${test}_test/eboot.bin ${CMAKE_CURRENT_BINARY_DIR}/${test}_test.elf
+		DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/guest/make_${test}_test.py ${CMAKE_CURRENT_SOURCE_DIR}/guest/make_draw_test.py
+		COMMENT "Building ${test}_test.elf")
+	add_custom_target(${test}_test_elf ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${test}_test.elf)
+endforeach()
 
 # Table of the PS5 functions KytyPS5 implements (NID -> library, module, function), used by
 # run.html to report which of a game's imports the emulator covers.

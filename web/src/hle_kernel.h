@@ -70,6 +70,9 @@ bool TakeFrame(Frame* out);
 // A draw as the command buffer set it up: shader addresses, user data, pixel inputs, the first
 // color target and the viewport (registers named as in KytyPS5's pm4.h).
 struct DrawRecord {
+	// kind 1 is a compute dispatch (DISPATCH_DIRECT): vs_addr / vs_user_data hold the compute
+	// shader (COMPUTE_PGM_*, COMPUTE_USER_DATA_*), plus the fields at the end.
+	uint32_t kind = 0;
 	uint64_t vs_addr = 0, ps_addr = 0;
 	uint32_t vs_user_data[32] {}, ps_user_data[32] {};
 	uint32_t vertex_count = 0, instance_count = 1;
@@ -93,6 +96,8 @@ struct DrawRecord {
 	uint64_t z_write_base = 0, z_read_base = 0;
 	uint32_t depth_width = 0, depth_height = 0;
 	float    depth_clear = 0;   // DB_DEPTH_CLEAR
+	// Compute: workgroups, COMPUTE_NUM_THREAD_X/Y/Z, COMPUTE_PGM_RSRC2, DISPATCH_INITIATOR.
+	uint32_t groups[3] {}, threads[3] {}, cs_rsrc2 = 0, initiator = 0;
 };
 // Draws recorded since the last call (at most 4096 are kept).
 void TakeDraws(std::vector<DrawRecord>* out);
