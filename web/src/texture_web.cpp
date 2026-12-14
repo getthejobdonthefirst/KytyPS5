@@ -6,6 +6,9 @@
 #include "graphics/shader/shaderBindings.h"
 #include "texture_web.h"
 
+#define XXH_INLINE_ALL
+#include "xxhash.h"
+
 #include <emscripten/bind.h>
 #include <emscripten/val.h>
 
@@ -56,23 +59,21 @@ constexpr std::array kFormats {
 
 GuestRead g_read = nullptr;
 
-void ReadBytes(uint64_t address, uint8_t* out, uint32_t size) {
-	// The reader works in aligned DWORDs; elements of 1 or 2 bytes may start inside one.
-	const uint32_t skew = static_cast<uint32_t>(address & 3u);
-	if (skew != 0) {
-		std::array<uint8_t, 8> buffer {};
-		for (uint32_t i = 0; i < 8; i += 4) {
-			const uint32_t word = g_read != nullptr ? g_read(address - skew + i) : 0u;
-			std::memcpy(buffer.data() + i, &word, 4);
-		}
-		std::memcpy(out, buffer.data() + skew, std::min<uint32_t>(size, 8u - skew));
-		return;
+// The texture's guest bytes, read once in bulk; texels are copied out of it.
+struct Source {
+	uint64_t             base = 0;
+	std::vector<uint8_t> bytes;
+	void Load(uint64_t address, uint64_t size) {
+		base = address;
+		bytes.assign(size, 0u);
+		if (g_read != nullptr && size != 0) g_read(address, bytes.data(), size);
 	}
-	for (uint32_t i = 0; i < size; i += 4) {
-		const uint32_t word = g_read != nullptr ? g_read(address + i) : 0u;
-		std::memcpy(out + i, &word, std::min<uint32_t>(4, size - i));
+	void Copy(uint64_t address, uint8_t* out, uint32_t size) const {
+		const uint64_t at = address - base;
+		if (address < base || at >= bytes.size()) return;
+		std::memcpy(out, bytes.data() + at, std::min<uint64_t>(size, bytes.size() - at));
 	}
-}
+};
 
 } // namespace
 
@@ -109,9 +110,14 @@ bool ReadTexture(const uint32_t* words, TextureData& out) {
 		out.format        = web->name;
 		out.bytes_per_row = columns * element.bytes;
 		out.data.assign(static_cast<size_t>(out.bytes_per_row) * rows, 0u);
+		const uint64_t row_stride = static_cast<uint64_t>(pitch) * element.bytes;
+		Source src;
+		src.Load(t.Base40(), row_stride * (rows - 1u) + out.bytes_per_row);
+		out.source_address = src.base;
+		out.source_size    = src.bytes.size();
+		out.source_hash    = XXH3_64bits(src.bytes.data(), src.bytes.size());
 		for (uint32_t y = 0; y < rows; ++y)
-			ReadBytes(t.Base40() + static_cast<uint64_t>(y) * pitch * element.bytes, &out.data[y * out.bytes_per_row],
-			          out.bytes_per_row);
+			src.Copy(t.Base40() + y * row_stride, &out.data[y * out.bytes_per_row], out.bytes_per_row);
 	} else {
 		TileSurfaceLayout layout;
 		TileMipLayout     mip;
@@ -133,6 +139,13 @@ bool ReadTexture(const uint32_t* words, TextureData& out) {
 		const uint64_t base = t.Base40() + mip.offset;
 		// As gpu_tiler_common.inc: block index by pitch in blocks, then the in-block swizzle.
 		const uint32_t blocks_per_row = mip.pitch / block.block_width;
+		const uint32_t last_block     = ((rows - 1u + mip.tail_y) / block.block_height) * blocks_per_row +
+		                                (columns - 1u + mip.tail_x) / block.block_width;
+		Source src;
+		src.Load(base, (static_cast<uint64_t>(last_block) + 1u) * block.block_size);
+		out.source_address = src.base;
+		out.source_size    = src.bytes.size();
+		out.source_hash    = XXH3_64bits(src.bytes.data(), src.bytes.size());
 		for (uint32_t y = 0; y < rows; ++y) {
 			for (uint32_t x = 0; x < columns; ++x) {
 				const uint32_t bx = x / block.block_width, by = y / block.block_height;
@@ -144,7 +157,7 @@ bool ReadTexture(const uint32_t* words, TextureData& out) {
 					return false;
 				}
 				const uint64_t at = base + static_cast<uint64_t>(by * blocks_per_row + bx) * block.block_size + (inside ^ xored);
-				ReadBytes(at, &out.data[y * out.bytes_per_row + x * bpe], bpe);
+				src.Copy(at, &out.data[y * out.bytes_per_row + x * bpe], bpe);
 			}
 		}
 	}

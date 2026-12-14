@@ -5,7 +5,8 @@ The DCB sets the vertex (NGG, SPI_SHADER_PGM_*_ES) and pixel shader addresses an
 SET_SH_REG, the pixel inputs, colour target 0 (64x64 linear RGBA8 at RT), a depth buffer and
 viewport with SET_CONTEXT_REG, the primitive type with SET_UCONFIG_REG, then three draws that
 exercise depth testing and blending (red ends at 1.0 only if both work) and a RELEASE_MEM label.
-After the submit it registers RT as a VideoOut buffer and flips to it. The shaders are hand-assembled RDNA2 (the same as web/src/gpu_web.mjs's
+A fourth draw copies RT into RT2 by sampling it as a texture. After the submit it registers RT2
+as a VideoOut buffer and flips to it. The shaders are hand-assembled RDNA2 (the same as web/src/gpu_web.mjs's
 TestShaders.vertex and pixelConstant): the pixel shader reads red = 0.75 from a constant buffer
 whose V# is in its user data. tests/draw_test.mjs checks the recorded draw; run.html renders it.
 
@@ -30,8 +31,9 @@ IMPORTS = [  # (nid, library id)
 LIBS = ["libSceAgcDriver", "libSceVideoOut"]
 GOT = {nid: DATA + 8 * i for i, (nid, _) in enumerate(IMPORTS)}
 PACKET, LABEL, BUFS, ATTR, DCB = DATA + 0x40, DATA + 0x50, DATA + 0x60, DATA + 0x80, DATA + 0x100
-VS, PS, CB = DATA + 0x800, DATA + 0x900, DATA + 0xA00
+VS, PS, CB, PS2 = DATA + 0x800, DATA + 0x900, DATA + 0xA00, DATA + 0xB00
 RT = DATA + 0x1000
+RT2 = RT + 0x20000  # second colour target: draw 4 copies RT into it through a texture
 ZB = RT + 0x10000  # depth buffer (only its address is used)
 SIZE = 64
 
@@ -71,6 +73,19 @@ VERTEX = [vop1(6, 1, V(5)), vop2(8, 1, HALF, 1), vop2(3, 1, NEG_HALF, 1),
           vop2(0x1b, 2, INT1, 5), vop1(6, 2, V(2)), vop2(3, 2, NEG_HALF, 2),
           vop1(1, 3, ZERO), vop1(1, 4, ONE),
           exp0(32, 0xf, False), exp1(1, 2, 3, 4), exp0(12, 0xf), exp1(1, 2, 3, 4), END]
+def mimg(op, dmask, vdata, vaddr, srsrc, ssamp):
+    return [(0x3c << 26) | ((op >> 7) & 1) | (1 << 3) | (dmask << 8) | ((op & 0x7f) << 18),
+            (ssamp << 21) | (srsrc << 16) | (vdata << 8) | vaddr]
+
+
+def vintrp(op, dst, attr, chan, src):
+    return (0x32 << 26) | (dst << 18) | (op << 16) | (attr << 10) | (chan << 8) | src
+
+
+# uv = param0.xy + 0.5, colour = image_sample(T# s[0:7], S# s[8:11]) (gpu_web.mjs pixelTexture).
+PIXEL_TEXTURE = [vintrp(0, 2, 0, 0, 0), vintrp(1, 2, 0, 0, 1), vintrp(0, 3, 0, 1, 0), vintrp(1, 3, 0, 1, 1),
+                 vop2(3, 2, HALF, 2), vop2(3, 3, HALF, 3), *mimg(0x20, 0xf, 4, 2, 0, 2), 0xbf8c3f70,
+                 exp0(0, 0xf), exp1(4, 5, 6, 7), END]
 PIXEL = [*smem(8, 4, 0, 0), 0xbf8cc07f,
          vop1(1, 0, 4), vop1(1, 1, ZERO), vop1(1, 2, ZERO), vop1(1, 3, ONE),
          exp0(0, 0xf), exp1(0, 1, 2, 3), END]
@@ -80,7 +95,7 @@ def main():
     out = sys.argv[1]
     os.makedirs(out, exist_ok=True)
     vs, ps, cb, rt, label = BASE + VS, BASE + PS, BASE + CB, BASE + RT, BASE + LABEL
-    zb = BASE + ZB
+    zb, ps2, rt2 = BASE + ZB, BASE + PS2, BASE + RT2
     vsharp = [cb & 0xffffffff, (cb >> 32) & 0xffff, 16, 0x00027fac]
     dcb = []
     # SH registers (pm4.h): SPI_SHADER_PGM_LO/HI_ES 0xC8/0xC9, USER_DATA_GS_0 0x8C,
@@ -131,6 +146,19 @@ def main():
     dcb += pm4(0x69, [0x200, 2 | (LEQUAL << 4)])
     dcb += pm4(0x69, [0x1E0, (1 << 30) | 1 | (1 << 8)])
     dcb += pm4(0x2D, [3, 2])
+    # 4: copy RT into RT2 with the texture shader (T# = RT, linear 64x64 k8_8_8_8UNorm; S# clamp,
+    # point) and no depth or blending. RT2 then shows RT's colours only if a draw can sample
+    # what earlier draws rendered.
+    tsharp = [(rt >> 8) & 0xffffffff, ((rt >> 40) & 0xff) | (56 << 20) | (((SIZE - 1) & 3) << 30),
+              ((SIZE - 1) >> 2) | ((SIZE - 1) << 14), 4 | (5 << 3) | (6 << 6) | (7 << 9) | (9 << 28), 0, 0, 0, 0]
+    ssharp = [2 | (2 << 3), 0, 0, 0]
+    dcb += pm4(0x76, [0x8, (ps2 >> 8) & 0xffffffff, (ps2 >> 40) & 0xff])
+    dcb += pm4(0x76, [0xC] + tsharp + ssharp)
+    dcb += pm4(0x69, [0x200, 0])
+    dcb += pm4(0x69, [0x1E0, 0])
+    dcb += pm4(0x69, [0x318, (rt2 >> 8) & 0xffffffff])
+    dcb += pm4(0x69, [0x390, (rt2 >> 40) & 0xff])
+    dcb += pm4(0x2D, [3, 2])
     dcb += pm4(0x49, [0x14, (2 << 29), label & 0xffffffff, label >> 32, 1, 0, 0])      # RELEASE_MEM label
 
     # Submit the command buffer, then show the colour target with VideoOut: open,
@@ -160,11 +188,12 @@ def main():
         data[off - DATA:off - DATA + len(raw)] = raw
     data[PACKET - DATA:PACKET - DATA + 16] = struct.pack("<QII", BASE + DCB, len(dcb), 0)
     put(DCB, dcb)
-    data[BUFS - DATA:BUFS - DATA + 8] = struct.pack("<Q", rt)
+    data[BUFS - DATA:BUFS - DATA + 8] = struct.pack("<Q", rt2)
     attr = struct.pack("<IIIIIIQQ", 0, 0, 0, SIZE, SIZE, SIZE, 0, 0x80002200)
     data[ATTR - DATA:ATTR - DATA + len(attr)] = attr
     put(VS, VERTEX)
     put(PS, PIXEL)
+    put(PS2, PIXEL_TEXTURE)
     put(CB, [f32(0.75)])
     letters = "AB"
     write_elf(os.path.join(out, "eboot.bin"), 0xFE10, CODE, a.build(), bytes(data),

@@ -19,22 +19,24 @@ const r = JSON.parse(m.loadGuest('/app0/eboot.bin'));
 assert.ok(r.ok, r.error);
 // The program submits, flips to its colour target (PRESENT status 4) and exits (HLE call 4).
 assert.strictEqual(m.runGuest(1e6), 4);
-assert.strictEqual(m.frameAddress(), 0x800000000 + 0x2000 + 0x1000, 'flip shows the colour target');
+assert.strictEqual(m.frameAddress(), 0x800000000 + 0x2000 + 0x21000, 'flip shows the second colour target');
 assert.strictEqual(m.runGuest(1e6), 1);
 assert.strictEqual(m.hleIndex(), 4);
 
 const BASE = 0x800000000, DATA = 0x2000;
 const draws = m.takeDraws();
-assert.strictEqual(draws.length, 3);
+assert.strictEqual(draws.length, 4);
 const d = draws[0];
 // Output merger state of the three draws (see make_draw_test.py).
 assert.strictEqual(d.targetMask, 0xf);
 assert.strictEqual(d.zInfo & 3, 3);
 assert.strictEqual(d.zWriteBase, BASE + DATA + 0x11000);
 assert.deepStrictEqual([d.depthWidth, d.depthHeight, d.depthClear], [64, 64, 1]);
-assert.deepStrictEqual(draws.map((x) => x.renderControl & 1), [1, 0, 0]);
-assert.deepStrictEqual(draws.map((x) => (x.depthControl >>> 4) & 7), [1, 1, 3]);
-assert.deepStrictEqual(draws.map((x) => x.blend0 >>> 30), [0, 1, 1]);
+assert.deepStrictEqual(draws.map((x) => x.renderControl & 1), [1, 0, 0, 0]);
+assert.deepStrictEqual(draws.map((x) => (x.depthControl >>> 4) & 7), [1, 1, 3, 0]);
+assert.deepStrictEqual(draws.map((x) => x.blend0 >>> 30), [0, 1, 1, 0]);
+assert.strictEqual(draws[3].rtBase, BASE + DATA + 0x21000, 'draw 4 renders into the second target');
+assert.strictEqual(draws[3].psUserData[0], (BASE + DATA + 0x1000) / 256 % 2 ** 32, "draw 4's T# points at the first target");
 assert.strictEqual(d.vsAddr, BASE + DATA + 0x800);
 assert.strictEqual(d.psAddr, BASE + DATA + 0x900);
 assert.strictEqual(d.vertexCount, 3);

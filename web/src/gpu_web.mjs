@@ -33,6 +33,9 @@ export class GpuWeb {
 		for (const t of this.targets?.values() ?? []) t.texture.destroy();
 		this.cache = new Map();
 		for (const t of this.depthTargets?.values() ?? []) t.texture.destroy();
+		for (const t of this.textures?.values() ?? []) t.texture.destroy();
+		this.textures = new Map(); // T# -> { texture, address, size, hash, batch }
+		this.batch = 0;
 		this.targets = new Map(); // guest render target address -> { texture, width, height, format }
 		this.depthTargets = new Map(); // guest depth buffer address -> { texture, width, height, format }
 		this.pipelines = new Map();
@@ -159,6 +162,7 @@ export class GpuWeb {
 	// reasons for the rest are counted in drawErrors.
 	executeDraws(records) {
 		let drawn = 0;
+		this.batch++;
 		const encoder = this.device.createCommandEncoder();
 		for (const d of records) {
 			try {
@@ -179,7 +183,7 @@ export class GpuWeb {
 		if (!d.rtBase || !d.rtWidth || !d.rtHeight) throw new Error('draw without a color target');
 		const topology = { 4: 'triangle-list', 6: 'triangle-strip', 1: 'point-list', 2: 'line-list', 3: 'line-strip' }[d.primType];
 		if (!topology) throw new Error(`primitive type ${d.primType} not supported yet`);
-		const target = this.target(d);
+		const target = this.currentTarget = this.target(d);
 		const vsCode = this.kyty.readShaderCode(d.vsAddr), psCode = this.kyty.readShaderCode(d.psAddr);
 		const vs = this.translate(vsCode, ShaderStage.Vertex, { userData: d.vsUserData, shaderBase: d.vsAddr });
 		const ps = this.translate(psCode, ShaderStage.Pixel, { userData: d.psUserData, shaderBase: d.psAddr,
@@ -299,18 +303,39 @@ struct Out { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 
 	// A PS5 texture (T#) read from guest memory and detiled by kyty_web.wasm.
 	texture(image) {
-		const t = image ? this.kyty.readTexture(image.tsharp) : { ok: false, error: 'no descriptor' };
-		if (!t.ok) {
-			this.stats.textureErrors = (this.stats.textureErrors || 0) + 1;
-			this.lastTextureError = t.error;
-			return this.device.createTexture({ size: [1, 1], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING });
+		if (!image) return this.missingTexture('no descriptor');
+		// A texture at a colour target's address is that target's WebGPU texture (post-processing
+		// reads what earlier draws rendered), as long as this draw isn't rendering into it.
+		const w = image.tsharp;
+		const address = (w[0] + (w[1] & 0xff) * 2 ** 32) * 256;
+		const rendered = this.targets.get(address);
+		if (rendered && rendered !== this.currentTarget) return rendered.texture;
+		// Other textures are cached by T# and re-read only when their guest bytes change, checked
+		// at most once per batch of draws.
+		const key = Array.prototype.join.call(w, ',');
+		const cached = this.textures.get(key);
+		if (cached && (cached.batch === this.batch || this.kyty.hashGuestMemory(cached.address, cached.size) === cached.hash)) {
+			cached.batch = this.batch;
+			return cached.texture;
 		}
+		const t = this.kyty.readTexture(w);
+		if (!t.ok) return this.missingTexture(t.error);
+		cached?.texture.destroy();
 		const texture = this.device.createTexture({ size: [t.width, t.height], format: t.format,
 			usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
 		const block = t.format.startsWith('bc') ? 4 : 1;
 		this.device.queue.writeTexture({ texture }, t.data, { bytesPerRow: t.bytesPerRow, rowsPerImage: Math.ceil(t.height / block) },
 			[Math.ceil(t.width / block) * block, Math.ceil(t.height / block) * block]);
+		this.textures.set(key, { texture, address: t.sourceAddress, size: t.sourceSize, hash: t.sourceHash, batch: this.batch });
+		this.stats.textureUploads = (this.stats.textureUploads || 0) + 1;
 		return texture;
+	}
+
+	missingTexture(error) {
+		this.stats.textureErrors = (this.stats.textureErrors || 0) + 1;
+		this.lastTextureError = error;
+		this.missing ??= this.device.createTexture({ size: [1, 1], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING });
+		return this.missing;
 	}
 
 	// A PS5 sampler (S#) as a WebGPU sampler.

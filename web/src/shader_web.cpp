@@ -6,6 +6,9 @@
 #include "srt_walker_web.h"
 #include "texture_web.h"
 
+#define XXH_INLINE_ALL
+#include "xxhash.h"
+
 #include <emscripten/bind.h>
 #include <emscripten/val.h>
 
@@ -14,6 +17,7 @@
 #include <bit>
 #include <optional>
 #include <utility>
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <stdexcept>
@@ -45,16 +49,38 @@ void SetShaderMemory(double base, const emscripten::val& words) {
 using namespace Libs::Graphics::ShaderRecompiler;
 
 // stage: 1 vertex, 2 pixel, 3 compute (ShaderType values).
-emscripten::val ReadShaderMemoryRange(double address, double size) {
-	const auto base  = static_cast<uint64_t>(address);
-	const auto bytes = static_cast<uint32_t>(size);
-	std::vector<uint8_t> out((bytes + 3u) & ~3u);
-	for (uint32_t i = 0; i < out.size(); i += 4) {
-		const uint32_t word = ReadShaderMemory(base + i);
-		std::memcpy(out.data() + i, &word, 4);
+// Guest bytes in bulk: the running game's memory, else (per DWORD) the test region, else zeros.
+void ReadGuestBytes(uint64_t address, uint8_t* out, uint64_t size) {
+	if (size == 0 || kyty_cpu_read(address, out, size) == 0) return;
+	const uint64_t start = address & ~3ull;
+	for (uint64_t a = start; a < address + size; a += 4) {
+		const uint32_t word = ReadShaderMemory(a);
+		for (uint32_t i = 0; i < 4; ++i)
+			if (a + i >= address && a + i < address + size) out[a + i - address] = static_cast<uint8_t>(word >> (8u * i));
 	}
-	out.resize(bytes);
+}
+
+emscripten::val ReadShaderMemoryRange(double address, double size) {
+	std::vector<uint8_t> out(static_cast<size_t>(size));
+	ReadGuestBytes(static_cast<uint64_t>(address), out.data(), out.size());
 	return emscripten::val(emscripten::typed_memory_view(out.size(), out.data())).call<emscripten::val>("slice");
+}
+
+// XXH3 of guest memory, to tell whether a cached texture's source changed.
+std::string HashGuestMemory(double address, double size) {
+	XXH3_state_t* state = XXH3_createState();
+	XXH3_64bits_reset(state);
+	std::vector<uint8_t> chunk(1u << 20u);
+	for (uint64_t at = 0, total = static_cast<uint64_t>(size); at < total; at += chunk.size()) {
+		const uint64_t n = std::min<uint64_t>(chunk.size(), total - at);
+		ReadGuestBytes(static_cast<uint64_t>(address) + at, chunk.data(), n);
+		XXH3_64bits_update(state, chunk.data(), n);
+	}
+	const uint64_t h = XXH3_64bits_digest(state);
+	XXH3_freeState(state);
+	char text[17];
+	std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(h));
+	return text;
 }
 
 // What the page must bind, following KytyPS5's RenderExecutor (descriptors.cpp): the
@@ -137,7 +163,7 @@ emscripten::val PrepareBindings(const IR::Program& program, const IR::ResourceSn
 emscripten::val ReadTextureJs(const emscripten::val& words_js) {
 	auto words = emscripten::convertJSArrayToNumberVector<uint32_t>(words_js);
 	words.resize(8, 0u);
-	KytyWeb::SetTextureGuestRead(ReadShaderMemory);
+	KytyWeb::SetTextureGuestRead(ReadGuestBytes);
 	KytyWeb::TextureData texture;
 	auto out = emscripten::val::object();
 	if (!KytyWeb::ReadTexture(words.data(), texture)) {
@@ -150,6 +176,11 @@ emscripten::val ReadTextureJs(const emscripten::val& words_js) {
 	out.set("height", texture.height);
 	out.set("bytesPerRow", texture.bytes_per_row);
 	out.set("format", texture.format);
+	out.set("sourceAddress", static_cast<double>(texture.source_address));
+	out.set("sourceSize", static_cast<double>(texture.source_size));
+	char hash[17];
+	std::snprintf(hash, sizeof(hash), "%016llx", static_cast<unsigned long long>(texture.source_hash));
+	out.set("sourceHash", std::string(hash));
 	out.set("data", emscripten::val(emscripten::typed_memory_view(texture.data.size(), texture.data.data())).call<emscripten::val>("slice"));
 	return out;
 }
@@ -322,4 +353,5 @@ EMSCRIPTEN_BINDINGS(kyty_shader) {
 	emscripten::function("setShaderMemory", &SetShaderMemory);
 	emscripten::function("readShaderMemory", &ReadShaderMemoryRange);
 	emscripten::function("readTexture", &ReadTextureJs);
+	emscripten::function("hashGuestMemory", &HashGuestMemory);
 }

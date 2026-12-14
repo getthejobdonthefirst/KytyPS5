@@ -348,14 +348,21 @@ the GPU rendered, that texture is shown directly; otherwise the buffer is read f
 as before. Programs that never flip show the last target drawn. `run.html?gpu-readback` shows frames through the 2D canvas instead, for browsers
 whose WebGPU canvas does not work (headless test runs).
 
+Textures are cached by T# and re-read (with one bulk read of guest memory, then detiled) only
+when an XXH3 hash of their guest bytes changes, checked at most once per batch of draws. A T#
+that points at a colour target the GPU rendered binds that WebGPU texture instead, so
+post-processing passes read what earlier draws produced.
+
 The "GPU command buffer draw test" program in `run.html` (from `guest/make_draw_test.py`)
 draws a triangle purely from its own command buffer three times, so that its red only reaches
-1.0 if both the depth test and blending work, then flips to it; `tests/draw_test.mjs` checks the
-records.
+1.0 if both the depth test and blending work, copies that target into a second one by sampling
+it as a texture, then flips to the second. `tests/draw_test.mjs` checks the records and
+`tests/browser_draw_test.mjs` (Playwright, headless Chromium with SwiftShader WebGPU) checks the
+pixels that reach the screen.
 
 Not done yet: stencil, scissors, more than one colour target, dual-source blending, colour
 targets with unusual channel orders, shaders that write integer targets, compute dispatches,
-render targets used as textures by later draws, and copying render targets back to guest memory
+depth buffers used as textures, mipmaps, and copying render targets back to guest memory
 for games that read them on the CPU.
 
 Shaders are cached the way KytyPS5's shader cache works: `kyty_web.wasm` extracts a shader's
