@@ -43,8 +43,9 @@ LOAD_SIZE = 0x3000
 
 
 def write_elf(path, e_type, entry, code, data, libs, modules, symbols, jmprel, init=0, tls=None,
-              std_tags=False):
-    """symbols: list of (name, value, type); jmprel: list of (got vaddr, symbol index)."""
+              std_tags=False, rela=()):
+    """symbols: list of (name, value, type); jmprel: list of (got vaddr, symbol index); rela: other
+    relocations, as (vaddr, symbol index, type, addend)."""
     strtab = bytearray(b"\0")
 
     def string(s):
@@ -58,6 +59,8 @@ def write_elf(path, e_type, entry, code, data, libs, modules, symbols, jmprel, i
     symtab = bytes(24)
     for name, value, typ in symbols:
         symtab += struct.pack("<IBBHQQ", string(name), (1 << 4) | typ, 0, 1 if value else 0, value, 0)
+    data_rela = b"".join(struct.pack("<QQq", at, (idx << 32) | typ, add) for at, idx, typ, add in rela)
+    assert not (std_tags and data_rela)
     rela = b"".join(struct.pack("<QQq", got, (idx << 32) | R_JUMP_SLOT, 0) for got, idx in jmprel)
 
     dynlib = bytearray()
@@ -89,9 +92,10 @@ def write_elf(path, e_type, entry, code, data, libs, modules, symbols, jmprel, i
                 (STD_DT["RELA"], rel_at), (STD_DT["RELASZ"], 0), (STD_DT["RELAENT"], 24)]
     else:
         str_off, sym_off, rel_off = put(strtab), put(symtab), put(rela)
+        data_rel_off = put(data_rela) if data_rela else rel_off
         dyn += [(DT["STRTAB"], str_off), (DT["STRSZ"], len(strtab)), (DT["SYMTAB"], sym_off),
                 (DT["SYMTABSZ"], len(symtab)), (DT["JMPREL"], rel_off), (DT["PLTRELSZ"], len(rela)),
-                (DT["RELA"], rel_off), (DT["RELASZ"], 0)]
+                (DT["RELA"], data_rel_off), (DT["RELASZ"], len(data_rela))]
     if init:
         dyn.append((DT["INIT"], init))
     dyn.append((0, 0))

@@ -4,13 +4,16 @@
 // then "N checks, F failed" and "done". Runs once with the translator and once with the
 // interpreter alone.
 //
-// Usage: node web/tests/kernel_test.mjs
+// Usage: node web/tests/kernel_test.mjs [system_test.elf]
+//
+// With an argument it runs that program from web/guest instead: system_test.elf checks the system
+// libraries the same way.
 
 import fs from 'fs';
 import assert from 'assert';
 const here = new URL('.', import.meta.url).pathname;
 const { default: factory } = await import(process.env.KYTY_WEB_JS || here + '../../_Build/web/kyty_web.js');
-const elf = fs.readFileSync(here + '../guest/kernel_test.elf');
+const elf = fs.readFileSync(here + '../guest/' + (process.argv[2] || 'kernel_test.elf'));
 
 for (const jit of [true, false]) {
   const m = await factory();

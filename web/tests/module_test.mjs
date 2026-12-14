@@ -1,5 +1,6 @@
 // Runs guest/make_module_test.py's program: a semaphore and an event flag between two threads,
-// then sceKernelLoadStartModule on a module whose initializer returns 5.
+// then sceKernelLoadStartModule on a module whose initializer returns 5, and a call into that
+// module through an import that resolves only once it is loaded; the call reads the module's TLS.
 //
 // Usage: python3 web/guest/make_module_test.py /tmp/moduletest && node web/tests/module_test.mjs /tmp/moduletest
 
@@ -24,4 +25,5 @@ const s = m.guestState().map(BigInt);
 assert.strictEqual(s[14], 4n, 'event flag pattern seen by the waiter');
 assert.strictEqual(s[12], 2n, 'module handle');
 assert.strictEqual(s[3], 5n, "module initializer's result in *res");
-console.log('OK: semaphore, event flag and sceKernelLoadStartModule');
+assert.strictEqual(s[13], 0x5555n, "foo, linked after the load, returns libfoo's own TLS variable");
+console.log('OK: semaphore, event flag, sceKernelLoadStartModule, relinking and module TLS');

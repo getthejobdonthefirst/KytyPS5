@@ -36,6 +36,7 @@ struct ModuleView {
 		int      prot = 0; // 1 read, 2 write, 4 execute
 	};
 	std::vector<Segment> segments; // PT_LOAD segments in file order
+	uint64_t tls_image = 0, tls_init_size = 0, tls_size = 0, tls_align = 1; // PT_TLS, if any
 };
 
 struct Context {

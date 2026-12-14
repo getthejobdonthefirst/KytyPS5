@@ -123,6 +123,9 @@ struct Module {
 	const Loader::Elf64_Rela*      jmprel   = nullptr; // DT_JMPREL
 	uint64_t                       jmprel_size = 0;
 	std::vector<std::vector<uint8_t>> copies; // tables copied out of the loaded image
+	// Relocations already applied for good (KytyPS5's rela_bits): DT_RELA entries, then DT_JMPREL
+	// ones. An import that was left on a trap stub is retried when another module loads.
+	std::vector<bool>              relocated;
 	IdNames                        libs;    // imported and exported libraries
 	IdNames                        modules; // needed modules and this module
 	// PT_TLS
@@ -369,8 +372,15 @@ struct Linker {
 		return 0;
 	}
 
-	void Relocate(const Module& m, const Loader::Elf64_Rela* table, uint64_t bytes) {
+	// Applies the relocations not yet done for good, like RuntimeLinker::Relocate: one that names
+	// an import nothing exports gets a trap stub (or the zero page, for data) and is tried again
+	// the next time a module is loaded.
+	void Relocate(Module& m, const Loader::Elf64_Rela* table, uint64_t bytes, uint64_t first) {
 		for (uint64_t i = 0; table != nullptr && i < bytes / sizeof(Loader::Elf64_Rela); i++) {
+			if (m.relocated[first + i]) {
+				continue;
+			}
+			m.relocated[first + i] = true;
 			const auto& r     = table[i];
 			const auto  type  = r.GetType();
 			const auto  where = m.base + r.r_offset;
@@ -378,7 +388,14 @@ struct Linker {
 			if (type == Loader::R_X86_64_RELATIVE) {
 				value = m.base + static_cast<uint64_t>(r.r_addend);
 			} else if (type == Loader::R_X86_64_DTPMOD64) {
-				value = 1; // only the main program's TLS block is set up
+				// The module's handle (its place in load order, 1 for the program). KytyPS5 stores
+				// its Program*; either way __tls_get_addr finds the module's own block from it.
+				value = 1;
+				for (size_t k = 0; k < modules.size(); k++) {
+					if (modules[k].get() == &m) {
+						value = k + 1;
+					}
+				}
 			} else if (type == Loader::R_X86_64_64 || type == Loader::R_X86_64_GLOB_DAT ||
 			           type == Loader::R_X86_64_JUMP_SLOT) {
 				if (m.symtab == nullptr || r.GetSymbol() >= m.symcount) {
@@ -396,8 +413,10 @@ struct Linker {
 					value = m.base + sym.st_value + addend;
 				} else if ((sym.st_info & 0xfu) == Loader::STT_OBJECT) {
 					value = kUnresolvedData; // like KytyPS5's invalid-memory placeholder
+					m.relocated[first + i] = false;
 				} else {
 					value = ImportStub(m, m.strtab + sym.st_name) + addend;
+					m.relocated[first + i] = false;
 				}
 			} else {
 				unsupported++;
@@ -407,12 +426,15 @@ struct Linker {
 		}
 	}
 
-	void RelocateOne(const Module& m) {
+	void RelocateOne(Module& m) {
 		if (m.strtab == nullptr) {
 			return;
 		}
-		Relocate(m, m.rela, m.rela_size);
-		Relocate(m, m.jmprel, m.jmprel_size);
+		const uint64_t rela_count = m.rela == nullptr ? 0 : m.rela_size / sizeof(Loader::Elf64_Rela);
+		const uint64_t jmp_count  = m.jmprel == nullptr ? 0 : m.jmprel_size / sizeof(Loader::Elf64_Rela);
+		m.relocated.resize(rela_count + jmp_count);
+		Relocate(m, m.rela, m.rela_size, 0);
+		Relocate(m, m.jmprel, m.jmprel_size, rela_count);
 	}
 
 	void RelocateAll() {
@@ -445,7 +467,11 @@ uint64_t LoadModuleAtRuntime(const std::string& path, uint64_t* init, uint64_t* 
 	}
 	try {
 		Module* m = g_linker->Load(path);
-		g_linker->RelocateOne(*m);
+		// Like RuntimeLinker::RelocateProgram: every module's imports that were left on trap stubs
+		// are tried again, so the program's calls into the new module reach it.
+		for (auto& other: g_linker->modules) {
+			g_linker->RelocateOne(*other);
+		}
 		Check(kFirstImportStub + g_imports.size() <= kMaxStubs, "too many imports");
 		*init   = m->init;
 		*handle = g_linker->modules.size();
@@ -488,6 +514,10 @@ bool FindModule(uint64_t addr, uint64_t handle, WebHle::ModuleView* out) {
 	out->eh_frame_hdr      = m->eh_frame_hdr;
 	out->eh_frame_hdr_size = m->eh_frame_hdr_size;
 	out->segments          = m->segments;
+	out->tls_image         = m->tls_image;
+	out->tls_init_size     = m->tls_init_size;
+	out->tls_size          = m->tls_size;
+	out->tls_align         = m->tls_align;
 	return true;
 }
 

@@ -1,6 +1,7 @@
 // See hle_kernel.h. Each handler names the KytyPS5 function it stands in for.
 
 #include "hle_kernel.h"
+#include "hle_internal.h"
 
 #include "guest_cpu.h"
 #include "graphics/guest_gpu/pm4.h"
@@ -86,34 +87,6 @@ bool IsLazyDir(const std::string& path) {
 	const std::string prefix = path.back() == '/' ? path : path + "/";
 	auto it = g_lazy.lower_bound(prefix);
 	return it != g_lazy.end() && it->first.rfind(prefix, 0) == 0;
-}
-
-uint64_t Read64(uint64_t addr) {
-	uint64_t v = 0;
-	kyty_cpu_read(addr, &v, sizeof(v));
-	return v;
-}
-uint32_t Read32(uint64_t addr) {
-	uint32_t v = 0;
-	kyty_cpu_read(addr, &v, sizeof(v));
-	return v;
-}
-bool Write64(uint64_t addr, uint64_t v) {
-	return addr != 0 && kyty_cpu_write(addr, &v, sizeof(v)) == 0;
-}
-bool Write32(uint64_t addr, uint32_t v) {
-	return addr != 0 && kyty_cpu_write(addr, &v, sizeof(v)) == 0;
-}
-std::string ReadString(uint64_t addr, size_t max = 1024) {
-	std::string s;
-	for (size_t i = 0; addr != 0 && i < max; i++) {
-		char c = 0;
-		if (kyty_cpu_read(addr + i, &c, 1) != 0 || c == 0) {
-			break;
-		}
-		s += c;
-	}
-	return s;
 }
 
 uint64_t              g_object_mapped = 0; // end of the mapped part of the object heap
@@ -321,6 +294,7 @@ struct Thread {
 	double         wake_ms  = 0;     // sleeping until this time
 	uint64_t       tls_block = 0;
 	uint64_t       retval    = 0;
+	std::unordered_map<uint64_t, uint64_t> module_tls; // module handle -> this thread's block
 	// Condition variable wait in progress.
 	uint64_t cond = 0, cond_mutex = 0, cond_count = 0;
 	bool     cond_signaled = false;
@@ -877,8 +851,34 @@ Action KernelSleep(const uint64_t* a, uint64_t* r) { // seconds
 Action Nanosleep(const uint64_t* a, uint64_t* r) { // (const timespec*, timespec* rem)
 	return SleepUs(Read64(a[0]) * 1000000 + Read64(a[0] + 8) / 1000, r);
 }
-Action TlsGetAddr(const uint64_t* a, uint64_t* r) { // __tls_get_addr({module, offset})
-	*r = Cur().tls_block + Read64(a[0] + 8);
+// __tls_get_addr({module, offset}). The program's variables are in the thread's static block;
+// each module with its own PT_TLS gets a block per thread the first time the thread touches it,
+// copied from the module's TLS image (RuntimeLinker::TlsGetAddr).
+Action TlsGetAddr(const uint64_t* a, uint64_t* r) {
+	const uint64_t module = Read64(a[0]);
+	const uint64_t offset = Read64(a[0] + 8);
+	Thread&        t      = Cur();
+	if (module <= 1) {
+		*r = t.tls_block + offset;
+		return Action::Return;
+	}
+	auto it = t.module_tls.find(module);
+	if (it == t.module_tls.end()) {
+		ModuleView m;
+		uint64_t   block = 0;
+		if (g_ctx.find_module != nullptr && g_ctx.find_module(0, module, &m)) {
+			const uint64_t align = std::max<uint64_t>(m.tls_align, 64);
+			const uint64_t raw   = NewObject(m.tls_size + align);
+			block                = raw == 0 ? 0 : Align(raw, align);
+			if (block != 0 && m.tls_init_size != 0) {
+				std::vector<uint8_t> init(m.tls_init_size);
+				kyty_cpu_read(m.tls_image, init.data(), init.size());
+				kyty_cpu_write(block, init.data(), init.size());
+			}
+		}
+		it = t.module_tls.emplace(module, block).first;
+	}
+	*r = it->second + offset;
 	return Action::Return;
 }
 
@@ -1333,6 +1333,7 @@ Action CancelEventFlag(const uint64_t* a, uint64_t* r) { // (ef, set_pattern, in
 // --- Modules (KernelLoadStartModule in src/libs/libKernel.cpp) ---
 
 constexpr uint64_t kCallInitReturnHandle = kCode + 0x20;
+constexpr uint64_t kCallThenReturn       = kCode + 0x40; // r8(rdi, rsi, rdx, rcx), then return r9
 
 // sceKernelLoadStartModule(path, args, argp, flags, opt, int* res): loads and links the module
 // through the loader, then runs its initializer through a trampoline that stores the result in
@@ -1856,7 +1857,7 @@ Action VideoOutGetEventId(const uint64_t* a, uint64_t* r) {
 	return Action::Return;
 }
 
-// --- Pad and UserService (src/libs/controller.cpp, libUserService.cpp) ---
+// --- Pad (src/libs/controller.cpp); UserService is in hle_system.cpp ---
 
 PadState g_pad;
 
@@ -1888,20 +1889,6 @@ Action PadReadState(const uint64_t* a, uint64_t* r) { // (handle, ScePadData*)
 }
 Action PadRead(const uint64_t* a, uint64_t* r) { // (handle, ScePadData*, num) -> count
 	*r = a[2] > 0 && WritePadData(a[1]) ? 1 : 0;
-	return Action::Return;
-}
-Action UserServiceGetInitialUser(const uint64_t* a, uint64_t* r) {
-	*r = Write32(a[0], 1) ? kOk : kErrInval;
-	return Action::Return;
-}
-Action UserServiceGetLoginUserIdList(const uint64_t* a, uint64_t* r) {
-	const int32_t ids[4] = {1, -1, -1, -1};
-	*r = kyty_cpu_write(a[0], ids, sizeof(ids)) == 0 ? kOk : kErrInval;
-	return Action::Return;
-}
-Action UserServiceGetUserName(const uint64_t* a, uint64_t* r) { // (id, char*, size)
-	const char name[] = "Player";
-	*r = a[2] >= sizeof(name) && kyty_cpu_write(a[1], name, sizeof(name)) == 0 ? kOk : kErrInval;
 	return Action::Return;
 }
 
@@ -3466,9 +3453,19 @@ Action PosixMmap(const uint64_t* a, uint64_t* r) {
 
 // --- Files, on the in-browser file system where the game folder is mounted at /app0 ---
 
+std::map<std::string, std::string> g_mounts; // guest mount point -> browser directory
+
 std::string HostPath(const std::string& guest) {
 	if (guest.rfind("/app0", 0) == 0) {
 		return guest;
+	}
+	if (guest == "/hostapp" || guest.rfind("/hostapp/", 0) == 0) {
+		return "/app0" + guest.substr(8); // KytyPS5 mounts the game folder here too
+	}
+	for (const auto& [point, dir]: g_mounts) {
+		if (guest == point || guest.rfind(point + "/", 0) == 0) {
+			return dir + guest.substr(point.size());
+		}
 	}
 	return "/ps5" + guest; // /download0, /temp0, /data, ... live under /ps5 in the browser
 }
@@ -4118,7 +4115,7 @@ const std::map<std::string, Handler>& Table() {
 	    {"5CdQTZIQPxM", AgcDriverGetEqEventType},            // sceAgcDriverGetEqEventType
 	    {"DL2RXaXOy88", ReturnZero},                         // sceAgcDriverDeleteEqEvent
 	    {"Ddwk4gLT5j0", ReturnZero},                         // sceAgcDriverIsCaptureInProgress
-	    // Pad, UserService
+	    // Pad
 	    {"hv1luiJrqQM", ReturnZero},               // scePadInit
 	    {"xk0AcarP3V4", PadOpen},                  // scePadOpen
 	    {"WFIiSfXGUq8", PadOpen},                  // scePadOpenExt
@@ -4132,12 +4129,6 @@ const std::map<std::string, Handler>& Table() {
 	    {"clVvL4ZDntw", ReturnZero},               // scePadSetMotionSensorState
 	    {"rIZnR6eSpvk", ReturnZero},               // scePadResetOrientation
 	    {"2JgFB2n9oUM", ReturnZero},               // scePadSetTriggerEffect
-	    {"j3YMu1MVNNo", ReturnZero},               // sceUserServiceInitialize
-	    {"az-0R6eviZ0", ReturnZero},               // sceUserServiceInitialize2
-	    {"CdWp0oHWGr0", UserServiceGetInitialUser},     // sceUserServiceGetInitialUser
-	    {"eNb53LQJmIM", UserServiceGetInitialUser},     // sceUserServiceGetForegroundUser
-	    {"fPhymKNvK-A", UserServiceGetLoginUserIdList}, // sceUserServiceGetLoginUserIdList
-	    {"1xxcMiGu2fo", UserServiceGetUserName},        // sceUserServiceGetUserName
 	    // AudioOut
 	    {"JfEPXVxhFqA", ReturnZero},               // sceAudioOutInit
 	    {"ekNvsT22rsY", AudioOutOpen},             // sceAudioOutOpen
@@ -4502,9 +4493,25 @@ void Reset(const Context& ctx) {
 	    0x5b,                   // pop rbx
 	    0xc3,                   // ret
 	};
+	// Calls r8 with rdi, rsi, rdx and rcx as they are, then returns r9 (CallGuestThenReturn).
+	static const uint8_t kCallTrampoline[] = {
+	    0x53,             // push rbx
+	    0x4c, 0x89, 0xcb, // mov rbx, r9
+	    0x41, 0xff, 0xd0, // call r8
+	    0x48, 0x89, 0xd8, // mov rax, rbx
+	    0x5b,             // pop rbx
+	    0xc3,             // ret
+	};
 	kyty_cpu_map(kCode, 0x1000, KYTY_CPU_PROT_READ | KYTY_CPU_PROT_EXEC);
 	kyty_cpu_write(kCallVoidAndReturn0, kTrampoline, sizeof(kTrampoline));
 	kyty_cpu_write(kCallInitReturnHandle, kInitTrampoline, sizeof(kInitTrampoline));
+	kyty_cpu_write(kCallThenReturn, kCallTrampoline, sizeof(kCallTrampoline));
+	g_mounts.clear();
+	for (const char* dir: {"/ps5/download0", "/ps5/temp0", "/ps5/temp", "/ps5/data"}) {
+		std::error_code ec;
+		std::filesystem::create_directories(dir, ec);
+	}
+	ResetSystem();
 }
 
 void TakeDraws(std::vector<DrawRecord>* out) {
@@ -4657,8 +4664,51 @@ bool CompleteRead(const uint8_t* data, uint64_t size) {
 
 Handler Find(const std::string& nid) {
 	const auto& t  = Table();
-	auto        it = t.find(nid);
-	return it == t.end() ? nullptr : it->second;
+	if (auto it = t.find(nid); it != t.end()) {
+		return it->second;
+	}
+	const auto& sys = SystemTable();
+	auto        it  = sys.find(nid);
+	return it == sys.end() ? nullptr : it->second;
+}
+
+// --- For hle_system.cpp (hle_internal.h) ---
+
+uint64_t AllocObject(uint64_t size) {
+	return NewObject(size);
+}
+std::string GuestHostPath(const std::string& guest) {
+	return HostPath(guest);
+}
+void MountGuestDir(const std::string& point, const std::string& host_dir) {
+	g_mounts[point] = host_dir;
+}
+void UnmountGuestDir(const std::string& point) {
+	g_mounts.erase(point);
+}
+uint64_t ElapsedUs() {
+	return NowNs() / 1000;
+}
+void CallGuestThenReturn(uint64_t fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t ret) {
+	kyty_cpu_set_args(a0, a1, a2);
+	kyty_cpu_set_reg(1, a3);  // rcx
+	kyty_cpu_set_reg(8, fn);  // r8
+	kyty_cpu_set_reg(9, ret); // r9
+	kyty_cpu_set_ip(kCallThenReturn);
+}
+Action LoadModuleThenReturn(const std::string& guest_path, uint64_t ret, uint64_t* result) {
+	uint64_t       init = 0, handle = 0;
+	const uint64_t err  = g_ctx.load_module != nullptr ? g_ctx.load_module(HostPath(guest_path), &init, &handle)
+	                                                   : kErrNoent;
+	if (err != 0 || init == 0) {
+		*result = err != 0 ? err : ret;
+		return Action::Return;
+	}
+	CallGuestThenReturn(init, 0, 0, 0, 0, ret);
+	return Action::Jumped;
+}
+const Context& HleContext() {
+	return g_ctx;
 }
 
 uint64_t CallCount() {

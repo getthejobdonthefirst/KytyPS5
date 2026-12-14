@@ -297,7 +297,36 @@ area mapped as it fills; destroyed ones are reused.
 `sceKernelLoadStartModule` loads a module from the game folder at run time, links it against
 everything loaded so far (new imports get trap stubs from a pre-mapped area of 65,536), and runs
 its initializer through a small guest trampoline that stores the result in `*res` and returns the
-module handle.
+module handle. Like KytyPS5's `RuntimeLinker`, it then retries every relocation that was still
+unresolved in every module, so a program can call into a module it only loads later. Each module
+has its own TLS block per thread: `__tls_get_addr` finds the module from the `DTPMOD64` value
+(its handle) and copies in that module's TLS image the first time a thread asks.
+
+### The other system libraries
+
+`src/hle_system.cpp` has about 300 functions from the libraries games call while they start,
+each following the KytyPS5 function of the same name and registered under the same NID:
+
+- **SystemService, UserService, AppContent:** one user (id 1000, "Player") who is logged in,
+  system settings (language, date and time format, the browser's time zone), the system event
+  queue (with the entitlement update AppContent posts), app parameters from
+  `sce_sys/param.json`, no add-ons, and `/temp0` for temporary data.
+- **Sysmodule:** modules count as loaded; `libSceNpCppWebApi` is loaded from the game's
+  `sce_module` folder, as KytyPS5 does.
+- **PlayGo:** the chunk count comes from `sce_sys/playgo-chunk.dat`, the chunk XML files or
+  `Data/chunkmanifest`, and everything is installed. Without any of them PlayGo reports that it
+  wasn't started, as on KytyPS5.
+- **Rtc and Random:** dates and ticks, RFC 3339 text, `time_t` and Win32 times, tick arithmetic.
+- **Network and PSN, offline and signed out** (KytyPS5's default): NetCtl reports no connection
+  and calls the game's callbacks once to say so, Net sockets exist but nothing arrives, numeric
+  addresses resolve, Ssl and Http create contexts, templates, connections and requests whose
+  sending times out, and NpManager answers that the user is signed out, through state callbacks
+  and requests.
+- **Save data:** saves are folders under `/ps5/savedata/<title id>` in the browser's file system,
+  mounted at `/savedata0`-`15` as on KytyPS5 (create, open, unmount, delete, parameters, search
+  with sorting and wildcards, save data memory, events). They last until the page is closed.
+- **Dialogs:** message, save data, error and text input dialogs finish as if the player pressed
+  OK; what they would show goes to the log.
 
 At build time `tools/gen_nid_table.py` scans KytyPS5's `src/libs` for `LIB_NAME`/`LIB_FUNC` and
 writes `kyty_nids.json`, which maps the 1,833 NIDs KytyPS5 implements (`LIB_FUNC_POSIX_KERNEL`
@@ -325,7 +354,12 @@ a sixth HLE call, `resolve`) and checks 139 results: thread attributes and user 
 per-thread keys, mutexes, conditions, rwlocks, semaphores, `SyncOnAddress`, `_umtx_op`, timer
 events, time zones, `mmap`, `argc`/`argv` and file and directory calls. `tests/kernel_test.mjs`
 runs it with the translator and the interpreter and names any function it reaches that isn't
-implemented.
+implemented. `guest/system_test.c` does the same for the other system libraries (162 checks:
+the services, PlayGo, Sysmodule, Rtc, NetCtl and NpManager callbacks into the program, sockets,
+Http, save data with files, parameters, search and memory, and the dialogs);
+`tests/kernel_test.mjs system_test.elf` runs it. `tests/module_test.mjs` also checks that a
+program can call a function in a module it loads at run time, and that the function's
+`__tls_get_addr` gets the module's own TLS rather than the program's.
 
 ```bash
 node web/tests/import_test.mjs
@@ -335,6 +369,7 @@ python3 web/guest/make_hle_test.py /tmp/hletest && node web/tests/hle_test.mjs /
 python3 web/guest/make_thread_test.py /tmp/threadtest && node web/tests/thread_test.mjs /tmp/threadtest
 python3 web/guest/make_module_test.py /tmp/moduletest && node web/tests/module_test.mjs /tmp/moduletest
 node web/tests/kernel_test.mjs
+node web/tests/kernel_test.mjs system_test.elf
 python3 web/guest/make_video_test.py /tmp/videotest && node web/tests/video_test.mjs /tmp/videotest
 python3 web/guest/make_gpu_test.py /tmp/gputest && node web/tests/gpu_test.mjs /tmp/gputest
 python3 web/guest/make_audio_test.py /tmp/audiotest && node web/tests/audio_test.mjs /tmp/audiotest
@@ -504,14 +539,16 @@ pipeline (`tests/draw_test.mjs` checks this).
 ## Status
 
 What runs in the browser today: loading decrypted PS5 executables and the game's own modules,
-linking, TLS, about 420 system functions (all of KytyPS5's libkernel and POSIX ones except
-asynchronous file I/O, plus VideoOut, AGC, Pad, UserService and AudioOut), threads
+linking (including modules loaded at run time), TLS, about 720 system functions (all of
+KytyPS5's libkernel and POSIX ones except asynchronous file I/O, VideoOut, AGC, Pad, AudioOut,
+and the services, PlayGo, Rtc, offline network and PSN, save data and dialog libraries), threads
 taking turns on one core, game files read on demand, CPU-drawn frames on the canvas, GPU draws and
 compute dispatches through WebGPU, sound through WebAudio and controller input, with x86-64 code
 translated to WebAssembly at roughly 400 million instructions per second.
 
 What doesn't: much of what the PS5 GPU draws (see "Not done yet" above), AudioOut2 and the other
-audio libraries, networking, the many other system libraries, translating AVX code (it runs in
+audio libraries, video decoding, a real network, the remaining system libraries (AGC command
+builders, Json2, NpWebApi2, voice, IME and others), translating AVX code (it runs in
 the interpreter), and real parallelism. In practice a commercial game soon calls functions the browser build doesn't have. By default those
 return 0 and the game runs on, which gets it further but often into a crash or a wait that never
 ends; the log lists every function it skipped.
@@ -533,9 +570,9 @@ it on the host CPU. Running that in a browser needs:
 4. **Threads, audio, video and input** on top of Web Workers, Web Audio, WebCodecs and the Gamepad
    API, in place of host threads, OpenAL, FFmpeg and SDL3.
 
-5. **The system libraries.** The loader resolves a game's imports to traps, and about 360
-   libkernel and POSIX functions run behind them, but the rest of KytyPS5's library code can't run there
-   yet. It dereferences guest pointers directly, because on the desktop
+5. **The system libraries.** The loader resolves a game's imports to traps, and about 720
+   functions run behind them (libkernel and POSIX, and the libraries games call while they
+   start), but the rest of KytyPS5's library code can't run there yet. It dereferences guest pointers directly, because on the desktop
    guest and host addresses are the same, and here guest memory lives in Blink's page table. Each
    library function needs a version that copies its arguments in and out of guest memory, the
    way `src/hle_kernel.cpp` does. Games' threads all share one core here.

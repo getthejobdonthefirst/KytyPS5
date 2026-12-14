@@ -640,9 +640,12 @@ $('elf-file').addEventListener('change', async (e) => {
 // ---- Game files: picked once, kept in the Origin Private File System (OPFS) -----------------
 
 // Files the emulator needs from a game folder, by path relative to the folder.
+// Copied up front; the rest of the game is read when the game asks. PlayGo's chunk files are here
+// because the emulator reads them in one go when the game starts PlayGo.
 const isGameFile = (rel) =>
 	/^eboot\.bin$/i.test(rel) || /^sce_module\/[^/]+\.s?prx$/i.test(rel) ||
-	/^sce_sys\/(param\.json|param\.sfo|icon0\.png)$/i.test(rel);
+	/^sce_sys\/(param\.json|param\.sfo|icon0\.png|playgo-chunk\.dat)$/i.test(rel) ||
+	/^(playgo-chunks\.xml|playgo-chunkdefs\.xml|Data\/chunkmanifest)$/i.test(rel);
 
 async function gameDir(create = true) {
 	const root = await navigator.storage.getDirectory();
