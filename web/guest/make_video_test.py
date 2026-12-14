@@ -53,7 +53,8 @@ def main():
     a.rip(call, GOT["Up36PTk687E"])
     a.emit(b"\x49\x89\xc4")                                      # mov r12, rax (video handle)
     a.rip(lea_rdi, FB)
-    a.emit(b"\xbe" + struct.pack("<I", 2 * FRAME_BYTES))         # mov esi, size
+    map_size = (2 * FRAME_BYTES + 0x3fff) & ~0x3fff              # whole 16 KiB pages, as the PS5 requires
+    a.emit(b"\xbe" + struct.pack("<I", map_size))                # mov esi, size
     a.emit(b"\xba\x03\x00\x00\x00\x31\xc9")                      # mov edx, 3; xor ecx, ecx
     a.rip(lea_r8, NAME)
     a.rip(call, GOT["mL8NDH86iQI"])

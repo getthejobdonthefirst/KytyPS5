@@ -25,6 +25,19 @@ enum class Action {
 
 using Handler = Action (*)(const uint64_t args[6], uint64_t* result);
 
+// A loaded executable or module as the module functions report it.
+struct ModuleView {
+	std::string name;       // file name, like "eboot.bin"
+	uint64_t    handle = 0; // 1 for the program, then in load order
+	uint64_t    start = 0, end = 0;             // lowest and highest loaded address
+	uint64_t    eh_frame_hdr = 0, eh_frame_hdr_size = 0; // PT_GNU_EH_FRAME, 0 if none
+	struct Segment {
+		uint64_t addr = 0, size = 0;
+		int      prot = 0; // 1 read, 2 write, 4 execute
+	};
+	std::vector<Segment> segments; // PT_LOAD segments in file order
+};
+
 struct Context {
 	uint64_t tls_block   = 0; // the main program's static TLS block
 	uint64_t proc_param  = 0; // the main program's procparam, or 0
@@ -34,6 +47,13 @@ struct Context {
 	// Loads and links a module at run time; returns 0 or an SCE error, and the module's
 	// initializer (0 if none or already loaded) and handle.
 	uint64_t (*load_module)(const std::string& path, uint64_t* init, uint64_t* handle) = nullptr;
+	// The module holding `addr` (handle 0), or the module with `handle`. False if there is none.
+	bool (*find_module)(uint64_t addr, uint64_t handle, ModuleView* out) = nullptr;
+	// Number of loaded modules; their handles are 1 to this.
+	uint64_t (*module_count)() = nullptr;
+	// Address of `symbol` (a plain name like "sceFooBar") exported by module `handle`, or 0.
+	uint64_t (*dlsym)(uint64_t handle, const std::string& symbol) = nullptr;
+	uint64_t main_stack = 0, main_stack_size = 0; // the main thread's stack
 };
 
 // Guest threads (see hle_kernel.cpp). Thread 0 is the main thread.
@@ -44,6 +64,8 @@ void Rotate();
 // The current thread's entry function returned (or it called pthread_exit).
 void ExitCurrentThread(uint64_t retval);
 bool CurrentIsMain();
+// The current thread's name and number (1 is the main thread), for crash reports.
+std::string CurrentThreadName();
 void MarkBlocked(bool blocked);
 struct ThreadStats {
 	int running = 0, blocked = 0, sleeping = 0, finished = 0;

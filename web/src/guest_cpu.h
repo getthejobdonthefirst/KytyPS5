@@ -28,8 +28,13 @@ enum KytyCpuStatus {
 // Creates the guest machine. Returns 0 on success.
 int kyty_cpu_init(void);
 
-// Maps zero-filled guest memory at a fixed, page-aligned address. Returns 0 on success.
+// Maps zero-filled guest memory at a fixed, page-aligned address, replacing whatever was there.
+// prot 0 reserves the range: any access faults. Returns 0 on success.
 int kyty_cpu_map(uint64_t vaddr, uint64_t size, int prot);
+// Unmaps a page-aligned range (unmapped pages in it are fine). Returns 0 on success.
+int kyty_cpu_unmap(uint64_t vaddr, uint64_t size);
+// Changes the protection of mapped pages. Returns 0 on success.
+int kyty_cpu_protect(uint64_t vaddr, uint64_t size, int prot);
 
 int kyty_cpu_write(uint64_t vaddr, const void* src, uint64_t size);
 int kyty_cpu_read(uint64_t vaddr, void* dst, uint64_t size);
@@ -86,6 +91,8 @@ uint32_t kyty_jit_translate(uint64_t addr, uint32_t size, uint32_t write);
 int      kyty_jit_compile(uint64_t ip);
 // Limits translated blocks to n instructions (1..64); for narrowing down translator bugs.
 void     kyty_jit_set_max_block(uint32_t n);
+// Disassembles the instruction at `vaddr` (Blink's disassembler) into `out`. Returns 0 on success.
+int      kyty_cpu_disasm(uint64_t vaddr, char* out, uint32_t size);
 int      kyty_cpu_fault_code(void);
 uint64_t kyty_cpu_fault_addr(void);
 

@@ -377,12 +377,14 @@ static void ComissKernel(const u8 rxr[8], const u8 reg[8], struct Machine *m) {
     m->flags = SetFlag(m->flags, FLAGS_PF, false);
     m->flags = SetFlag(m->flags, FLAGS_SF, false);
     m->flags = SetFlag(m->flags, FLAGS_OF, false);
+    m->flags = SetFlag(m->flags, FLAGS_AF, false);
   } else {
     m->flags = SetFlag(m->flags, FLAGS_ZF, true);
     m->flags = SetFlag(m->flags, FLAGS_CF, true);
     m->flags = SetFlag(m->flags, FLAGS_PF, true);
     m->flags = SetFlag(m->flags, FLAGS_SF, false);
     m->flags = SetFlag(m->flags, FLAGS_OF, false);
+    m->flags = SetFlag(m->flags, FLAGS_AF, false);
     m->mxcsr |= kMxcsrIe;
     if (!(m->mxcsr & kMxcsrIm)) {
       HaltMachine(m, kMachineSimdException);
@@ -436,6 +438,7 @@ void OpComissVsWs(P) {
   m->flags = SetFlag(m->flags, FLAGS_CF, cf);
   m->flags = SetFlag(m->flags, FLAGS_SF, false);
   m->flags = SetFlag(m->flags, FLAGS_OF, false);
+  m->flags = SetFlag(m->flags, FLAGS_AF, false);  // (u)comis clears AF too
   if (!isucomiss) {
     m->mxcsr &= ~kMxcsrIe;
     if (ie) {

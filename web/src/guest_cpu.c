@@ -10,6 +10,8 @@
 #include "guest_cpu.h"
 
 #include "blink/bus.h"
+#include "blink/dis.h"
+#include "blink/high.h"
 #include "blink/endian.h"
 #include "blink/flag.h"
 #include "blink/log.h"
@@ -19,8 +21,10 @@
 #include "blink/x86.h"
 
 #include <stddef.h>
+#include <stdio.h>
 
 #include <setjmp.h>
+#include <sys/mman.h>
 #include <string.h>
 
 // Statuses passed through m->onhalt.
@@ -144,19 +148,29 @@ uint32_t kyty_jit_translate(uint64_t addr, uint32_t size, uint32_t write) {
 	return (uint32_t)(uintptr_t)host;
 }
 
+static int HostProt(int prot) {
+	return ((prot & KYTY_CPU_PROT_READ) ? PROT_READ : 0) |
+	       ((prot & KYTY_CPU_PROT_WRITE) ? PROT_WRITE : 0) |
+	       ((prot & KYTY_CPU_PROT_EXEC) ? PROT_EXEC : 0);
+}
+
 int kyty_cpu_map(uint64_t vaddr, uint64_t size, int prot) {
 	JitFlush();
-	uint64_t key = PAGE_U;
-	if ((prot & KYTY_CPU_PROT_WRITE) != 0) {
-		key |= PAGE_RW;
-	}
-	if ((prot & KYTY_CPU_PROT_EXEC) == 0) {
-		key |= PAGE_XD;
-	}
-	return ReserveVirtual(g_cpu->system, (i64)vaddr, (i64)size, key, -1, 0, false, false) ==
-	               (i64)vaddr
+	return ReserveVirtual(g_cpu->system, (i64)vaddr, (i64)size, SetProtection(HostProt(prot)), -1,
+	                      0, false, false) == (i64)vaddr
 	           ? 0
 	           : -1;
+}
+
+int kyty_cpu_unmap(uint64_t vaddr, uint64_t size) {
+	JitFlush();
+	return FreeVirtual(g_cpu->system, (i64)vaddr, (i64)size) == 0 ? 0 : -1;
+}
+
+int kyty_cpu_protect(uint64_t vaddr, uint64_t size, int prot) {
+	JitFlush();
+	return ProtectVirtual(g_cpu->system, (i64)vaddr, (i64)size, HostProt(prot), false) == 0 ? 0
+	                                                                                        : -1;
 }
 
 int kyty_cpu_write(uint64_t vaddr, const void* src, uint64_t size) {
@@ -330,6 +344,31 @@ int kyty_cpu_run(uint64_t max_instructions, uint64_t* executed) {
 
 uint32_t kyty_cpu_hle_index(void) {
 	return g_hle_index;
+}
+
+int kyty_cpu_disasm(uint64_t vaddr, char* out, uint32_t size) {
+	struct Dis d;
+	int        rc = -1;
+	memset(&d, 0, sizeof(d));
+	d.noraw          = true;
+	d.notab          = true;
+	g_high.enabled   = false; // no terminal colours
+	if (Dis(&d, g_cpu, (i64)vaddr, (i64)vaddr, 1) != -1 && d.ops.i > 0) {
+		// The line starts with the address column ("  00401174    bound ..."): drop it.
+		const char* line = DisGetLine(&d, g_cpu, d.ops.i - 1);
+		const char* p    = line;
+		while (*p == ' ') p++;
+		const char* hex = p;
+		while ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') || (*p >= 'A' && *p <= 'F')) p++;
+		if (p > hex && *p == ' ') {
+			while (*p == ' ') p++;
+			line = p;
+		}
+		snprintf(out, size, "%s", line);
+		rc = 0;
+	}
+	DisFree(&d);
+	return rc;
 }
 
 int kyty_cpu_fault_code(void) {

@@ -52,6 +52,7 @@
 	Run your own: <input type="file" id="elf-file">
 </p>
 <pre id="log"></pre>
+<p><button id="copy-log">Copy log</button> <span id="copy-status" class="note"></span></p>
 
 <section id="game">
 	<h2>Your game files</h2>
@@ -304,7 +305,7 @@ function tickGuest(gen) {
 			// instead of spinning.
 			if (status === STATUS.BUDGET_USED && kyty.guestInstructions() === before) break;
 			if (status === STATUS.FAULT) {
-				log(`\nGuest crashed: ${kyty.faultInfo()}\n`);
+				reportCrash();
 				running = false;
 				return;
 			}
@@ -407,6 +408,54 @@ function skipMissingImport(i) {
 	log(`Skipped ${d.name} from ${d.library} (returned 0)${d.known ? '' : '; KytyPS5 does not implement it either'}\n`);
 	if (missing.size === 300) log('More missing functions are counted below but not listed.\n');
 }
+
+// Where and why the guest crashed: the instruction, registers, likely return addresses and the
+// last system calls. "Copy log" puts it on the clipboard for a bug report.
+function reportCrash() {
+	let r = null;
+	try { r = kyty.crashReport(); } catch { /* older build */ }
+	if (!r) {
+		log(`\nGuest crashed: ${kyty.faultInfo()}\n`);
+		return;
+	}
+	const lines = [`Guest crashed: ${r.signalName} (signal ${r.signal}) at ${r.rip}${r.where ? ` (${r.where})` : ''}, ${r.thread}`];
+	if (r.signal !== 4) lines.push(`Fault address: ${r.faultAddress}`);
+	lines.push(`Instruction bytes: ${r.bytes || 'unreadable'}${r.disasm ? `\nDisassembly: ${r.disasm}` : ''}`);
+	lines.push(`Registers: ${r.registers.slice(0, 9).join(' ')}`, `           ${r.registers.slice(9).join(' ')}`);
+	lines.push(`           ${r.xmm.join(' ')}`);
+	if (r.stack.length) lines.push('Likely return addresses on the stack:', ...r.stack.map((x) => `  ${x}`));
+	if (r.calls.length) {
+		lines.push('Last system calls, oldest first:');
+		for (const c of r.calls) {
+			const d = describeImport(c.import);
+			const result = c.pending ? 'waiting for a file read' : c.result;
+			lines.push(`  ${d.name}(${c.args.join(', ')}) = ${result}${c.handled ? '' : ' (skipped)'}`);
+		}
+	}
+	if (missing.size) {
+		lines.push(`Skipped functions so far (${missing.size}): ${[...missing.keys()].map((i) => describeImport(i).name).join(', ')}`);
+	}
+	log(`\n${lines.join('\n')}\n`);
+}
+
+$('copy-log').addEventListener('click', async () => {
+	const text = $('log').textContent;
+	let ok = false;
+	try {
+		await navigator.clipboard.writeText(text);
+		ok = true;
+	} catch {
+		const t = document.createElement('textarea');
+		t.value = text;
+		t.style.position = 'fixed';
+		t.style.opacity = '0';
+		document.body.append(t);
+		t.select();
+		try { ok = document.execCommand('copy'); } catch { ok = false; }
+		t.remove();
+	}
+	$('copy-status').textContent = ok ? `Copied ${text.length} characters.` : 'Copying was blocked here: select the log text and copy it.';
+});
 
 function reportImportCall(i) {
 	const d = describeImport(i);

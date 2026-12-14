@@ -1,0 +1,300 @@
+vaddps ymm: 15d5a99866dbd3bb
+vsubps ymm: dbfc51d4b2d9b0c7
+vmulps ymm: 832f1149d0b28455
+vdivps ymm: 7567251a2b2f163d
+vmaxps ymm: 97f1f0de2008cc5f
+vminps ymm: 1ea026353998912b
+vandps ymm: 554e178af8ceef61
+vandnps ymm: 06934f049032bb95
+vorps ymm: d5d04ad5732f892f
+vxorps ymm: 31e244495182837d
+vhaddps ymm: 0d090a1de420c07f
+vhsubps ymm: aeff5ea214e66611
+vaddsubps ymm: 7fc2751fb6e3b4ab
+vaddpd ymm: f225354de98d459c
+vsubpd ymm: bc6a7cd0edb27436
+vmulpd ymm: 8a7a0f10b359f071
+vdivpd ymm: 4d7b407df6a739a7
+vmaxpd ymm: 8d0260a2a3d22a3b
+vminpd ymm: 7f18ec2d734b5c60
+vhaddpd ymm: 75f68976c35ee4b4
+vaddsubpd ymm: 1906a716ea5feb17
+vunpcklps ymm: b0b954c6c9f37a9c
+vunpckhps ymm: 10f2628bf51e24b9
+vunpcklpd ymm: 7f5f0f72973082ad
+vunpckhpd ymm: 6aeadd11ededeb45
+vpaddb ymm: d051617bae59376e
+vpaddw ymm: e57c9d689dabf807
+vpaddd ymm: 6c34cd3335941b79
+vpaddq ymm: 85e3efc079dad9fb
+vpaddsb ymm: 5b5721deba62a6e0
+vpaddsw ymm: 42e925b0667e95e1
+vpaddusb ymm: 494d0ee6af566ad5
+vpaddusw ymm: 89dfff3fd8190449
+vpsubb ymm: 83e5256bea30b12e
+vpsubw ymm: 9a18575bdeca4aeb
+vpsubd ymm: 53d1fe94587b2796
+vpsubq ymm: 8f00a6ca363ad07b
+vpsubsb ymm: 2e6c134c0afc000e
+vpsubsw ymm: c0b3ee4bbb7625b8
+vpsubusb ymm: 71aa56844c51c218
+vpsubusw ymm: 657c539bbd8d67c9
+vpmullw ymm: fb29e5de81bb3c62
+vpmulld ymm: 10a40b99432cb45b
+vpmulhw ymm: 2f15ed89c1b68ca3
+vpmulhuw ymm: 3de261d61933e5ff
+vpmuludq ymm: 65ae84cbc7584a79
+vpmuldq ymm: 49c09d4dd475f7ee
+vpmaddwd ymm: 50b55e69930e2209
+vpmaddubsw ymm: b95fea5f71b08974
+vpmulhrsw ymm: 6d3ac25fd1919f2b
+vpand ymm: 2836301ac53f1cab
+vpandn ymm: a4df1d1385e1e58e
+vpor ymm: 33f904df59b03a8c
+vpxor ymm: bf0d75d4576ea3f9
+vpcmpeqb ymm: 1446880708260c9a
+vpcmpeqw ymm: 85880e4d5c8a9ed1
+vpcmpeqd ymm: 20ea4579c427f925
+vpcmpeqq ymm: 20ea4579c427f925
+vpcmpgtb ymm: eed36b4169b6b297
+vpcmpgtw ymm: 9ed076de4d947595
+vpcmpgtd ymm: 16cc5b5bebfd732d
+vpcmpgtq ymm: c2ae1e73376ec59d
+vpminsb ymm: eef6ce3afac911f2
+vpminsw ymm: f3a50ed2a31a4808
+vpminsd ymm: bf3f7cc38a10b118
+vpminub ymm: db38933c3af70919
+vpminuw ymm: 1e0fbdd782ab4075
+vpminud ymm: 2d564891939f8fb5
+vpmaxsb ymm: 83ae57b1c6159618
+vpmaxsw ymm: 1fd63e9400da3a5f
+vpmaxsd ymm: f733f396e8b3fe28
+vpmaxub ymm: 7ceb725be9ca88c4
+vpmaxuw ymm: 35d91413b8203d22
+vpmaxud ymm: 9e9c2bdfb42f864e
+vpsignb ymm: baab6f71e6e8b304
+vpsignw ymm: f6d7907cee2ff27b
+vpsignd ymm: f32849ea3478a560
+vpavgb ymm: 25cb5e524d282d29
+vpavgw ymm: c830b8292a085771
+vpsadbw ymm: 62d29cc3f13e9427
+vpshufb ymm: ad6d89e883df6791
+vpunpcklbw ymm: 18ff70b2c0674ddc
+vpunpcklwd ymm: 8c848c302ead8052
+vpunpckldq ymm: df50926af7075e62
+vpunpcklqdq ymm: 45e559d67c9a6f30
+vpunpckhbw ymm: 023eb0b72df867a7
+vpunpckhwd ymm: 1cf69de01fc70bb3
+vpunpckhdq ymm: 64ca462b75c99f74
+vpunpckhqdq ymm: 3bb728bbda6904a9
+vpacksswb ymm: 3f7f3b095e2efd2f
+vpackssdw ymm: dea82a72bccb5fdf
+vpackuswb ymm: 9a483e59329d66d9
+vpackusdw ymm: 3316f3515e5e054f
+vpsllvd ymm: 20ea4579c427f925
+vpsllvq ymm: 20ea4579c427f925
+vpsrlvd ymm: 20ea4579c427f925
+vpsrlvq ymm: 20ea4579c427f925
+vpsravd ymm: a4981c34a89087f5
+vpermd ymm: a1264d58b95b9eaa
+vpermps ymm: 8e1b8942172c4ad6
+vphaddw ymm: 4bd073026465974c
+vphaddd ymm: 1e6e947128f7b7ff
+vphaddsw ymm: 7e01bfe25e2c9c3b
+vphsubw ymm: 156de19037866e4f
+vphsubd ymm: 52fa2e42e2785b39
+vphsubsw ymm: 144a182c33a9bb58
+vpermilps ymm: b546768b7f86395b
+vpermilpd ymm: f827b2b5bda87837
+vaddps xmm: f1c62797b5af3b0e
+vmulpd xmm: 191d79640e0f8481
+vpaddd xmm: 1c6bfcbd6fbda426
+vpshufb xmm: 9335e0f2c484ee00
+vpmulld xmm: 2d77385997fbf71e
+vpmaddubsw xmm: 0835c4031f6f41db
+vpsllvd xmm: 20ea4579c427f925
+vpackusdw xmm: 6da2b8070ef9dccb
+vpunpckhbw xmm: cd70154f35c029c6
+vpermilps xmm: 419ad1b980fe2cee
+vaddss: 2a9656f6193b12ce
+vsubss: 8f8de0a69fa50179
+vmulss: 6db29c51b6b7ecce
+vdivss: 49a1b2c76dca5452
+vmaxss: 596f3192b51faa39
+vminss: 28ef030a7e889b49
+vsqrtss: a1e574c538253975
+vaddsd: 6177a1a77044eff0
+vmulsd: 900580fad94f77bd
+vdivsd: e3ccc6dd272c92ac
+vmaxsd: 722ba54a085cc22c
+vminsd: 28ebfbe8270c31dd
+vsqrtsd: 40c46bf428adecd0
+vsqrtps ymm: 1ea3ebf41a593b30
+vsqrtpd ymm: ce0add5fab6f1e6f
+vcvtdq2ps ymm: f8fd798d1dfaf4f6
+vcvtps2dq ymm: 56eefcf4f5761491
+vcvttps2dq ymm: 236bc248574cd2b5
+vpabsb ymm: a5fdbba8f2c7bdd3
+vpabsw ymm: 43d952cdf1fa8cfb
+vpabsd ymm: 3a352d3f96501d66
+vmovshdup ymm: e2143af187b77d9d
+vmovsldup ymm: e0082a7a798f894d
+vmovddup ymm: b4a522892ca3b94d
+vpmovsxbw: 1127999317498fb3
+vpmovsxbd: bad4440c17c47529
+vpmovsxbq: c1c31f884e800816
+vpmovsxwd: d96f3a7e3451c476
+vpmovsxwq: 28bc98cc221cf147
+vpmovsxdq: 73476d88c4284a13
+vpmovzxbw: 89fd4d218ccf2304
+vpmovzxbd: 6efa316dbc16393d
+vpmovzxbq: 2fbf1f6a0a27bf97
+vpmovzxwd: 97899d296a584034
+vpmovzxwq: a1f72303d4ee0a1a
+vpmovzxdq: 599cfb60844bfa24
+vcvtps2pd: 4edfc7a8deeb65fb
+vcvtdq2pd: 2de1d876321568d5
+vpbroadcastb: 2c5847cb4491b4a5
+vpbroadcastw: 3211b06262a32aa5
+vpbroadcastd: 020ca1930ac85065
+vpbroadcastq: 768d9aba06fd5d8d
+vbroadcastss: d023a91dd2418ce5
+vbroadcastsd: aa4aa3b0130b721d
+vcvtpd2ps ymm: dafbc74a0a6befa5
+vcvtpd2dq ymm: 773554fa2a09d8e1
+vcvttpd2dq ymm: 009ee9a9cdcd4af0
+vshufps ymm $0x1b: c275d7171a8a77f0
+vshufpd ymm $0x5: efbebeaa4b48a768
+vblendps ymm $0xa5: 64993017a90d2512
+vblendpd ymm $0x6: 29851c885b316be7
+vpblendd ymm $0x5a: a8b74f3281d04a33
+vpblendw ymm $0x96: c57a27b478fac876
+vpalignr ymm $5: 12c5a845c19ed8e3
+vpalignr ymm $20: 7891244d1a452559
+vmpsadbw ymm $0x2d: 11e34e3055414116
+vperm2f128 ymm $0x21: abb822cd73f4ad05
+vperm2i128 ymm $0x30: 96a8cf3be1e1c806
+vperm2i128 ymm $0x8a: 20ea4579c427f925
+vdpps ymm $0xf1: 641c48c5d6e7d8fc
+vdpps ymm $0x7c: fb7fd4f69d6c5279
+vcmpps ymm $0: 20ea4579c427f925
+vcmpps ymm $1: 18a21e84b255c6f9
+vcmpps ymm $3: c32a3972d4757fb9
+vcmpps ymm $4: b1de9da30108f325
+vcmpps ymm $0xd: fd089a39b36f561d
+vcmpps ymm $0x1e: cac57582c890ab4d
+vcmppd ymm $2: 6d4d8730fc16b0b5
+vcmppd ymm $0x11: db9433b5dc4381cd
+vinsertf128 ymm $1: 8aae743dea3e0105
+vinserti128 ymm $0: ad1a00c64fc98f65
+vpshufd ymm $0x1b: 350976f624df040b
+vpshufhw ymm $0x93: c69481aa13d4a7f8
+vpshuflw ymm $0x39: 7ba6212c3fd9adf2
+vpermq ymm $0x1b: 788e79d5d070113c
+vpermq ymm $0xd8: e6732c3a50b11e01
+vpermpd ymm $0x4e: 7dc94cccdb854339
+vpermilps ymm $0x1b: fa3ddd2cfbf20178
+vpermilpd ymm $0x9: d7119d2c87ec7d1f
+vroundps ymm $0: 992f07bf491555a1
+vroundps ymm $1: d13e5a0d1a62bdec
+vroundps ymm $2: a772ef6b19b8b8c8
+vroundps ymm $3: c4c407ef076f0323
+vroundps ymm $4: 274a54cf9c191c33
+vroundpd ymm $1: 1a627b4c86907659
+vpslld ymm $3: 29bd7cdb863e5f56
+vpslld ymm $33: 20ea4579c427f925
+vpsrlw ymm $5: 6d2792f681fe4f36
+vpsraw ymm $17: acd8feff3af90425
+vpsrad ymm $7: 8187544eec1040c7
+vpsllq ymm $13: f892cf21426b0b98
+vpsrlq ymm $63: 446a4b259ca7d4c4
+vpslldq ymm $3: 77912e15059ea1d0
+vpsrldq ymm $9: ab41c71953947b35
+vpsrldq ymm $17: 20ea4579c427f925
+vroundss $1: 40ed3b0985d74470
+vroundsd $2: a8c39b5750354bac
+vinsertps $0x1c: b438f00348c7d89a
+vinsertps $0xd5: a50e6189b127a898
+vextractf128: 2072b70a8c3d5988
+vextracti128: db69da2f1dc18ae8
+vpsllw ymm by xmm: 51ca3014f50ce888
+vpslld ymm by xmm: 7386c478e433cb4c
+vpsllq ymm by xmm: 32fa4ccff561e524
+vpsrlw ymm by xmm: e8b4c869f96c75b0
+vpsrld ymm by xmm: f389bb3322d05454
+vpsrlq ymm by xmm: a1eef8f3e5b3fa30
+vpsraw ymm by xmm: c50d0397b21e4c0e
+vpsrad ymm by xmm: 8e8d9a2ddba1872e
+vblendvps ymm: e326218e40907352
+vblendvpd ymm: f518b1e195822012
+vpblendvb ymm: 71ecbbd161dfd908
+vfmadd132ps ymm: 2005cf07d0590975
+vfmadd213ps ymm: 6ef77abe4b02eaf7
+vfmadd231ps ymm: ce28cc8a7cbda5f3
+vfmsub132ps ymm: b57655f40c7aa1e6
+vfmsub213ps ymm: deac9e77d4d2ee92
+vfmsub231ps ymm: 0a96e4b3d3975cd1
+vfnmadd132ps ymm: 147a6411d25d6a3b
+vfnmadd213ps ymm: 561c459b582c7d7d
+vfnmadd231ps ymm: b295b45de55241e6
+vfnmsub132ps ymm: f9a3c7f41d4c8fda
+vfnmsub213ps ymm: 894eb649cd19a640
+vfnmsub231ps ymm: 8d710cc2a0684276
+vfmaddsub213ps ymm: f8d21d253d5bc5fa
+vfmsubadd231ps ymm: e1b7683aee550673
+vfmadd213pd ymm: c996489521d61c51
+vfmsub231pd ymm: ffc7d8a5c4a1fe46
+vfnmadd132pd ymm: d13bfaa8937505a5
+vfmaddsub132pd ymm: 5099209162735e11
+vfmsubadd213pd ymm: 6fa403fcec88da1d
+vfmadd132ss: 17af46d1b91bfa07
+vfmadd213ss: bbd9e637439b168b
+vfmadd231ss: 1806b30ded08b9d1
+vfmsub213ss: 2d318d192b348737
+vfnmadd231ss: c34e0ea8655e06bb
+vfnmsub132ss: 5dd123a540c5c06c
+vfmadd231sd: c9ed647332764c08
+vfnmadd213sd: 58acdb62af619c22
+vcvtss2si: cb72596013aef9dd
+vcvttsd2si: 3ee930faa0f3cb46
+vcvtsi2ss: 617fe15a8effa5d3
+vcvtsi2sd: 51ea51be12ee282c
+vcvtss2sd: 9ad860bc5c314d69
+vcvtsd2ss: 47cd9bec61f2f3eb
+vmovmskps ymm: 2986b35a6b7dd349
+vmovmskpd ymm: 02900cab6c12d9c3
+vpmovmskb ymm: c75c9cf1d4979cb0
+vptest ymm: 3823f0fb8cb653c8
+vtestps ymm: 43e879f01ea43fcf
+vucomiss: c412c52f1b2e8cfa
+vcomisd: 60e798957c0f3744
+vpextrb: 49be2881c6d9dac0
+vpextrw: b251d86ede821e40
+vpextrq: 0ea8982b5d5e4737
+vpinsrb: bad4f3632e8fb0a0
+vpinsrq: 9f5e0a7189fe7ef1
+vextractps: b848a02a730e33cd
+vmovhlps: 66f3314e791761e8
+vmovlhps: 0f3069198f92e8e7
+vphminposuw: 854daa9bf3aab916
+vpcmpistri: 3ec6fb25f75e9025
+vpcmpistrm: 90cab8fabc86e3bf
+vpcmpestri: 2f5d193531365225
+pclmulqdq 0x01: 27d5e7b3e4ec2dce
+vpclmulqdq 0x10: 8fc58a00a8d612d7
+crc32q: 865a77cc8fd3c92b
+crc32b: 35ebd4cbea50d143
+pdep: 8398a0207eef7341
+pext: 98f5b17f584e8d81
+bzhi: d0c349f4a6a17b29
+mulx: 28ca08e331f611d9
+rorx: b185ac6992d7f4ef
+sarx: 5ac2f8aa94efef8c
+shlx: 769c3b93205e5209
+shrx: eb43df1d451423eb
+lzcnt: cf30022ed4445740
+tzcnt: d642a740630ceb0e
+popcnt: cb3fc62022edb66a
+adcx: 6457b75ef18f5dde
+adox: 15e96c4a7575ee5b
+done

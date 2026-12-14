@@ -1,0 +1,28 @@
+movbe load: 3523aaaaaaaaaaaa 7d6b594700000000 311f0dfbe9d7c5b3
+movbe store: 00cdef000089abcd ef00000000012345 6789abcdef000000
+andn: 45adfd24201eb674
+blsr: d85024d7690e7c0d
+blsmsk: 859f88e88cfd3fec
+blsi: d185f90604c709ec
+bextr: abe329eb091efda2
+vcvtph2ps ymm, m128 (every half): 5d79f1b086f30345
+vcvtph2ps xmm, xmm: 59539aa10bf4fccd
+vcvtps2ph rounding 0 (nearest): 74c2603d7136b17a
+vcvtps2ph rounding 1 (down): 00485075eb26c9b1
+vcvtps2ph rounding 2 (up): 8280b6974deda282
+vcvtps2ph rounding 3 (toward zero): e8f62e0d0e6d535b
+vcvtps2ph rounding from mxcsr (up): 8280b6974deda282
+vcvtps2ph rounding from mxcsr (toward zero): e8f62e0d0e6d535b
+vcvtps2ph edges, rounding 0: 00000080003c00bc 007c00fc007e007e ffffff7fff7bff7b 007c007c007c007c 0004000401000000 0100000000000080 0020002002200120 00fc00fc02000100
+vcvtps2ph edges, rounding 1: 00000080003c00bc 007c00fc007e007e ffffff7fff7bff7b ff7bff7bff7bff7b 0004ff0301000000 0000000000000180 0020002001200120 00fc00fc02000000
+vcvtps2ph edges, rounding 2: 00000080003c00bc 007c00fc007e007e ffffff7fff7b007c 007c007c007c007c 0004000401000100 0100010001000080 0120012002200220 fffbfffb02000100
+vcvtps2ph edges, rounding 3: 00000080003c00bc 007c00fc007e007e ffffff7fff7bff7b ff7bff7bff7bff7b 0004ff0301000000 0000000000000080 0020002001200120 fffbfffb02000000
+vcvtps2ph xmm, xmm: 00000080003c00bc 0000000000000000 0000000000000000 0000000000000000
+aes: 4268eb39e3847fc5
+aesenc fips-197 round 1: 89d810e8855ace68 2d1843d8cb128fe4
+sha: bf66758d44d88574
+extrq insertq (immediate): 2f584d0e30ffa8dd
+extrq insertq (register): 02cb765a9be908c3
+xsavec xrstor: registers restored, xcomp_bv 8000000000000007
+clzero monitorx mwaitx: ok
+done

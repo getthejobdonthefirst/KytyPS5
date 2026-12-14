@@ -30,6 +30,8 @@ constexpr uint64_t kErrNoent = 0x80020002u;
 constexpr uint64_t kErrBadf  = 0x80020009u;
 constexpr uint64_t kErrNomem = 0x8002000Cu;
 constexpr uint64_t kErrInval = 0x80020016u;
+constexpr uint64_t kErrAcces = 0x8002000Du;
+constexpr uint64_t kErrFault = 0x8002000Eu;
 
 // Guest pages owned by the handlers.
 constexpr uint64_t kObjects     = 0x0000000010400000ull; // errno, thread and mutex objects (RW)
@@ -48,7 +50,6 @@ constexpr uint64_t kPage16k          = 0x4000;
 Context  g_ctx;
 uint64_t g_calls       = 0;
 uint64_t g_next_object = 0;
-uint64_t g_next_map    = 0;
 uint64_t g_next_phys   = 0;
 double   g_start_ms    = 0;
 
@@ -270,6 +271,8 @@ double NowMs() {
 	return emscripten_get_now();
 }
 
+void RecordStack(uint64_t start, uint64_t size); // with the memory functions below
+
 Thread& Cur() {
 	return g_threads[g_cur];
 }
@@ -487,6 +490,7 @@ Action PthreadCreateImpl(uint64_t out, uint64_t attr, uint64_t entry, uint64_t a
 	const uint64_t stack_base = g_next_stack;
 	g_next_stack += stack + 0x10000; // guard gap
 	kyty_cpu_map(stack_base, stack, KYTY_CPU_PROT_READ | KYTY_CPU_PROT_WRITE);
+	RecordStack(stack_base, stack);
 	uint64_t tcb = 0;
 	t.tls_block  = NewTls(&tcb);
 
@@ -764,6 +768,153 @@ Action LoadStartModule(const uint64_t* a, uint64_t* r) {
 	kyty_cpu_set_reg(8, init);
 	kyty_cpu_set_ip(kCallInitReturnHandle);
 	return Action::Jumped;
+}
+
+// sceKernelGetModuleInfoForUnwind(addr, flags, info): the module's name, eh_frame_hdr, eh_frame
+// and loaded range, which libc's unwinder needs to throw C++ exceptions (KernelGetModuleInfoForUnwind
+// in src/libs/libKernel.cpp).
+// Reads a pointer in one of the encodings eh_frame_hdr uses (DecodeEhFramePointer).
+bool ReadEhPointer(uint64_t at, uint8_t enc, uint64_t* out) {
+	uint64_t v = 0;
+	switch (enc & 0x0f) {
+		case 0x00:
+		case 0x04:
+		case 0x0c: v = Read64(at); break;
+		case 0x03: v = Read32(at); break;
+		case 0x0b: v = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(Read32(at)))); break;
+		default: return false;
+	}
+	switch (enc & 0x70) {
+		case 0x00: break;
+		case 0x10: v += at; break; // pc-relative
+		default: return false;
+	}
+	*out = v;
+	return true;
+}
+Action GetModuleInfoForUnwind(const uint64_t* a, uint64_t* r) {
+	const uint64_t info = a[2];
+	if (a[1] >= 3) {
+		*r = kErrInval;
+		return Action::Return;
+	}
+	if (info == 0) {
+		*r = kErrFault;
+		return Action::Return;
+	}
+	if (Read64(info) < 304) {
+		*r = kErrInval;
+		return Action::Return;
+	}
+	uint8_t    out[304] = {};
+	uint64_t*  q        = reinterpret_cast<uint64_t*>(out + 264); // eh_frame_hdr, eh_frame, size, seg0
+	const auto set_name = [&](const std::string& n) { std::memcpy(out + 8, n.c_str(), std::min<size_t>(n.size(), 255)); };
+	const uint64_t size = 304;
+	std::memcpy(out, &size, 8);
+	ModuleView m;
+	if (g_ctx.find_module == nullptr || !g_ctx.find_module(a[0], 0, &m)) {
+		if (a[0] >= 0x800000000ull) {
+			*r = kErrSrch;
+			return Action::Return;
+		}
+		// Below the modules (trap stubs and trampolines): a boundary with no unwind tables, as
+		// KytyPS5 reports for host return addresses.
+		set_name("KytyHostBoundary");
+		q[3] = a[0] & ~0xfffffull;
+		q[4] = 0x100000;
+	} else {
+		set_name(m.name);
+		q[0] = m.eh_frame_hdr;
+		if (m.eh_frame_hdr != 0 && m.eh_frame_hdr_size >= 8) {
+			uint8_t head[4] = {};
+			kyty_cpu_read(m.eh_frame_hdr, head, 4);
+			uint64_t eh_frame = 0;
+			if (head[0] == 1 && ReadEhPointer(m.eh_frame_hdr + 4, head[1], &eh_frame)) {
+				q[1] = eh_frame;
+				// eh_frame runs to the end of its segment (no section headers in a SELF).
+				for (const auto& seg: m.segments) {
+					if (eh_frame >= seg.addr && eh_frame < seg.addr + seg.size) {
+						q[2] = eh_frame < m.eh_frame_hdr && m.eh_frame_hdr < seg.addr + seg.size
+						           ? m.eh_frame_hdr - eh_frame
+						           : seg.addr + seg.size - eh_frame;
+					}
+				}
+			}
+		}
+		q[3] = m.start;
+		q[4] = m.end - m.start;
+	}
+	*r = kyty_cpu_write(info, out, sizeof(out)) == 0 ? kOk : kErrFault;
+	return Action::Return;
+}
+
+// sceKernelGetModuleInfoFromAddr(addr, n, ModuleInfo*): the handle of the module holding addr,
+// at offset 264 (KernelGetModuleInfoFromAddr).
+Action GetModuleInfoFromAddr(const uint64_t* a, uint64_t* r) {
+	ModuleView m;
+	const bool found = g_ctx.find_module != nullptr && g_ctx.find_module(a[0], 0, &m);
+	if (a[2] != 0) {
+		Write32(a[2] + 264, found ? static_cast<uint32_t>(m.handle) : 0);
+	}
+	*r = found ? kOk : static_cast<uint64_t>(-1);
+	return Action::Return;
+}
+
+// sceKernelGetModuleInfo(handle, SceKernelModuleInfo*): size 0x160, name[256], 4 segments of
+// {addr, u32 size, s32 prot}, segment count, fingerprint[20].
+Action GetModuleInfo(const uint64_t* a, uint64_t* r) {
+	ModuleView m;
+	if (a[1] == 0) {
+		*r = kErrFault;
+		return Action::Return;
+	}
+	if (g_ctx.find_module == nullptr || !g_ctx.find_module(0, static_cast<uint32_t>(a[0]), &m)) {
+		*r = kErrSrch;
+		return Action::Return;
+	}
+	uint8_t out[0x160] = {};
+	const uint64_t size = sizeof(out);
+	std::memcpy(out, &size, 8);
+	std::memcpy(out + 8, m.name.c_str(), std::min<size_t>(m.name.size(), 255));
+	uint32_t n = 0;
+	for (const auto& seg: m.segments) {
+		if (n == 4) break;
+		const uint64_t addr = seg.addr & ~0x3fffull;
+		const uint32_t len  = static_cast<uint32_t>(Align(seg.addr + seg.size, kPage16k) - addr);
+		const int32_t  prot = seg.prot;
+		std::memcpy(out + 264 + n * 16, &addr, 8);
+		std::memcpy(out + 264 + n * 16 + 8, &len, 4);
+		std::memcpy(out + 264 + n * 16 + 12, &prot, 4);
+		n++;
+	}
+	std::memcpy(out + 328, &n, 4);
+	*r = kyty_cpu_write(a[1], out, sizeof(out)) == 0 ? kOk : kErrFault;
+	return Action::Return;
+}
+
+// sceKernelGetModuleList(int* handles, size_t max, size_t* count)
+Action GetModuleList(const uint64_t* a, uint64_t* r) {
+	const uint64_t n = g_ctx.module_count != nullptr ? g_ctx.module_count() : 0;
+	if (a[0] == 0 || a[2] == 0) {
+		*r = kErrFault;
+		return Action::Return;
+	}
+	for (uint64_t i = 0; i < n && i < a[1]; i++) {
+		Write32(a[0] + i * 4, static_cast<uint32_t>(i + 1));
+	}
+	Write64(a[2], std::min(n, a[1]));
+	*r = n > a[1] ? kErrNomem : kOk;
+	return Action::Return;
+}
+
+// sceKernelDlsym(handle, symbol, void** addr) (KernelDlsym)
+Action Dlsym(const uint64_t* a, uint64_t* r) {
+	const uint64_t addr = g_ctx.dlsym != nullptr ? g_ctx.dlsym(static_cast<uint32_t>(a[0]), ReadString(a[1])) : 0;
+	if (a[2] != 0) {
+		Write64(a[2], addr);
+	}
+	*r = addr != 0 ? kOk : kErrSrch;
+	return Action::Return;
 }
 
 // --- Event queues (src/kernel/eventQueue.cpp) ---
@@ -1709,64 +1860,651 @@ Action AgcDriverGetEqEventType(const uint64_t* a, uint64_t* r) {
 }
 
 // --- Memory (src/kernel/memory.cpp) ---
+//
+// Every mapping is recorded (start, size, protection, kind, name) so the query functions answer
+// as KytyPS5's VirtualRanges does. Mapped memory is always fresh and zeroed: two mappings of the
+// same direct memory don't share pages. Blink only backs pages that are touched, so large
+// reservations are cheap.
 
+constexpr uint64_t kMapFixed       = 0x10;
+constexpr uint64_t kMapNoOverwrite = 0x80;
+constexpr uint64_t kFlexibleSize   = 448ull << 20; // DEFAULT_FLEXIBLE_MEMORY_SIZE
+constexpr uint64_t kMapEnd         = 0x0000010000000000ull;
+
+enum class VmaKind : uint8_t { Reserved, Flexible, Direct, PoolReserved, Pooled, Stack };
+struct Vma {
+	uint64_t    size   = 0;
+	int         prot   = 0;
+	VmaKind     kind   = VmaKind::Reserved;
+	uint64_t    offset = 0; // direct memory offset of the first byte
+	int         mtype  = 0;
+	std::string name;
+};
+std::map<uint64_t, Vma> g_vmas;          // by start address; never overlapping
+std::map<uint64_t, std::pair<uint64_t, int>> g_direct; // allocated direct memory: start -> (size, type)
+uint64_t g_flexible_used = 0;
+uint64_t g_pool_size     = 0, g_pool_committed = 0;
+
+bool IsPooledKind(VmaKind k) {
+	return k == VmaKind::PoolReserved || k == VmaKind::Pooled;
+}
+
+// Cuts the recorded mappings at `addr`, so a range can be changed without touching its
+// neighbours.
+void VmaSplit(uint64_t addr) {
+	auto it = g_vmas.upper_bound(addr);
+	if (it == g_vmas.begin()) {
+		return;
+	}
+	--it;
+	const uint64_t start = it->first;
+	if (addr <= start || addr >= start + it->second.size) {
+		return;
+	}
+	Vma tail = it->second;
+	tail.size   = start + it->second.size - addr;
+	tail.offset = it->second.offset + (addr - start);
+	it->second.size = addr - start;
+	g_vmas.emplace(addr, tail);
+}
+
+// The recorded mappings in [start, start + size), split at both ends.
+std::vector<std::map<uint64_t, Vma>::iterator> VmaRange(uint64_t start, uint64_t size) {
+	VmaSplit(start);
+	VmaSplit(start + size);
+	std::vector<std::map<uint64_t, Vma>::iterator> out;
+	for (auto it = g_vmas.lower_bound(start); it != g_vmas.end() && it->first < start + size; ++it) {
+		out.push_back(it);
+	}
+	return out;
+}
+
+bool VmaOverlaps(uint64_t start, uint64_t size) {
+	auto it = g_vmas.lower_bound(start);
+	if (it != g_vmas.end() && it->first < start + size) {
+		return true;
+	}
+	if (it != g_vmas.begin()) {
+		--it;
+		return it->first + it->second.size > start;
+	}
+	return false;
+}
+
+void VmaRemove(uint64_t start, uint64_t size) {
+	for (auto it: VmaRange(start, size)) {
+		if (it->second.kind == VmaKind::Flexible) {
+			g_flexible_used -= std::min(g_flexible_used, it->second.size);
+		}
+		if (it->second.kind == VmaKind::Pooled) {
+			g_pool_committed -= std::min(g_pool_committed, it->second.size);
+		}
+		g_vmas.erase(it);
+	}
+}
+
+void VmaAdd(uint64_t start, uint64_t size, Vma v) {
+	VmaRemove(start, size);
+	v.size = size;
+	if (v.kind == VmaKind::Flexible) {
+		g_flexible_used += size;
+	}
+	if (v.kind == VmaKind::Pooled) {
+		g_pool_committed += size;
+	}
+	g_vmas.emplace(start, std::move(v));
+}
+
+// The mapping holding `addr`, or with `next`, the first one after it.
+const std::pair<const uint64_t, Vma>* VmaFind(uint64_t addr, bool next = false) {
+	auto it = g_vmas.upper_bound(addr);
+	if (it != g_vmas.begin()) {
+		auto prev = std::prev(it);
+		if (addr < prev->first + prev->second.size) {
+			return &*prev;
+		}
+	}
+	return next && it != g_vmas.end() ? &*it : nullptr;
+}
+
+// First free, aligned range of `size` bytes at or above `hint` (FindGuestFreeRange).
+uint64_t FindFree(uint64_t hint, uint64_t size, uint64_t alignment) {
+	uint64_t addr = Align(std::max(hint, kMapBase), alignment);
+	while (addr + size <= kMapEnd) {
+		auto it = g_vmas.upper_bound(addr);
+		if (it != g_vmas.begin()) {
+			auto prev = std::prev(it);
+			if (prev->first + prev->second.size > addr) {
+				addr = Align(prev->first + prev->second.size, alignment);
+				continue;
+			}
+		}
+		if (it == g_vmas.end() || it->first >= addr + size) {
+			return addr;
+		}
+		addr = Align(it->first + it->second.size, alignment);
+	}
+	return 0;
+}
+
+// Guest protection bits: CPU read 1, write 2, execute 4, GPU read 0x10, GPU write 0x20. The CPU
+// side always gets read and write (the GPU work happens on the CPU here), execute when asked.
+int CpuProt(int prot) {
+	return KYTY_CPU_PROT_READ | KYTY_CPU_PROT_WRITE | ((prot & 4) != 0 ? KYTY_CPU_PROT_EXEC : 0);
+}
 
 // Maps `len` bytes of fresh zeroed memory and stores the address at `addr_in_out`. With
-// MAP_FIXED (0x10) the address the guest passed in is used.
-uint64_t MapFresh(uint64_t addr_in_out, uint64_t len, uint64_t flags, uint64_t alignment) {
-	if (len == 0 || addr_in_out == 0) {
+// MAP_FIXED the address the guest passed in is used; otherwise it is a hint.
+uint64_t MapMemory(uint64_t addr_in_out, uint64_t len, int prot, uint64_t flags, uint64_t alignment,
+                   VmaKind kind, uint64_t offset, int mtype, const std::string& name) {
+	if (len == 0 || addr_in_out == 0 || (len & (kPage16k - 1)) != 0) {
 		return kErrInval;
 	}
-	len             = Align(len, kPage16k);
-	const uint64_t a = alignment > kPage16k ? alignment : kPage16k;
-	uint64_t       addr = Read64(addr_in_out);
-	if ((flags & 0x10u) == 0 || addr == 0) {
-		addr       = Align(g_next_map, a);
-		g_next_map = addr + len;
+	// Bits 24-31 of the flags can ask for a power-of-two alignment (1 << n, n from 14 to 31).
+	const uint64_t shift = (flags >> 24) & 0xff;
+	if (shift != 0) {
+		if (shift < 14 || shift > 31) {
+			return kErrInval;
+		}
+		alignment = std::max(alignment, uint64_t {1} << shift);
 	}
-	if (kyty_cpu_map(addr, len, KYTY_CPU_PROT_READ | KYTY_CPU_PROT_WRITE | KYTY_CPU_PROT_EXEC) != 0) {
+	const uint64_t a    = alignment > kPage16k ? alignment : kPage16k;
+	uint64_t       addr = Read64(addr_in_out);
+	if ((flags & kMapFixed) != 0) {
+		if (addr == 0 || (addr & (kPage16k - 1)) != 0) {
+			return kErrInval;
+		}
+		if ((flags & kMapNoOverwrite) != 0 && VmaOverlaps(addr, len)) {
+			return kErrNomem;
+		}
+	} else {
+		addr = FindFree(addr, len, a);
+		if (addr == 0) {
+			return kErrNomem;
+		}
+	}
+	if (kind == VmaKind::Flexible && g_flexible_used + len > kFlexibleSize) {
 		return kErrNomem;
 	}
+	if (kyty_cpu_map(addr, len, CpuProt(prot)) != 0) {
+		return kErrNomem;
+	}
+	Vma v;
+	v.prot   = prot;
+	v.kind   = kind;
+	v.offset = offset;
+	v.mtype  = mtype;
+	v.name   = name;
+	VmaAdd(addr, len, std::move(v));
 	return Write64(addr_in_out, addr) ? kOk : kErrInval;
 }
-Action MapFlexible(const uint64_t* a, uint64_t* r) { // (void** addr, len, prot, flags[, name])
-	*r = MapFresh(a[0], a[1], a[3], 0);
+// Thread stacks, so sceKernelIsStack and sceKernelVirtualQuery know them.
+void RecordStack(uint64_t start, uint64_t size) {
+	Vma v;
+	v.kind = VmaKind::Stack;
+	v.prot = 3;
+	v.name = "stack";
+	VmaAdd(start, size, std::move(v));
+}
+
+// Name argument of the Named variants, limited like KERNEL_MAXIMUM_NAME_LENGTH.
+std::string MapName(uint64_t p) {
+	return p != 0 ? ReadString(p, 31) : "anon";
+}
+int DirectType(uint64_t offset) {
+	auto it = g_direct.upper_bound(offset);
+	if (it != g_direct.begin() && offset < std::prev(it)->first + std::prev(it)->second.first) {
+		return std::prev(it)->second.second;
+	}
+	return 0;
+}
+
+Action MapFlexible(const uint64_t* a, uint64_t* r) { // (void** addr, len, prot, flags)
+	*r = MapMemory(a[0], a[1], static_cast<int>(a[2]), a[3], 0, VmaKind::Flexible, 0, 0, "anon");
+	return Action::Return;
+}
+Action MapNamedFlexible(const uint64_t* a, uint64_t* r) { // (void** addr, len, prot, flags, name)
+	*r = MapMemory(a[0], a[1], static_cast<int>(a[2]), a[3], 0, VmaKind::Flexible, 0, 0,
+	               MapName(a[4]));
 	return Action::Return;
 }
 Action MapDirect(const uint64_t* a, uint64_t* r) { // (void** addr, len, prot, flags, start, align)
-	*r = MapFresh(a[0], a[1], a[3], a[5]);
+	*r = MapMemory(a[0], a[1], static_cast<int>(a[2]), a[3], a[5], VmaKind::Direct, a[4],
+	               DirectType(a[4]), "anon");
+	return Action::Return;
+}
+// (void** addr, len, prot, flags, start, align, name): the name is on the stack.
+Action MapNamedDirect(const uint64_t* a, uint64_t* r) {
+	uint64_t name = 0;
+	kyty_cpu_read(kyty_cpu_get_sp() + 8, &name, sizeof(name));
+	*r = MapMemory(a[0], a[1], static_cast<int>(a[2]), a[3], a[5], VmaKind::Direct, a[4],
+	               DirectType(a[4]), MapName(name));
 	return Action::Return;
 }
 Action MapDirect2(const uint64_t* a, uint64_t* r) { // (void** addr, len, type, prot, flags, start, align)
 	uint64_t align = 0;
 	kyty_cpu_read(kyty_cpu_get_sp() + 8, &align, sizeof(align)); // 7th argument is on the stack
-	*r = MapFresh(a[0], a[1], a[4], align);
+	*r = MapMemory(a[0], a[1], static_cast<int>(a[3]), a[4], align, VmaKind::Direct, a[5],
+	               static_cast<int>(a[2]), "anon");
 	return Action::Return;
 }
+
+uint64_t UnmapMemory(uint64_t addr, uint64_t len) {
+	if (len == 0 || (addr & (kPage16k - 1)) != 0) {
+		return kErrInval;
+	}
+	len = Align(len, kPage16k);
+	VmaRemove(addr, len);
+	kyty_cpu_unmap(addr, len);
+	return kOk;
+}
+Action Munmap(const uint64_t* a, uint64_t* r) { // sceKernelMunmap(addr, len)
+	*r = UnmapMemory(a[0], a[1]);
+	return Action::Return;
+}
+Action PosixMunmap(const uint64_t* a, uint64_t* r) {
+	*r = UnmapMemory(a[0], a[1]) == kOk ? 0 : static_cast<uint64_t>(-1);
+	return Action::Return;
+}
+
+uint64_t ProtectMemory(uint64_t addr, uint64_t len, int prot, int mtype = -1) {
+	const uint64_t start = addr & ~(kPage16k - 1);
+	const uint64_t size  = Align(addr + len, kPage16k) - start;
+	for (auto it: VmaRange(start, size)) {
+		if (it->second.kind != VmaKind::Reserved && it->second.kind != VmaKind::PoolReserved) {
+			it->second.prot = prot;
+			if (mtype >= 0) {
+				it->second.mtype = mtype;
+			}
+			kyty_cpu_protect(it->first, it->second.size, CpuProt(prot));
+		}
+	}
+	return kOk;
+}
+Action Mprotect(const uint64_t* a, uint64_t* r) { // (addr, len, prot)
+	*r = ProtectMemory(a[0], a[1], static_cast<int>(a[2]));
+	return Action::Return;
+}
+Action PosixMprotect(const uint64_t* a, uint64_t* r) {
+	ProtectMemory(a[0], a[1], static_cast<int>(a[2]));
+	*r = 0;
+	return Action::Return;
+}
+Action Mtypeprotect(const uint64_t* a, uint64_t* r) { // (addr, len, type, prot)
+	*r = ProtectMemory(a[0], a[1], static_cast<int>(a[3]), static_cast<int>(a[2]));
+	return Action::Return;
+}
+
+// sceKernelReserveVirtualRange(void** addr, len, flags, alignment)
+uint64_t ReserveRange(uint64_t addr_ptr, uint64_t len, uint64_t flags, uint64_t alignment,
+                      VmaKind kind) {
+	if (addr_ptr == 0 || len == 0 || (len & (kPage16k - 1)) != 0) {
+		return kErrInval;
+	}
+	if (alignment != 0 && ((alignment & (alignment - 1)) != 0 || (alignment & (kPage16k - 1)) != 0)) {
+		return kErrInval;
+	}
+	uint64_t addr = Read64(addr_ptr);
+	if ((flags & kMapFixed) != 0) {
+		if (addr == 0 || (addr & (kPage16k - 1)) != 0) {
+			return kErrInval;
+		}
+		if ((flags & kMapNoOverwrite) != 0 && VmaOverlaps(addr, len)) {
+			return kErrNomem;
+		}
+	} else {
+		addr = FindFree(addr, len, alignment != 0 ? alignment : kPage16k);
+		if (addr == 0) {
+			return kErrNomem;
+		}
+	}
+	if (kyty_cpu_map(addr, len, 0) != 0) {
+		return kErrNomem;
+	}
+	Vma v;
+	v.kind = kind;
+	v.name = "anon";
+	VmaAdd(addr, len, std::move(v));
+	return Write64(addr_ptr, addr) ? kOk : kErrInval;
+}
+Action ReserveVirtualRange(const uint64_t* a, uint64_t* r) {
+	*r = ReserveRange(a[0], a[1], a[2], a[3], VmaKind::Reserved);
+	return Action::Return;
+}
+
+Action QueryMemoryProtection(const uint64_t* a, uint64_t* r) { // (addr, void** start, void** end, int* prot)
+	const auto* v = VmaFind(a[0]);
+	if (v == nullptr) {
+		*r = kErrAcces;
+		return Action::Return;
+	}
+	if (a[1] != 0) Write64(a[1], v->first);
+	if (a[2] != 0) Write64(a[2], v->first + v->second.size);
+	if (a[3] != 0) Write32(a[3], static_cast<uint32_t>(v->second.prot));
+	*r = kOk;
+	return Action::Return;
+}
+
+// sceKernelVirtualQuery(addr, flags, VirtualQueryInfo* info, info_size): 72 bytes of start, end,
+// offset, protection, memory type, kind bits and name.
+Action VirtualQuery(const uint64_t* a, uint64_t* r) {
+	if (a[2] == 0 || a[3] != 72 || a[1] > 1) {
+		*r = kErrInval;
+		return Action::Return;
+	}
+	const auto* v = VmaFind(a[0], a[1] == 1);
+	if (v == nullptr) {
+		*r = kErrAcces;
+		return Action::Return;
+	}
+	uint8_t info[72] = {};
+	const Vma& m     = v->second;
+	const uint64_t start = v->first, end = v->first + m.size;
+	const int32_t  prot = m.kind == VmaKind::Reserved || m.kind == VmaKind::PoolReserved ? 0 : m.prot;
+	std::memcpy(info, &start, 8);
+	std::memcpy(info + 8, &end, 8);
+	std::memcpy(info + 16, &m.offset, 8);
+	std::memcpy(info + 24, &prot, 4);
+	std::memcpy(info + 28, &m.mtype, 4);
+	const uint32_t bits = (m.kind == VmaKind::Flexible ? 1u : 0u) | (m.kind == VmaKind::Direct ? 2u : 0u) |
+	                      (m.kind == VmaKind::Stack ? 4u : 0u) | (IsPooledKind(m.kind) ? 8u : 0u) |
+	                      (m.kind == VmaKind::Pooled ? 16u : 0u);
+	std::memcpy(info + 32, &bits, 4);
+	std::memcpy(info + 36, m.name.c_str(), std::min<size_t>(m.name.size(), 31));
+	*r = kyty_cpu_write(a[2], info, sizeof(info)) == 0 ? kOk : kErrFault;
+	return Action::Return;
+}
+
+Action SetVirtualRangeName(const uint64_t* a, uint64_t* r) { // (addr, len, name)
+	const std::string name = ReadString(a[2], 31);
+	for (auto it: VmaRange(a[0], Align(a[1], kPage16k))) {
+		it->second.name = name;
+	}
+	*r = kOk;
+	return Action::Return;
+}
+Action ClearVirtualRangeName(const uint64_t* a, uint64_t* r) { // (addr, len)
+	for (auto it: VmaRange(a[0], Align(a[1], kPage16k))) {
+		it->second.name = "anon";
+	}
+	*r = kOk;
+	return Action::Return;
+}
+
+Action IsStack(const uint64_t* a, uint64_t* r) { // (addr, void** start, void** end)
+	const auto* v = VmaFind(a[0]);
+	const bool stack = v != nullptr && v->second.kind == VmaKind::Stack;
+	if (a[1] != 0) Write64(a[1], stack ? v->first : 0);
+	if (a[2] != 0) Write64(a[2], stack ? v->first + v->second.size : 0);
+	*r = kOk;
+	return Action::Return;
+}
+
+Action AvailableFlexibleMemorySize(const uint64_t* a, uint64_t* r) { // (size_t* size)
+	*r = a[0] != 0 && Write64(a[0], kFlexibleSize - std::min(kFlexibleSize, g_flexible_used)) ? kOk : kErrInval;
+	return Action::Return;
+}
+Action ConfiguredFlexibleMemorySize(const uint64_t* a, uint64_t* r) {
+	*r = a[0] != 0 && Write64(a[0], kFlexibleSize) ? kOk : kErrInval;
+	return Action::Return;
+}
+
 Action GetDirectMemorySize(const uint64_t* /*a*/, uint64_t* r) {
 	*r = kDirectMemorySize;
 	return Action::Return;
 }
-uint64_t AllocatePhysical(uint64_t len, uint64_t alignment, uint64_t out) {
+// Direct memory is handed out from the bottom up; releasing only forgets the block.
+uint64_t AllocatePhysical(uint64_t search_start, uint64_t search_end, uint64_t len, uint64_t alignment,
+                          int type, uint64_t out) {
 	const uint64_t a     = alignment > kPage16k ? alignment : kPage16k;
-	const uint64_t start = Align(g_next_phys, a);
-	if (len == 0 || start + len > kDirectMemorySize) {
-		return kErrNomem;
+	const uint64_t start = Align(std::max(g_next_phys, search_start), a);
+	if (len == 0 || out == 0 || start + len > std::min(search_end, kDirectMemorySize)) {
+		return len == 0 || out == 0 ? kErrInval : kErrNomem;
 	}
 	g_next_phys = start + Align(len, kPage16k);
+	g_direct[start] = {Align(len, kPage16k), type};
 	return Write64(out, start) ? kOk : kErrInval;
 }
 Action AllocateDirectMemory(const uint64_t* a, uint64_t* r) { // (start, end, len, align, type, *out)
-	*r = AllocatePhysical(a[2], a[3], a[5]);
+	*r = AllocatePhysical(a[0], a[1], a[2], a[3], static_cast<int>(a[4]), a[5]);
 	return Action::Return;
 }
 Action AllocateMainDirectMemory(const uint64_t* a, uint64_t* r) { // (len, align, type, *out)
-	*r = AllocatePhysical(a[0], a[1], a[3]);
+	*r = AllocatePhysical(0, kDirectMemorySize, a[0], a[1], static_cast<int>(a[2]), a[3]);
 	return Action::Return;
 }
 Action AvailableDirectMemorySize(const uint64_t* a, uint64_t* r) { // (start, end, align, *addr, *size)
-	const uint64_t start = Align(g_next_phys, kPage16k);
-	*r = Write64(a[3], start) && Write64(a[4], kDirectMemorySize - start) ? kOk : kErrInval;
+	const uint64_t start = Align(std::max(g_next_phys, a[0]), a[2] > kPage16k ? a[2] : kPage16k);
+	const uint64_t end   = std::min(a[1], kDirectMemorySize);
+	*r = Write64(a[3], start) && Write64(a[4], end > start ? end - start : 0) ? kOk : kErrInval;
+	return Action::Return;
+}
+Action ReleaseDirectMemory(const uint64_t* a, uint64_t* r) { // (start, len)
+	for (auto it = g_direct.lower_bound(a[0]); it != g_direct.end() && it->first < a[0] + a[1];) {
+		it = g_direct.erase(it);
+	}
+	*r = kOk;
+	return Action::Return;
+}
+// sceKernelDirectMemoryQuery(offset, flags, {int64 start, end; int type}*, info_size)
+Action DirectMemoryQuery(const uint64_t* a, uint64_t* r) {
+	if (a[1] > 1 || a[3] != 24 || a[2] == 0) {
+		*r = kErrInval;
+		return Action::Return;
+	}
+	auto it = g_direct.upper_bound(a[0]);
+	if (it != g_direct.begin() && a[0] < std::prev(it)->first + std::prev(it)->second.first) {
+		--it;
+	} else if (a[1] == 0 || it == g_direct.end()) {
+		*r = kErrAcces;
+		return Action::Return;
+	}
+	uint8_t info[24] = {};
+	const uint64_t end  = it->first + it->second.first;
+	const int32_t  type = it->second.second;
+	std::memcpy(info, &it->first, 8);
+	std::memcpy(info + 8, &end, 8);
+	std::memcpy(info + 16, &type, 4);
+	*r = kyty_cpu_write(a[2], info, sizeof(info)) == 0 ? kOk : kErrFault;
+	return Action::Return;
+}
+
+// KernelBatchMapEntry: start, offset, length, protection (u8), type (u8), reserved, operation.
+uint64_t BatchMapImpl(uint64_t entries, uint64_t num, uint64_t out, uint64_t flags) {
+	if (entries == 0 || static_cast<int64_t>(num) < 0) {
+		return kErrInval;
+	}
+	uint64_t result = kOk;
+	uint32_t done   = 0;
+	for (; done < num; done++) {
+		const uint64_t e = entries + done * 32ull;
+		const uint64_t start = Read64(e), offset = Read64(e + 8), length = Read64(e + 16);
+		uint8_t        prot_type[2] = {};
+		kyty_cpu_read(e + 24, prot_type, 2);
+		const int32_t op = static_cast<int32_t>(Read32(e + 28));
+		if (length == 0 || op < 0 || op > 4) {
+			result = kErrInval;
+			break;
+		}
+		switch (op) {
+			case 0: // map direct; the address goes back into the entry
+				result = MapMemory(e, length, prot_type[0], flags, 0, VmaKind::Direct, offset,
+				                   DirectType(offset), "anon");
+				break;
+			case 1: result = UnmapMemory(start, length); break;
+			case 2: result = ProtectMemory(start, length, prot_type[0]); break;
+			case 3:
+				result = MapMemory(e, length, prot_type[0], flags, 0, VmaKind::Flexible, 0, 0, "anon");
+				break;
+			case 4: result = ProtectMemory(start, length, prot_type[0], prot_type[1]); break;
+		}
+		if (result != kOk) {
+			break;
+		}
+	}
+	if (out != 0) {
+		Write32(out, done);
+	}
+	return result;
+}
+Action BatchMap(const uint64_t* a, uint64_t* r) { // (entries, num, int* num_out)
+	*r = BatchMapImpl(a[0], a[1], a[2], kMapFixed);
+	return Action::Return;
+}
+Action BatchMap2(const uint64_t* a, uint64_t* r) { // (entries, num, int* num_out, flags)
+	*r = BatchMapImpl(a[0], a[1], a[2], a[3]);
+	return Action::Return;
+}
+
+// Memory pools: Expand adds direct memory to the pool, Reserve sets addresses aside, Commit maps
+// pool memory there and Decommit takes it away again.
+Action MemoryPoolExpand(const uint64_t* a, uint64_t* r) { // (start, end, len, align, int64* out)
+	if (a[2] == 0 || (a[2] & 0xffff) != 0 || a[4] == 0) {
+		*r = kErrInval;
+		return Action::Return;
+	}
+	*r = AllocatePhysical(a[0], a[1], a[2], a[3] != 0 ? a[3] : 0x10000, 0, a[4]);
+	if (*r == kOk) {
+		g_pool_size += a[2];
+	}
+	return Action::Return;
+}
+Action MemoryPoolReserve(const uint64_t* a, uint64_t* r) { // (addr_in, len, align, flags, void** out)
+	if (a[4] == 0 || a[1] == 0 || (a[1] & 0x1fffff) != 0) {
+		*r = kErrInval;
+		return Action::Return;
+	}
+	Write64(a[4], a[0]);
+	*r = ReserveRange(a[4], a[1], a[3], a[2] != 0 ? a[2] : 0x200000, VmaKind::PoolReserved);
+	return Action::Return;
+}
+uint64_t PoolCommit(uint64_t addr, uint64_t len, int type, int prot) {
+	if (addr == 0 || len == 0 || (len & 0xffff) != 0 || (addr & 0xffff) != 0 || (prot & 4) != 0) {
+		return kErrInval;
+	}
+	for (auto it: VmaRange(addr, len)) {
+		if (!IsPooledKind(it->second.kind)) {
+			return kErrInval;
+		}
+	}
+	if (kyty_cpu_map(addr, len, CpuProt(prot)) != 0) {
+		return kErrNomem;
+	}
+	Vma v;
+	v.kind  = VmaKind::Pooled;
+	v.prot  = prot;
+	v.mtype = type;
+	v.name  = "anon";
+	VmaAdd(addr, len, std::move(v));
+	return kOk;
+}
+uint64_t PoolDecommit(uint64_t addr, uint64_t len) {
+	if (addr == 0 || len == 0 || (len & 0xffff) != 0 || (addr & 0xffff) != 0) {
+		return kErrInval;
+	}
+	for (auto it: VmaRange(addr, len)) {
+		if (!IsPooledKind(it->second.kind)) {
+			return kErrAcces;
+		}
+	}
+	kyty_cpu_map(addr, len, 0);
+	Vma v;
+	v.kind = VmaKind::PoolReserved;
+	v.name = "anon";
+	VmaAdd(addr, len, std::move(v));
+	return kOk;
+}
+Action MemoryPoolCommit(const uint64_t* a, uint64_t* r) { // (addr, len, type, prot, flags)
+	*r = PoolCommit(a[0], a[1], static_cast<int>(a[2]), static_cast<int>(a[3]));
+	return Action::Return;
+}
+Action MemoryPoolDecommit(const uint64_t* a, uint64_t* r) { // (addr, len, flags)
+	*r = PoolDecommit(a[0], a[1]);
+	return Action::Return;
+}
+// KernelMemoryPoolBatchEntry: op, flags, then the operation's arguments (32 bytes in all).
+Action MemoryPoolBatch(const uint64_t* a, uint64_t* r) { // (entries, num, int* num_out, flags)
+	if (a[0] == 0 || static_cast<int64_t>(a[1]) < 0) {
+		*r = kErrInval;
+		return Action::Return;
+	}
+	uint64_t result = kOk;
+	uint32_t done   = 0;
+	for (; done < a[1]; done++) {
+		const uint64_t e  = a[0] + done * 32ull;
+		const uint32_t op = Read32(e);
+		const uint64_t addr = Read64(e + 8), len = Read64(e + 16);
+		uint8_t        prot_type[2] = {};
+		kyty_cpu_read(e + 24, prot_type, 2);
+		switch (op) {
+			case 1: result = PoolCommit(addr, len, prot_type[1], prot_type[0]); break;
+			case 2: result = PoolDecommit(addr, len); break;
+			case 3: result = ProtectMemory(addr, len, prot_type[0]); break;
+			case 4: result = ProtectMemory(addr, len, prot_type[0], prot_type[1]); break;
+			default: result = kErrInval; break;
+		}
+		if (result != kOk) {
+			break;
+		}
+	}
+	if (a[2] != 0) {
+		Write32(a[2], done);
+	}
+	*r = result;
+	return Action::Return;
+}
+Action MemoryPoolGetBlockStats(const uint64_t* a, uint64_t* r) { // (stats*, size)
+	const int32_t stats[4] = {static_cast<int32_t>((g_pool_size - std::min(g_pool_size, g_pool_committed)) / 0x10000), 0,
+	                          static_cast<int32_t>(g_pool_committed / 0x10000), 0};
+	*r = a[0] == 0 && a[1] != 0 ? kErrFault
+	     : kyty_cpu_write(a[0], stats, std::min<uint64_t>(a[1], sizeof(stats))) == 0 || a[1] == 0 ? kOk
+	                                                                                             : kErrFault;
+	return Action::Return;
+}
+
+// The page table use KytyPS5 reports: plenty free.
+Action GetPageTableStats(const uint64_t* a, uint64_t* r) { // (int* cpu_total, cpu_avail, gpu_total, gpu_avail)
+	const uint32_t values[4] = {0x100000, 0xf0000, 0x100000, 0xf0000};
+	for (int i = 0; i < 4; i++) {
+		if (a[i] != 0) Write32(a[i], values[i]);
+	}
+	*r = kOk;
+	return Action::Return;
+}
+
+// Partially resident texture apertures: remembered and given back.
+std::array<std::pair<uint64_t, uint64_t>, 3> g_prt_apertures {};
+Action SetPrtAperture(const uint64_t* a, uint64_t* r) { // (index, addr, len)
+	if (a[0] >= g_prt_apertures.size()) {
+		*r = kErrInval;
+		return Action::Return;
+	}
+	g_prt_apertures[a[0]] = {a[1], a[2]};
+	*r = kOk;
+	return Action::Return;
+}
+Action GetPrtAperture(const uint64_t* a, uint64_t* r) { // (index, void** addr, size_t* len)
+	if (a[0] >= g_prt_apertures.size()) {
+		*r = kErrInval;
+		return Action::Return;
+	}
+	Write64(a[1], g_prt_apertures[a[0]].first);
+	Write64(a[2], g_prt_apertures[a[0]].second);
+	*r = kOk;
+	return Action::Return;
+}
+
+// The libc heap's trace hooks (LibcHeapGetTraceInfo in src/libs/libC.cpp): a 32-byte info whose
+// pointers at 16 and 24 go to a mask and a 64-entry table that stay zero.
+uint64_t g_heap_trace_mask = 0, g_heap_trace_table = 0;
+Action LibcHeapGetTraceInfo(const uint64_t* a, uint64_t* r) {
+	if (g_heap_trace_mask == 0) {
+		g_heap_trace_mask  = NewObject(8);
+		g_heap_trace_table = NewObject(64 * 8);
+	}
+	*r = a[0] != 0 && Write64(a[0] + 16, g_heap_trace_mask) && Write64(a[0] + 24, g_heap_trace_table)
+	         ? kOk
+	         : kErrInval;
 	return Action::Return;
 }
 
@@ -2095,6 +2833,11 @@ const std::map<std::string, Handler>& Table() {
 	    {"7uhBFWRAS60", ClearEventFlag},           // sceKernelClearEventFlag
 	    {"PZku4ZrXJqg", CancelEventFlag},          // sceKernelCancelEventFlag
 	    {"wzvqT4UqKX8", LoadStartModule},          // sceKernelLoadStartModule
+	    {"RpQJJVKTiFM", GetModuleInfoForUnwind},   // sceKernelGetModuleInfoForUnwind
+	    {"f7KBOafysXo", GetModuleInfoFromAddr},    // sceKernelGetModuleInfoFromAddr
+	    {"kUpgrXIrz7Q", GetModuleInfo},            // sceKernelGetModuleInfo
+	    {"IuxnUuXk6Bg", GetModuleList},            // sceKernelGetModuleList
+	    {"LwG8g3niqwA", Dlsym},                    // sceKernelDlsym
 	    // event queues
 	    {"D0OdFMjp46I", CreateEqueue},             // sceKernelCreateEqueue
 	    {"jpFjmgAC5AE", DeleteEqueue},             // sceKernelDeleteEqueue
@@ -2166,21 +2909,45 @@ const std::map<std::string, Handler>& Table() {
 	    {"GrQ9s4IrNaQ", AudioOutGetPortState},     // sceAudioOutGetPortState
 	    {"R5hemoKKID8", AudioOutGetSystemState},   // sceAudioOutGetSystemState
 	    // memory
-	    {"pO96TwzOm5E", GetDirectMemorySize},      // sceKernelGetDirectMemorySize
-	    {"rTXw65xmLIA", AllocateDirectMemory},     // sceKernelAllocateDirectMemory
-	    {"B+vc2AO2Zrc", AllocateMainDirectMemory}, // sceKernelAllocateMainDirectMemory
-	    {"C0f7TJcbfac", AvailableDirectMemorySize},// sceKernelAvailableDirectMemorySize
-	    {"L-Q3LEjIbgA", MapDirect},                // sceKernelMapDirectMemory
-	    {"NcaWUxfMNIQ", MapDirect},                // sceKernelMapNamedDirectMemory
-	    {"BQQniolj9tQ", MapDirect2},               // sceKernelMapDirectMemory2
-	    {"mL8NDH86iQI", MapFlexible},              // sceKernelMapNamedFlexibleMemory
-	    {"IWIBBdTHit4", MapFlexible},              // sceKernelMapFlexibleMemory
-	    {"4h6F1LLbTiw", MapFlexible},              // sceKernelMapFlexibleMemory
-	    {"MBuItvba6z8", ReturnZero},               // sceKernelReleaseDirectMemory
-	    {"hwVSPCmp5tM", ReturnZero},               // sceKernelCheckedReleaseDirectMemory
-	    {"cQke9UuBQOk", ReturnZero},               // sceKernelMunmap
-	    {"vSMAm3cxYTY", ReturnZero},               // sceKernelMprotect
-	    {"DGMG3JshrZU", ReturnZero},               // sceKernelSetVirtualRangeName
+	    {"pO96TwzOm5E", GetDirectMemorySize},        // sceKernelGetDirectMemorySize
+	    {"rTXw65xmLIA", AllocateDirectMemory},       // sceKernelAllocateDirectMemory
+	    {"B+vc2AO2Zrc", AllocateMainDirectMemory},   // sceKernelAllocateMainDirectMemory
+	    {"C0f7TJcbfac", AvailableDirectMemorySize},  // sceKernelAvailableDirectMemorySize
+	    {"MBuItvba6z8", ReleaseDirectMemory},        // sceKernelReleaseDirectMemory
+	    {"hwVSPCmp5tM", ReleaseDirectMemory},        // sceKernelCheckedReleaseDirectMemory
+	    {"BHouLQzh0X0", DirectMemoryQuery},          // sceKernelDirectMemoryQuery
+	    {"L-Q3LEjIbgA", MapDirect},                  // sceKernelMapDirectMemory
+	    {"NcaWUxfMNIQ", MapNamedDirect},             // sceKernelMapNamedDirectMemory
+	    {"BQQniolj9tQ", MapDirect2},                 // sceKernelMapDirectMemory2
+	    {"mL8NDH86iQI", MapNamedFlexible},           // sceKernelMapNamedFlexibleMemory
+	    {"IWIBBdTHit4", MapFlexible},                // sceKernelMapFlexibleMemory
+	    {"4h6F1LLbTiw", MapFlexible},                // sceKernelMapFlexibleMemory
+	    {"cQke9UuBQOk", Munmap},                     // sceKernelMunmap
+	    {"UqDGjXA5yUM", PosixMunmap},                // munmap
+	    {"vSMAm3cxYTY", Mprotect},                   // sceKernelMprotect
+	    {"YQOfxL4QfeU", PosixMprotect},              // mprotect
+	    {"9bfdLIyuwCY", Mtypeprotect},               // sceKernelMtypeprotect
+	    {"7oxv3PPCumo", ReserveVirtualRange},        // sceKernelReserveVirtualRange
+	    {"WFcfL2lzido", QueryMemoryProtection},      // sceKernelQueryMemoryProtection
+	    {"rVjRvHJ0X6c", VirtualQuery},               // sceKernelVirtualQuery
+	    {"DGMG3JshrZU", SetVirtualRangeName},        // sceKernelSetVirtualRangeName
+	    {"mkgXxsoxWHg", ClearVirtualRangeName},      // sceKernelClearVirtualRangeName
+	    {"yDBwVAolDgg", IsStack},                    // sceKernelIsStack
+	    {"aNz11fnnzi4", AvailableFlexibleMemorySize},  // sceKernelAvailableFlexibleMemorySize
+	    {"n1-v6FgU7MQ", ConfiguredFlexibleMemorySize}, // sceKernelConfiguredFlexibleMemorySize
+	    {"2SKEx6bSq-4", BatchMap},                   // sceKernelBatchMap
+	    {"kBJzF8x4SyE", BatchMap2},                  // sceKernelBatchMap2
+	    {"qCSfqDILlns", MemoryPoolExpand},           // sceKernelMemoryPoolExpand
+	    {"pU-QydtGcGY", MemoryPoolReserve},          // sceKernelMemoryPoolReserve
+	    {"Vzl66WmfLvk", MemoryPoolCommit},           // sceKernelMemoryPoolCommit
+	    {"LXo1tpFqJGs", MemoryPoolDecommit},         // sceKernelMemoryPoolDecommit
+	    {"YN878uKRBbE", MemoryPoolBatch},            // sceKernelMemoryPoolBatch
+	    {"bvD+95Q6asU", MemoryPoolGetBlockStats},    // sceKernelMemoryPoolGetBlockStats
+	    {"tZ2yplY8MBY", GetPageTableStats},          // sceKernelGetPageTableStats
+	    {"BohYr-F7-is", SetPrtAperture},             // sceKernelSetPrtAperture
+	    {"L0v2Go5jOuM", GetPrtAperture},             // sceKernelGetPrtAperture
+	    {"NWtTN10cJzE", LibcHeapGetTraceInfo},       // LibcHeapGetTraceInfo (libSceLibcInternalExt)
+	    {"p5EcQeEeJAE", ReturnZero},                 // sceKernelRtldSetApplicationHeapAPI
 	    // files
 	    {"1G3lF1Gg1k8", KernelOpen},               // sceKernelOpen
 	    {"UK2Tl2DWUns", KernelClose},              // sceKernelClose
@@ -2206,8 +2973,16 @@ void Reset(const Context& ctx) {
 	g_ctx         = ctx;
 	g_calls       = 0;
 	g_next_object = kSelfAddr + 0x100;
-	g_next_map    = kMapBase;
 	g_next_phys   = 0;
+	g_vmas.clear();
+	g_direct.clear();
+	g_flexible_used = 0;
+	g_pool_size = g_pool_committed = 0;
+	g_prt_apertures = {};
+	g_heap_trace_mask = g_heap_trace_table = 0;
+	if (ctx.main_stack_size != 0) {
+		RecordStack(ctx.main_stack, ctx.main_stack_size);
+	}
 	g_start_ms    = emscripten_get_now();
 	g_specific.clear();
 	g_next_key = 1;
@@ -2369,6 +3144,11 @@ void ExitCurrentThread(uint64_t retval) {
 
 bool CurrentIsMain() {
 	return g_cur == 0;
+}
+
+std::string CurrentThreadName() {
+	return "thread " + std::to_string(g_cur + 1) + " of " + std::to_string(g_threads.size()) +
+	       (Cur().name.empty() ? "" : " (" + Cur().name + ")");
 }
 
 void MarkBlocked(bool blocked) {

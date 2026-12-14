@@ -14,6 +14,7 @@
 #include <emscripten/val.h>
 
 #include <algorithm>
+#include <array>
 #include <cinttypes>
 #include <filesystem>
 #include <map>
@@ -29,9 +30,10 @@ namespace {
 
 constexpr uint64_t kPageSize   = 0x1000;
 constexpr uint64_t kStackTop   = 0x0000000020000000ull;
-constexpr uint64_t kStackSize  = 0x100000; // 1 MiB
+constexpr uint64_t kStackSize  = 0x800000; // 8 MiB (KytyPS5 gives the main thread 2 MiB)
 constexpr uint32_t kElfPtLoad  = 1;
 constexpr uint32_t kElfPtProcParam = 0x61000001;
+constexpr uint32_t kElfPtGnuEhFrame = 0x6474e550;
 constexpr uint32_t kElfFlagW   = 2;
 constexpr uint32_t kElfFlagX   = 1;
 
@@ -126,6 +128,9 @@ struct Module {
 	// PT_TLS
 	uint64_t tls_image = 0, tls_init_size = 0, tls_size = 0, tls_align = 1;
 	uint64_t proc_param = 0; // PT_SCE_PROCPARAM, absolute
+	uint64_t image_start = 0, image_end = 0;          // lowest and highest PT_LOAD address
+	uint64_t eh_frame_hdr = 0, eh_frame_hdr_size = 0; // PT_GNU_EH_FRAME, absolute
+	std::vector<WebHle::ModuleView::Segment> segments;
 
 	template <class T>
 	T Data(Loader::Elf64_Sxword tag) const {
@@ -243,6 +248,8 @@ struct Linker {
 		Check(lowest != ~0ull, "the file has no loadable segments");
 		m->base = lowest < 0x100000 ? next_base : 0;
 		m->end  = m->base + AlignUp(highest);
+		m->image_start = m->base + lowest;
+		m->image_end   = m->base + highest;
 		if (m->base != 0) {
 			next_base = (m->end + kModuleAlign - 1) & ~(kModuleAlign - 1);
 		}
@@ -260,6 +267,10 @@ struct Linker {
 			if (p.p_type == kElfPtProcParam) {
 				m->proc_param = m->base + p.p_vaddr;
 			}
+			if (p.p_type == kElfPtGnuEhFrame) {
+				m->eh_frame_hdr      = m->base + p.p_vaddr;
+				m->eh_frame_hdr_size = p.p_memsz;
+			}
 			if (p.p_type != kElfPtLoad || p.p_memsz == 0) {
 				continue;
 			}
@@ -269,6 +280,7 @@ struct Linker {
 			prot |= (p.p_flags & kElfFlagW) != 0 ? KYTY_CPU_PROT_WRITE : 0;
 			prot |= (p.p_flags & kElfFlagX) != 0 ? KYTY_CPU_PROT_EXEC : 0;
 			Check(kyty_cpu_map(start, end - start, prot) == 0, "failed to map a segment");
+			m->segments.push_back({m->base + p.p_vaddr, p.p_memsz, prot});
 			if (p.p_filesz != 0) {
 				std::vector<uint8_t> data(p.p_filesz);
 				m->elf->LoadSegment(reinterpret_cast<uint64_t>(data.data()), p.p_offset, p.p_filesz);
@@ -444,6 +456,164 @@ uint64_t LoadModuleAtRuntime(const std::string& path, uint64_t* init, uint64_t* 
 	}
 }
 
+// --- Module lookups for sceKernelGetModuleInfo*, sceKernelDlsym and crash reports ---
+
+const Module* ModuleAt(uint64_t addr) {
+	for (const auto& m: g_linker->modules) {
+		if (addr >= m->image_start && addr < m->image_end) {
+			return m.get();
+		}
+	}
+	return nullptr;
+}
+
+bool FindModule(uint64_t addr, uint64_t handle, WebHle::ModuleView* out) {
+	const Module* m = nullptr;
+	if (handle != 0) {
+		m = handle <= g_linker->modules.size() ? g_linker->modules[handle - 1].get() : nullptr;
+	} else {
+		m = ModuleAt(addr);
+	}
+	if (m == nullptr) {
+		return false;
+	}
+	out->name = m->path.substr(m->path.find_last_of('/') + 1);
+	for (size_t i = 0; i < g_linker->modules.size(); i++) {
+		if (g_linker->modules[i].get() == m) {
+			out->handle = i + 1;
+		}
+	}
+	out->start             = m->image_start;
+	out->end               = m->image_end;
+	out->eh_frame_hdr      = m->eh_frame_hdr;
+	out->eh_frame_hdr_size = m->eh_frame_hdr_size;
+	out->segments          = m->segments;
+	return true;
+}
+
+uint64_t ModuleCount() {
+	return g_linker->modules.size();
+}
+
+// SHA-1, for symbol name -> NID (sha1_digest in src/libs/libKernel.cpp).
+std::array<uint8_t, 20> Sha1(const uint8_t* data, size_t size) {
+	uint32_t h[5] = {0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u, 0xc3d2e1f0u};
+	std::vector<uint8_t> msg(data, data + size);
+	const uint64_t bits = static_cast<uint64_t>(size) * 8u;
+	msg.push_back(0x80u);
+	while (msg.size() % 64u != 56u) {
+		msg.push_back(0);
+	}
+	for (int i = 7; i >= 0; i--) {
+		msg.push_back(static_cast<uint8_t>(bits >> (i * 8)));
+	}
+	const auto rotl = [](uint32_t v, int n) { return (v << n) | (v >> (32 - n)); };
+	for (size_t off = 0; off < msg.size(); off += 64) {
+		uint32_t w[80];
+		for (int i = 0; i < 16; i++) {
+			const uint8_t* b = &msg[off + i * 4];
+			w[i] = (uint32_t {b[0]} << 24u) | (uint32_t {b[1]} << 16u) | (uint32_t {b[2]} << 8u) | b[3];
+		}
+		for (int i = 16; i < 80; i++) {
+			w[i] = rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+		}
+		uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+		for (int i = 0; i < 80; i++) {
+			uint32_t f = 0, k = 0;
+			if (i < 20) {
+				f = (b & c) | (~b & d), k = 0x5a827999u;
+			} else if (i < 40) {
+				f = b ^ c ^ d, k = 0x6ed9eba1u;
+			} else if (i < 60) {
+				f = (b & c) | (b & d) | (c & d), k = 0x8f1bbcdcu;
+			} else {
+				f = b ^ c ^ d, k = 0xca62c1d6u;
+			}
+			const uint32_t t = rotl(a, 5) + f + e + k + w[i];
+			e = d, d = c, c = rotl(b, 30), b = a, a = t;
+		}
+		h[0] += a, h[1] += b, h[2] += c, h[3] += d, h[4] += e;
+	}
+	std::array<uint8_t, 20> out {};
+	for (int i = 0; i < 20; i++) {
+		out[i] = static_cast<uint8_t>(h[i / 4] >> (24 - (i % 4) * 8));
+	}
+	return out;
+}
+
+// The NID of a symbol name (kernel_symbol_to_nid in src/libs/libKernel.cpp).
+std::string SymbolToNid(const std::string& symbol) {
+	static const uint8_t kSalt[16] = {0x51, 0x8d, 0x64, 0xa6, 0x35, 0xde, 0xd8, 0xc1,
+	                                  0xe6, 0xb0, 0x39, 0xb1, 0xc3, 0xe5, 0x52, 0x30};
+	static const char*   kCodes    = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-";
+	std::vector<uint8_t> input(symbol.begin(), symbol.end());
+	input.insert(input.end(), kSalt, kSalt + 16);
+	const auto hash   = Sha1(input.data(), input.size());
+	uint64_t   digest = 0;
+	std::memcpy(&digest, hash.data(), sizeof(digest));
+	std::string nid;
+	for (int i = 0; i < 10; i++) {
+		nid += kCodes[(digest >> (58 - i * 6)) & 0x3fu];
+	}
+	nid += kCodes[(digest & 0xfu) * 4u];
+	return nid;
+}
+
+// sceKernelDlsym: a symbol the module exports, by name (KernelDlsym in src/libs/libKernel.cpp).
+uint64_t Dlsym(uint64_t handle, const std::string& symbol) {
+	if (handle == 0 || handle > g_linker->modules.size()) {
+		return 0;
+	}
+	const Module& m   = *g_linker->modules[handle - 1];
+	const auto    nid = SymbolToNid(symbol);
+	for (uint64_t i = 0; m.symtab != nullptr && i < m.symcount; i++) {
+		const auto& sym  = m.symtab[i];
+		const auto  bind = sym.st_info >> 4u;
+		std::string sym_nid, lib, mod;
+		if (sym.st_value != 0 && (bind == Loader::STB_GLOBAL || bind == Loader::STB_WEAK) &&
+		    m.Split(m.strtab + sym.st_name, &sym_nid, &lib, &mod) && sym_nid == nid) {
+			return m.base + sym.st_value;
+		}
+	}
+	return 0;
+}
+
+// "eboot.bin+0x1234" for an address in a loaded module, else "".
+std::string Where(uint64_t addr) {
+	const Module* m = g_linker != nullptr ? ModuleAt(addr) : nullptr;
+	if (m == nullptr) {
+		return "";
+	}
+	return m->path.substr(m->path.find_last_of('/') + 1) + "+" + Hex(addr - m->base);
+}
+
+// The last system calls the guest made, for crash reports.
+struct CallRecord {
+	uint32_t import = 0; // index into g_imports
+	uint64_t args[4] {};
+	uint64_t result  = 0;
+	bool     handled = false; // the browser build ran it (else it was skipped, returning 0)
+	bool     pending = false; // waiting on a file read
+};
+constexpr size_t        kCallHistory = 24;
+std::vector<CallRecord> g_calls; // ring buffer
+size_t                  g_calls_next = 0;
+
+void RecordCall(uint32_t import, const uint64_t* args, uint64_t result, bool handled, bool pending = false) {
+	CallRecord c;
+	c.import = import;
+	std::memcpy(c.args, args, sizeof(c.args));
+	c.result  = result;
+	c.handled = handled;
+	c.pending = pending;
+	if (g_calls.size() < kCallHistory) {
+		g_calls.push_back(c);
+	} else {
+		g_calls[g_calls_next] = c;
+	}
+	g_calls_next = (g_calls_next + 1) % kCallHistory;
+}
+
 // Calls still to make before the program's entry point: module initializers (libc's DT_INIT),
 // then the entry point itself. Each returns to the "next" stub, which starts the following one.
 struct StartCall {
@@ -500,6 +670,8 @@ std::string LoadGuestImpl(const std::string& path) {
 	g_imports.clear();
 	g_import_handlers.clear();
 	g_start_queue.clear();
+	g_calls.clear();
+	g_calls_next = 0;
 
 	g_linker = std::make_unique<Linker>();
 	Linker& linker = *g_linker;
@@ -556,6 +728,11 @@ std::string LoadGuestImpl(const std::string& path) {
 	hle.tls_init_size    = main->tls_init_size;
 	hle.tls_size         = main->tls_size;
 	hle.load_module      = &LoadModuleAtRuntime;
+	hle.find_module      = &FindModule;
+	hle.module_count     = &ModuleCount;
+	hle.dlsym            = &Dlsym;
+	hle.main_stack       = kStackTop - kStackSize;
+	hle.main_stack_size  = kStackSize;
 	WebHle::Reset(hle);
 
 	if (libc != nullptr && libc->init != 0) {
@@ -667,6 +844,9 @@ int RunGuest(double budget) {
 				WebHle::CountCall();
 				const auto action = handler(args, &result);
 				WebHle::MarkBlocked(action == WebHle::Action::Block);
+				if (action != WebHle::Action::Block) {
+					RecordCall(index - kFirstImportStub, args, result, true, action == WebHle::Action::Wait);
+				}
 				switch (action) {
 					case WebHle::Action::Wait:
 						return KYTY_CPU_IO_WAIT; // JavaScript reads the data, then calls completeRead
@@ -711,6 +891,14 @@ double HleArg(int index) {
 }
 
 bool HleReturn(double value) {
+	const uint32_t index = kyty_cpu_hle_index();
+	if (index >= kFirstImportStub && index - kFirstImportStub < g_imports.size()) {
+		uint64_t args[4];
+		for (int i = 0; i < 4; i++) {
+			args[i] = kyty_cpu_arg(i);
+		}
+		RecordCall(index - kFirstImportStub, args, static_cast<uint64_t>(value), false);
+	}
 	return kyty_cpu_return(static_cast<uint64_t>(value)) == 0;
 }
 
@@ -719,8 +907,101 @@ std::string GuestIp() {
 }
 
 std::string FaultInfo() {
-	return "signal " + std::to_string(kyty_cpu_fault_code()) + " at rip " +
-	       Hex(kyty_cpu_get_ip()) + ", fault address " + Hex(kyty_cpu_fault_addr());
+	const uint64_t ip    = kyty_cpu_get_ip();
+	const auto     where = Where(ip);
+	return "signal " + std::to_string(kyty_cpu_fault_code()) + " at rip " + Hex(ip) +
+	       (where.empty() ? "" : " (" + where + ")") + ", fault address " + Hex(kyty_cpu_fault_addr());
+}
+
+// What the page shows after a crash: where it happened, the instruction, the registers, likely
+// return addresses on the stack and the last system calls (as import indices for the page to
+// name).
+emscripten::val CrashReport() {
+	auto           o  = emscripten::val::object();
+	const uint64_t ip = kyty_cpu_get_ip();
+	const int      sig = kyty_cpu_fault_code();
+	o.set("signal", sig);
+	o.set("signalName", std::string(sig == 4 ? "illegal instruction" : sig == 11 ? "bad memory access"
+	                                : sig == 8  ? "arithmetic error"     : sig == 5  ? "breakpoint"
+	                                : sig == 7  ? "bus error"            : "signal"));
+	o.set("rip", Hex(ip));
+	o.set("where", Where(ip));
+	o.set("faultAddress", Hex(kyty_cpu_fault_addr()));
+	o.set("thread", WebHle::CurrentThreadName());
+
+	uint8_t     bytes[16];
+	std::string hex;
+	size_t      got = 0;
+	for (; got < sizeof(bytes) && kyty_cpu_read(ip + got, &bytes[got], 1) == 0; got++) {
+		char b[4];
+		std::snprintf(b, sizeof(b), "%s%02x", got != 0 ? " " : "", bytes[got]);
+		hex += b;
+	}
+	o.set("bytes", hex);
+	char dis[256] = {};
+	if (got != 0 && kyty_cpu_disasm(ip, dis, sizeof(dis)) == 0) {
+		std::string d = dis;
+		d.erase(0, d.find_first_not_of(' '));
+		o.set("disasm", d);
+	}
+
+	uint64_t st[50];
+	kyty_cpu_get_state(st);
+	static const char* kNames[18] = {"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8",
+	                                 "r9",  "r10", "r11", "r12", "r13", "r14", "r15", "rip", "rflags"};
+	auto regs = emscripten::val::array();
+	for (int i = 0; i < 18; i++) {
+		regs.call<void>("push", std::string(kNames[i]) + "=" + Hex(st[i]));
+	}
+	o.set("registers", regs);
+	auto xmm = emscripten::val::array();
+	for (int i = 0; i < 4; i++) {
+		char b[64];
+		std::snprintf(b, sizeof(b), "xmm%d=%016" PRIx64 "%016" PRIx64, i, st[18 + i * 2 + 1], st[18 + i * 2]);
+		xmm.call<void>("push", std::string(b));
+	}
+	o.set("xmm", xmm);
+
+	// Qwords on the stack that point into a module's executable segment: likely return addresses.
+	auto           stack = emscripten::val::array();
+	const uint64_t sp    = kyty_cpu_get_sp();
+	int            found = 0;
+	for (uint64_t off = 0; off < 0x2000 && found < 12; off += 8) {
+		uint64_t v = 0;
+		if (kyty_cpu_read(sp + off, &v, 8) != 0) {
+			break;
+		}
+		const Module* m = g_linker != nullptr ? ModuleAt(v) : nullptr;
+		if (m == nullptr) {
+			continue;
+		}
+		for (const auto& seg: m->segments) {
+			if ((seg.prot & KYTY_CPU_PROT_EXEC) != 0 && v >= seg.addr && v < seg.addr + seg.size) {
+				stack.call<void>("push", "[rsp+" + Hex(off) + "] " + Hex(v) + " " + Where(v));
+				found++;
+				break;
+			}
+		}
+	}
+	o.set("stack", stack);
+
+	auto calls = emscripten::val::array();
+	for (size_t k = 0; k < g_calls.size(); k++) {
+		const auto& c = g_calls[(g_calls_next + k) % g_calls.size()]; // oldest first
+		auto        e = emscripten::val::object();
+		e.set("import", c.import);
+		auto args = emscripten::val::array();
+		for (uint64_t a: c.args) {
+			args.call<void>("push", Hex(a));
+		}
+		e.set("args", args);
+		e.set("result", Hex(c.result));
+		e.set("handled", c.handled);
+		e.set("pending", c.pending);
+		calls.call<void>("push", e);
+	}
+	o.set("calls", calls);
+	return o;
 }
 
 // Copies guest memory into a scratch buffer and returns a view of it. The view is only valid
@@ -1028,6 +1309,7 @@ EMSCRIPTEN_BINDINGS(kyty_web_guest) {
 	emscripten::function("hleReturn", &HleReturn);
 	emscripten::function("guestIp", &GuestIp);
 	emscripten::function("faultInfo", &FaultInfo);
+	emscripten::function("crashReport", &CrashReport);
 	emscripten::function("readGuest", &ReadGuest);
 	emscripten::function("writeGuest", &WriteGuest);
 	emscripten::function("readGuestString", &ReadGuestString);

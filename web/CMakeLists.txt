@@ -37,6 +37,54 @@ list(REMOVE_ITEM BLINK_SOURCES
 	${BLINK_ROOT}/blink/ssefloat.c  # replaced by blink_overrides/ssefloat.c (cmpps mask fix)
 )
 list(APPEND BLINK_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/blink_overrides/ssefloat.c)
+
+# Copies a Blink source into the build directory with exact text replacements (pairs of old and
+# new text), so the submodule stays untouched. Each old text must occur exactly once. CMake lists
+# split on semicolons, so write them as %SEMI%.
+function(kyty_patch_blink name)
+	set(src ${BLINK_ROOT}/blink/${name})
+	file(READ ${src} text)
+	set(pairs ${ARGN})
+	list(LENGTH pairs n)
+	math(EXPR last "${n} - 1")
+	foreach(i RANGE 0 ${last} 2)
+		math(EXPR j "${i} + 1")
+		list(GET pairs ${i} old)
+		list(GET pairs ${j} new)
+		string(REPLACE "%SEMI%" ";" old "${old}")
+		string(REPLACE "%SEMI%" ";" new "${new}")
+		string(FIND "${text}" "${old}" first)
+		string(FIND "${text}" "${old}" again REVERSE)
+		if(first EQUAL -1 OR NOT first EQUAL again)
+			message(FATAL_ERROR "blink/${name}: expected one occurrence of: ${old}")
+		endif()
+		string(REPLACE "${old}" "${new}" text "${text}")
+	endforeach()
+	file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/blink_patched/${name} "${text}")
+	set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${src})
+	list(REMOVE_ITEM BLINK_SOURCES ${src})
+	list(APPEND BLINK_SOURCES ${CMAKE_CURRENT_BINARY_DIR}/blink_patched/${name})
+	set(BLINK_SOURCES ${BLINK_SOURCES} PARENT_SCOPE)
+endfunction()
+# Instructions Blink lacks (blink_overrides/kyty_ops.c): its GetOp becomes BlinkGetOp, which
+# kyty_ops.c's GetOp falls back to, and VEX instructions are offered to KytyVexSpecial first.
+kyty_patch_blink(machine.c
+	"nexgen32e_f GetOp(long op) {" "nexgen32e_f BlinkGetOp(long op) {"
+	# XRSTOR: also take the compacted header XSAVEC writes (same layout for x87, SSE and AVX).
+	"  if (Load64(hdr + 8) || (bv & ~7)) {"
+	"  if ((Load64(hdr + 8) & ~0x8000000000000007ull) || (bv & ~7)) {"
+	# LZCNT (F3 0F BD, Blink's AluTzcnt: its names are swapped) returned the index of the highest
+	# set bit instead of the number of leading zeros.
+	"  u64 r = x ? bsr(x) : bits%SEMI%"
+	"  u64 r = x ? bits - 1 - bsr(x) : bits%SEMI%")
+# 0F 78 (SSE4a EXTRQ/INSERTQ) has two immediate bytes; Blink's decoder reads one.
+kyty_patch_blink(x86.c
+	"        if (Osz(x->op.rde) || Rep(x->op.rde) == 2) {\n          *imm_width = xed_bytes2bits(1)%SEMI%"
+	"        if (Osz(x->op.rde) || Rep(x->op.rde) == 2) {\n          *imm_width = xed_bytes2bits(2)%SEMI%")
+kyty_patch_blink(avx.c
+	"static void OpVexImpl(P) {" "bool KytyVexSpecial(P)%SEMI%\nstatic void OpVexImpl(P) {"
+	"  if (!DispatchSpecial(A)) {" "  if (!KytyVexSpecial(A) && !DispatchSpecial(A)) {")
+list(APPEND BLINK_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/blink_overrides/kyty_ops.c)
 add_library(blink_cpu STATIC ${BLINK_SOURCES})
 target_include_directories(blink_cpu PUBLIC
 	${CMAKE_CURRENT_SOURCE_DIR}/blink_config

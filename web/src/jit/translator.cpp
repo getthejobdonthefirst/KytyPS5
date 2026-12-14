@@ -83,25 +83,34 @@ extern "C" int kyty_jit_compile(uint64_t start_ip) {
 		}
 	}
 
-	// Flag liveness, backwards. Flags are live at the end of the block.
-	std::vector<bool> flags_needed(insns.size());
-	bool              live = true;
-	for (size_t i = insns.size(); i-- > 0;) {
-		flags_needed[i] = live;
-		if (WritesFlags(insns[i])) {
-			live = ReadsFlags(insns[i]);
-		} else if (ReadsFlags(insns[i])) {
-			live = true;
+	// Flag liveness, backwards. Flags are live at the end of the block. 64-bit imul overflow
+	// needs a 128-bit product, so the block ends before one whose flags matter and the
+	// interpreter runs it. Ending the block earlier makes flags live at the new end, so the
+	// liveness is worked out again for what is left.
+	std::vector<bool> flags_needed;
+	for (;;) {
+		flags_needed.assign(insns.size(), false);
+		bool live = true;
+		for (size_t i = insns.size(); i-- > 0;) {
+			flags_needed[i] = live;
+			if (WritesFlags(insns[i])) {
+				live = ReadsFlags(insns[i]);
+			} else if (ReadsFlags(insns[i])) {
+				live = true;
+			}
 		}
-	}
-	// 64-bit imul overflow needs a 128-bit product; leave it to the interpreter when its flags
-	// matter.
-	for (size_t i = 0; i < insns.size(); i++) {
-		if (insns[i].kind == X64::Kind::Imul && insns[i].width == 64 && flags_needed[i]) {
-			insns.resize(i);
-			flags_needed.resize(i);
+		size_t cut = insns.size();
+		for (size_t i = 0; i < insns.size(); i++) {
+			if (insns[i].kind == X64::Kind::Imul && insns[i].width == 64 && flags_needed[i]) {
+				cut = i;
+				break;
+			}
+		}
+		if (cut == insns.size()) {
 			break;
 		}
+		insns.resize(cut);
+		addrs.resize(cut);
 	}
 	if (insns.empty()) {
 		return 0;

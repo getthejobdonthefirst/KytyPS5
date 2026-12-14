@@ -70,7 +70,7 @@ page no storage, a picked game folder's files are kept only for the visit.
 ## How guest code runs
 
 1. `web/src/guest_loader.cpp` parses the ELF with `Loader::Elf64`, maps each `PT_LOAD` segment
-   into guest memory, and sets up a 1 MiB stack.
+   into guest memory, and sets up an 8 MiB stack (KytyPS5 gives the main thread 2 MiB).
 2. Imports are resolved through a table at a fixed guest address (`web/guest/hle_abi.h`). Each
    entry points to a trap stub. This stands in for KytyPS5's runtime linker, which resolves real
    PS5 imports by NID and needs the real system modules.
@@ -79,7 +79,11 @@ page no storage, a picked game folder's files are kept only for the visit.
    and the page runs the matching JavaScript function (print, present a framebuffer, time, buttons,
    exit), then returns to the guest. The hot loop needs no per-instruction checks.
 4. Blink uses software page tables, so guest addresses never need to match WebAssembly addresses.
-   A guest crash stops the run with the faulting address instead of killing the page.
+   A guest crash stops the run instead of killing the page. `crashReport()` describes it: the
+   module and offset, the instruction's bytes and disassembly (Blink's disassembler), registers,
+   likely return addresses found on the stack, and the last 24 system calls with their arguments
+   and results. `run.html` prints it with the names of the functions skipped so far, and its "Copy
+   log" button copies the whole log for a bug report.
 5. Hot code is translated to WebAssembly (see below).
 
 ## x86-64 to WebAssembly translator
@@ -128,7 +132,44 @@ Blink's interpreter differs for `inc`/`dec`/`neg`, and 64-bit code never reads i
 
 The lockstep test also found a bug in Blink itself: `cmpps`/`cmpss`/`cmppd`/`cmpsd` wrote the
 comparison result as the float -1.0 instead of an all-ones mask. `web/blink_overrides/ssefloat.c`
-is Blink's file with that fixed, and the build uses it in place of the original.
+is Blink's file with that fixed (and `comiss`/`ucomiss` clearing AF, as the CPU does), and the
+build uses it in place of the original.
+
+A translator bug found by the instruction tests below: a block that ended early at a 64-bit `imul`
+whose flags were needed kept the old instruction addresses, so the block jumped into the middle of
+an instruction afterwards. Blocks are now cut together with their address list and flag liveness
+is recomputed.
+
+## Instructions Blink lacked
+
+The PS5's CPU is an AMD Zen 2, and games are built for it. Blink raised SIGILL on several of its
+instructions. `web/blink_overrides/kyty_ops.c` adds them: MOVBE; BMI1 (`andn`, `bextr`, `blsi`,
+`blsmsk`, `blsr`); F16C (`vcvtph2ps`, `vcvtps2ph` with every rounding mode); AES-NI in legacy and
+VEX forms (128 and 256 bit); SHA (`sha1*`, `sha256*`); SSE4a `extrq` and `insertq` (clang uses them
+for byte shuffles on Zen 2); `xsavec`; and AMD's `clzero`, `monitorx` and `mwaitx`. The build
+copies a few Blink sources with exact text replacements (`kyty_patch_blink` in `CMakeLists.txt`),
+so the submodule stays untouched: `GetOp` is renamed so `kyty_ops.c` sees every opcode first, VEX
+instructions are offered to `kyty_ops.c` before Blink's own dispatch, `0F 78` is decoded with its
+two immediate bytes, `xrstor` accepts the compacted header `xsavec` writes, and `lzcnt` returns the
+count of leading zeros (Blink returned the index of the highest set bit).
+
+Three tests cover the instruction set, each run with the translator and with the interpreter:
+
+- `guest/cpu_ext_test.c` runs the added instructions on fixed and random inputs and compares with
+  the same program run natively (`tests/cpu_ext_expected.txt`). The AMD-only ones are checked
+  against the documented behaviour.
+- `guest/make_avx_test.py` generates `avx_test.c`, 299 AVX, AVX2, FMA, BMI2, ADX and SSE4.2
+  instruction forms on random inputs (NaNs, infinities and denormals included), compared with a
+  native run (`tests/avx_expected.txt`). It found the `lzcnt` and `ucomiss` bugs above. Left out
+  are `vrcpps`/`vrsqrtps`, whose approximations are the CPU maker's own, and NaN inputs to FMA,
+  where Blink returns a different NaN than the CPU.
+- `guest/isa_sweep.c` runs 268 Zen 2 instructions once each and checks none of them faults.
+
+```bash
+node web/tests/cpu_ext_test.mjs
+node web/tests/avx_test.mjs
+node web/tests/isa_sweep_test.mjs
+```
 
 ## Performance
 
@@ -200,14 +241,28 @@ exit handler in `rsi`.
 
 ### libkernel in the browser
 
-`src/hle_kernel.cpp` implements about 75 libkernel functions behind the import traps, following
+`src/hle_kernel.cpp` implements about 165 libkernel functions behind the import traps, following
 KytyPS5's versions in `src/libs/libKernel.cpp` and `src/kernel/` but reading and writing guest
 memory through `kyty_cpu_read`/`kyty_cpu_write`. They cover time (process time, TSC,
 `clock_gettime`, `gettimeofday`), `__error`, `__tls_get_addr`, the procparam, `exit`, threads (below),
-`pthread_once`, thread keys, flexible and direct memory (fresh zeroed mappings; Blink only backs
-pages that are touched) and files (`sceKernelOpen`/`Read`/`Write`/`Lseek`/`Stat`/`Fstat` on the
-in-browser file system, with `/app0` as the game folder and other mount points under `/ps5`).
-Writes to stdout and stderr show up in `run.html`'s log.
+`pthread_once`, thread keys, memory (below), modules and files (`sceKernelOpen`/`Read`/`Write`/
+`Lseek`/`Stat`/`Fstat` on the in-browser file system, with `/app0` as the game folder and other
+mount points under `/ps5`). Writes to stdout and stderr show up in `run.html`'s log.
+
+**Memory** follows `src/kernel/memory.cpp`: every mapping is recorded with its range, protection,
+kind (reserved, flexible, direct, pooled, stack) and name, so `sceKernelVirtualQuery`,
+`QueryMemoryProtection`, `IsStack` and the range names answer as on KytyPS5. Mapping honours
+`MAP_FIXED`, `MAP_NO_OVERWRITE` and the alignment in the flags, with 16 KiB pages and 448 MiB of
+flexible memory. Also there: `ReserveVirtualRange` (reserved pages fault until mapped),
+`Munmap`/`Mprotect`/`Mtypeprotect`, direct memory allocation, release and query, `BatchMap`/
+`BatchMap2`, memory pools (`Expand`, `Reserve`, `Commit`, `Decommit`, `Batch`, `GetBlockStats`),
+PRT apertures and page table stats. Mapped memory is always fresh: two mappings of the same direct
+memory don't share pages yet.
+
+**Modules.** `sceKernelGetModuleInfoForUnwind` gives libc's unwinder a module's name,
+`eh_frame_hdr`, `eh_frame` and loaded range, which C++ exceptions need. `GetModuleInfoFromAddr`,
+`GetModuleInfo`, `GetModuleList` and `sceKernelDlsym` (by symbol name, hashed to a NID as KytyPS5
+does) work on every loaded module.
 
 Game data files that weren't copied are registered with `addLazyFile(path, size)`. Opening one
 gives a file handle without touching the data; a read on it returns status 3 (`IO_WAIT`) from
@@ -429,14 +484,14 @@ pipeline (`tests/draw_test.mjs` checks this).
 ## Status
 
 What runs in the browser today: loading decrypted PS5 executables and the game's own modules,
-linking, TLS, about 190 libkernel, VideoOut, AGC, Pad, UserService and AudioOut functions, threads
+linking, TLS, about 220 libkernel, VideoOut, AGC, Pad, UserService and AudioOut functions, threads
 taking turns on one core, game files read on demand, CPU-drawn frames on the canvas, GPU draws and
 compute dispatches through WebGPU, sound through WebAudio and controller input, with x86-64 code
 translated to WebAssembly at roughly 400 million instructions per second.
 
 What doesn't: much of what the PS5 GPU draws (see "Not done yet" above), AudioOut2 and the other
-audio libraries, networking, the many other system libraries, AVX, and real parallelism. In
-practice a commercial game soon calls functions the browser build doesn't have. By default those
+audio libraries, networking, the many other system libraries, translating AVX code (it runs in
+the interpreter), and real parallelism. In practice a commercial game soon calls functions the browser build doesn't have. By default those
 return 0 and the game runs on, which gets it further but often into a crash or a wait that never
 ends; the log lists every function it skipped.
 
@@ -457,7 +512,7 @@ it on the host CPU. Running that in a browser needs:
 4. **Threads, audio, video and input** on top of Web Workers, Web Audio, WebCodecs and the Gamepad
    API, in place of host threads, OpenAL, FFmpeg and SDL3.
 
-5. **The system libraries.** The loader resolves a game's imports to traps, and about 75 simple
+5. **The system libraries.** The loader resolves a game's imports to traps, and about 165
    libkernel functions run behind them, but the rest of KytyPS5's library code can't run there
    yet. It dereferences guest pointers directly, because on the desktop
    guest and host addresses are the same, and here guest memory lives in Blink's page table. Each
