@@ -33,15 +33,17 @@ You need the [Emscripten SDK](https://emscripten.org/docs/getting_started/downlo
 3.22.1 or newer and Ninja.
 
 ```bash
-git submodule update --init 3rdparty/fmt 3rdparty/magic_enum web/third_party/blink
+git submodule update --init 3rdparty/fmt 3rdparty/magic_enum 3rdparty/SPIRV-Headers 3rdparty/xxHash web/third_party/blink
+rustup target add wasm32-unknown-unknown   # for spirv_to_wgsl.wasm (naga)
 source /path/to/emsdk/emsdk_env.sh
 
 emcmake cmake -S web -B _Build/web -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build _Build/web
 ```
 
-This produces `index.html`, `run.html`, `demo.elf`, `kyty_web.js` and `kyty_web.wasm` (about
-600 KB) in `_Build/web`.
+This produces `index.html`, `run.html`, `gpu.html`, `demo.elf`, `kyty_web.js`, `kyty_web.wasm`
+(about 2.5 MB with the shader recompiler) and `spirv_to_wgsl.wasm` (about 850 KB) in `_Build/web`.
+Without cargo the build skips `spirv_to_wgsl.wasm` and `gpu.html` can't run.
 
 To rebuild the guest test program you need clang and ld.lld:
 
@@ -281,6 +283,34 @@ packets whose effects the CPU can see: `WRITE_DATA`, `DMA_DATA` copies and fills
 are counted (shown in `run.html`'s stats) but not rendered: that is the WebGPU renderer and shader
 translation still to come. `guest/make_gpu_test.py` and `tests/gpu_test.mjs` check the packets.
 
+### Shaders: KytyPS5's recompiler, naga and WebGPU
+
+PS5 shaders are translated by KytyPS5's own shader recompiler (`src/graphics/shader/recompiler`,
+RDNA2 decode, control flow, IR passes and the SPIR-V back end), compiled into `kyty_web.wasm`
+unchanged apart from three web stand-ins:
+
+- `src/srt_walker_web.cpp` replaces `SrtWalker.cpp`. The desktop build JIT-compiles an x86 walker
+  over the shader's resource tables with Xbyak, which can't run in WebAssembly. The web version
+  keeps the validator and, for now, only resolves shaders that read no resource tables.
+- `shims/xbyak/xbyak.h` gives `ResourcePlan::srt_code` a type to point to.
+- `shims/graphics/host_gpu/renderer/cache/bufferCache.h` supplies the page constants the SPIR-V
+  back end needs instead of the Vulkan buffer cache.
+
+`compileShader(code, stage, wantIr)` (embind) returns the SPIR-V. `spirv_to_wgsl/` is a small Rust
+crate around [naga](https://github.com/gfx-rs/wgpu/tree/trunk/naga) that turns it into WGSL. It
+first drops the float-controls modes (denormal and rounding control) that WebGPU doesn't have.
+`src/gpu_web.mjs` ties the two together for WebGPU, caches the results and drops clip distances on
+devices without the `clip-distances` feature.
+
+`gpu.html` is the self test. Two hand-assembled RDNA2 shaders, a vertex shader that places a
+triangle by vertex index and a pixel shader that writes magenta, go through the whole path. The
+page draws them with WebGPU, reads the pixels back and checks them. `tests/shader_test.mjs` checks
+the recompiler and naga steps in Node.
+
+Not done yet: shaders that read resource tables (buffers, textures, constants), which is nearly
+every game shader and needs a WebAssembly version of the SRT walker; turning draw packets and GPU
+registers into WebGPU pipelines and render targets; and textures and PS5 tiling.
+
 ## Status
 
 What runs in the browser today: loading decrypted PS5 executables and the game's own modules,
@@ -288,7 +318,8 @@ linking, TLS, about 230 libkernel, VideoOut, Pad and UserService functions, thre
 on one core, game files read on demand, CPU-drawn frames on the canvas and controller input, with
 x86-64 code translated to WebAssembly at roughly 400 million instructions per second.
 
-What doesn't: anything drawn by the PS5 GPU (AGC command buffers and shaders), audio, networking,
+What doesn't: anything drawn by the PS5 GPU (command buffers are processed and simple shaders
+translate to WebGPU, but game draws are not rendered yet), audio, networking,
 the many other system libraries, AVX, and real parallelism. In practice a commercial game gets as
 far as its first GPU, audio or other unimplemented call, and stops there with the function named.
 

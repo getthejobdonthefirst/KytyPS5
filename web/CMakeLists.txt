@@ -49,11 +49,36 @@ target_compile_definitions(blink_cpu PUBLIC _GNU_SOURCE)
 set(KYTY_WEB_EH_FLAGS -fwasm-exceptions -sSUPPORT_LONGJMP=wasm)
 target_compile_options(blink_cpu PRIVATE -Wno-everything ${KYTY_WEB_EH_FLAGS})
 
+# KytyPS5's own shader recompiler (RDNA ISA -> IR -> SPIR-V), built for the browser. The x86
+# SRT walker is replaced by web/src/srt_walker_web.cpp and web/shims supplies the few host-GPU
+# definitions it names.
+file(GLOB_RECURSE KYTY_RECOMPILER_SOURCES ${KYTY_ROOT}/src/graphics/shader/recompiler/*.cpp)
+list(REMOVE_ITEM KYTY_RECOMPILER_SOURCES ${KYTY_ROOT}/src/graphics/shader/recompiler/ir/passes/SrtWalker.cpp)
+add_library(kyty_recompiler STATIC ${KYTY_RECOMPILER_SOURCES} src/srt_walker_web.cpp
+	${KYTY_ROOT}/src/graphics/shader/shaderPixelParameter.cpp
+	${KYTY_ROOT}/src/graphics/guest_gpu/gpu_format.cpp)
+set_target_properties(kyty_recompiler PROPERTIES CXX_STANDARD 23)
+target_include_directories(kyty_recompiler PUBLIC
+	${CMAKE_CURRENT_SOURCE_DIR}/shims
+	${CMAKE_CURRENT_SOURCE_DIR}/include
+	${CMAKE_CURRENT_SOURCE_DIR}
+	${CMAKE_CURRENT_SOURCE_DIR}/src
+	${KYTY_ROOT}/src
+	${KYTY_ROOT}/3rdparty/fmt/include
+	${KYTY_ROOT}/3rdparty/magic_enum/include
+	${KYTY_ROOT}/3rdparty/magic_enum/include/magic_enum
+	${KYTY_ROOT}/3rdparty/SPIRV-Headers/include
+	${KYTY_ROOT}/3rdparty/xxHash
+)
+target_compile_definitions(kyty_recompiler PUBLIC FMT_HEADER_ONLY)
+target_compile_options(kyty_recompiler PRIVATE ${KYTY_WEB_EH_FLAGS} -Wno-everything)
+
 add_executable(kyty_web
 	src/web_main.cpp
 	src/web_platform.cpp
 	src/guest_loader.cpp
 	src/hle_kernel.cpp
+	src/shader_web.cpp
 	src/guest_cpu.c
 	src/jit/translator.cpp
 	src/jit/sse.cpp
@@ -75,7 +100,8 @@ target_include_directories(kyty_web PRIVATE
 
 target_compile_definitions(kyty_web PRIVATE FMT_HEADER_ONLY)
 target_compile_options(kyty_web PRIVATE ${KYTY_WEB_EH_FLAGS})
-target_link_libraries(kyty_web PRIVATE blink_cpu)
+target_link_libraries(kyty_web PRIVATE blink_cpu kyty_recompiler)
+set_target_properties(kyty_web PROPERTIES CXX_STANDARD 23)
 
 target_link_options(kyty_web PRIVATE
 	${KYTY_WEB_EH_FLAGS}
@@ -93,6 +119,27 @@ target_link_options(kyty_web PRIVATE
 
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/index.html ${CMAKE_CURRENT_BINARY_DIR}/index.html COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/run.html ${CMAKE_CURRENT_BINARY_DIR}/run.html COPYONLY)
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/gpu.html ${CMAKE_CURRENT_BINARY_DIR}/gpu.html COPYONLY)
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/src/gpu_web.mjs ${CMAKE_CURRENT_BINARY_DIR}/gpu_web.mjs COPYONLY)
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/src/spirv_to_wgsl.mjs ${CMAKE_CURRENT_BINARY_DIR}/spirv_to_wgsl.mjs COPYONLY)
+
+# SPIR-V -> WGSL (naga) for WebGPU, built with Rust when cargo and the wasm32 target are present.
+find_program(CARGO cargo)
+if(CARGO)
+	set(S2W_DIR ${CMAKE_CURRENT_SOURCE_DIR}/spirv_to_wgsl)
+	add_custom_command(
+		OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/spirv_to_wgsl.wasm
+		COMMAND ${CARGO} build --release --target wasm32-unknown-unknown --manifest-path ${S2W_DIR}/Cargo.toml
+		        --target-dir ${CMAKE_CURRENT_BINARY_DIR}/spirv_to_wgsl_target
+		COMMAND ${CMAKE_COMMAND} -E copy
+		        ${CMAKE_CURRENT_BINARY_DIR}/spirv_to_wgsl_target/wasm32-unknown-unknown/release/spirv_to_wgsl.wasm
+		        ${CMAKE_CURRENT_BINARY_DIR}/spirv_to_wgsl.wasm
+		DEPENDS ${S2W_DIR}/Cargo.toml ${S2W_DIR}/src/lib.rs
+		COMMENT "Building spirv_to_wgsl.wasm (naga)")
+	add_custom_target(spirv_to_wgsl ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/spirv_to_wgsl.wasm)
+else()
+	message(WARNING "cargo not found: gpu.html needs spirv_to_wgsl.wasm (see web/spirv_to_wgsl)")
+endif()
 foreach(guest demo.elf sse_demo.elf import_test.elf)
 	if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/guest/${guest})
 		configure_file(${CMAKE_CURRENT_SOURCE_DIR}/guest/${guest} ${CMAKE_CURRENT_BINARY_DIR}/${guest} COPYONLY)

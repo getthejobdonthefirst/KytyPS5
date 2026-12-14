@@ -38,6 +38,10 @@ void Write(fmt::text_style /*style*/, std::string_view text) {
 	std::fflush(stdout);
 }
 
+void WriteToConsoleAndLog(std::string_view text) {
+	Write({}, text);
+}
+
 } // namespace Log
 
 // Packed-game archives (zarchive) are not supported in the web build yet. Every path is treated as

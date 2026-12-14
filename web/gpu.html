@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>KytyPS5 web: GPU self test</title>
+<style>
+body { font: 14px system-ui, sans-serif; margin: 24px; background: #111; color: #ddd; }
+canvas { background: #000; border: 1px solid #333; display: block; margin: 12px 0; }
+pre { background: #1b1b1b; padding: 10px; overflow: auto; max-height: 320px; font-size: 12px; }
+.ok { color: #6c6; } .bad { color: #e66; }
+</style>
+</head>
+<body>
+<h1>GPU self test</h1>
+<p>Two hand-written PS5 (RDNA2) shaders go through KytyPS5's shader recompiler, then naga to WGSL, then WebGPU.
+A magenta triangle below means the whole shader path works on this device.</p>
+<canvas id="screen" width="320" height="240"></canvas>
+<div id="status">Starting...</div>
+<h3>Vertex shader (WGSL)</h3><pre id="vs"></pre>
+<h3>Pixel shader (WGSL)</h3><pre id="ps"></pre>
+<script type="module">
+import createModule from './kyty_web.js';
+import { GpuWeb, TestShaders } from './gpu_web.mjs';
+const status = document.getElementById('status');
+const say = (text, ok) => { status.textContent = text; status.className = ok === undefined ? '' : ok ? 'ok' : 'bad'; };
+try {
+	const kyty = await createModule({ print: () => {}, printErr: () => {} });
+	const gpu = await GpuWeb.create(kyty);
+	// Render into a texture and read it back, then show it on a 2D canvas. Reading back lets the
+	// page check its own result, and it does not depend on WebGPU canvas presentation.
+	const canvas = document.getElementById('screen');
+	const [w, h] = [canvas.width, canvas.height];
+	const format = 'rgba8unorm';
+	const t0 = performance.now();
+	const pipeline = gpu.pipeline(TestShaders.vertex, TestShaders.pixel, format);
+	const ms = (performance.now() - t0).toFixed(1);
+	document.getElementById('vs').textContent = gpu.translate(TestShaders.vertex, 1).wgsl;
+	document.getElementById('ps').textContent = gpu.translate(TestShaders.pixel, 2).wgsl;
+	const target = gpu.device.createTexture({ size: [w, h], format,
+		usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+	const readback = gpu.device.createBuffer({ size: w * h * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+	const enc = gpu.device.createCommandEncoder();
+	const pass = enc.beginRenderPass({ colorAttachments: [{ view: target.createView(),
+		clearValue: { r: 0.05, g: 0.05, b: 0.1, a: 1 }, loadOp: 'clear', storeOp: 'store' }] });
+	pass.setPipeline(pipeline);
+	pass.draw(3);
+	pass.end();
+	enc.copyTextureToBuffer({ texture: target }, { buffer: readback, bytesPerRow: w * 4 }, [w, h]);
+	gpu.device.queue.submit([enc.finish()]);
+	await readback.mapAsync(GPUMapMode.READ);
+	const pixels = new Uint8ClampedArray(readback.getMappedRange().slice(0));
+	readback.unmap();
+	canvas.getContext('2d').putImageData(new ImageData(pixels, w, h), 0, 0);
+	const at = (x, y) => [...pixels.subarray((y * w + x) * 4, (y * w + x) * 4 + 4)];
+	const inside = at(w / 2 + 20, h / 2), outside = at(4, 4);
+	const drawn = inside[0] > 200 && inside[1] < 40 && inside[2] > 200 && outside[0] < 40;
+	if (!drawn) throw new Error(`triangle missing: inside ${inside}, outside ${outside}`);
+	window.gpuTest = { ok: true, adapter: gpu.adapterName, compileMs: ms, inside, outside };
+	say(`Drew the triangle on ${gpu.adapterName}. Shader translation took ${ms} ms.`, true);
+} catch (e) {
+	window.gpuTest = { ok: false, error: String(e) };
+	say('Failed: ' + e.message, false);
+}
+</script>
+</body>
+</html>

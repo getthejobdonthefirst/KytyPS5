@@ -1,0 +1,19 @@
+[package]
+name = "spirv_to_wgsl"
+version = "0.1.0"
+edition = "2021"
+description = "SPIR-V to WGSL translation for the KytyPS5 web build, using naga (wgpu)."
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+naga = { version = "31", default-features = false, features = ["spv-in", "wgsl-out"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
