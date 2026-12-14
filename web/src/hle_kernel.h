@@ -81,6 +81,18 @@ struct DrawRecord {
 	uint64_t rt_base = 0;
 	uint32_t rt_width = 0, rt_height = 0, rt_info = 0, rt_attrib3 = 0;
 	float    viewport[6] {}; // x scale, x offset, y scale, y offset, z scale, z offset
+	// Output merger state (pm4.h names).
+	uint32_t blend0 = 0;        // CB_BLEND0_CONTROL
+	float    blend_const[4] {}; // CB_BLEND_RED..ALPHA
+	uint32_t target_mask = 0xf; // CB_TARGET_MASK, target 0
+	uint32_t color_control = 0; // CB_COLOR_CONTROL
+	uint32_t mode_cntl = 0;     // PA_SU_SC_MODE_CNTL (culling, front face)
+	uint32_t depth_control = 0; // DB_DEPTH_CONTROL
+	uint32_t render_control = 0; // DB_RENDER_CONTROL
+	uint32_t z_info = 0;        // DB_Z_INFO
+	uint64_t z_write_base = 0, z_read_base = 0;
+	uint32_t depth_width = 0, depth_height = 0;
+	float    depth_clear = 0;   // DB_DEPTH_CLEAR
 };
 // Draws recorded since the last call (at most 4096 are kept).
 void TakeDraws(std::vector<DrawRecord>* out);

@@ -740,6 +740,11 @@ emscripten::val GetFrame() {
 	return arr;
 }
 
+// Guest address of the buffer the last flip showed (0 before the first flip).
+double FrameAddress() {
+	return static_cast<double>(g_frame.addr);
+}
+
 void SetPad(int buttons, int lx, int ly, int rx, int ry, int l2, int r2) {
 	WebHle::PadState p;
 	p.buttons = static_cast<uint32_t>(buttons);
@@ -831,6 +836,19 @@ emscripten::val TakeDraws() {
 		o.set("rtInfo", d.rt_info);
 		o.set("rtAttrib3", d.rt_attrib3);
 		o.set("viewport", emscripten::val(emscripten::typed_memory_view(6, d.viewport)).call<emscripten::val>("slice"));
+		o.set("blend0", d.blend0);
+		o.set("blendConst", emscripten::val(emscripten::typed_memory_view(4, d.blend_const)).call<emscripten::val>("slice"));
+		o.set("targetMask", d.target_mask);
+		o.set("colorControl", d.color_control);
+		o.set("modeCntl", d.mode_cntl);
+		o.set("depthControl", d.depth_control);
+		o.set("renderControl", d.render_control);
+		o.set("zInfo", d.z_info);
+		o.set("zReadBase", static_cast<double>(d.z_read_base));
+		o.set("zWriteBase", static_cast<double>(d.z_write_base));
+		o.set("depthWidth", d.depth_width);
+		o.set("depthHeight", d.depth_height);
+		o.set("depthClear", d.depth_clear);
 		out.call<void>("push", o);
 	}
 	return out;
@@ -855,6 +873,7 @@ EMSCRIPTEN_BINDINGS(kyty_web_guest) {
 	emscripten::function("hleCalls", &HleCalls);
 	emscripten::function("threadStats", &ThreadStats);
 	emscripten::function("getFrame", &GetFrame);
+	emscripten::function("frameAddress", &FrameAddress);
 	emscripten::function("gpuStats", &GpuStats);
 	emscripten::function("takeDraws", &TakeDraws);
 	emscripten::function("readShaderCode", &ReadShaderCode);

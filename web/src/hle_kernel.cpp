@@ -1180,6 +1180,21 @@ void GpuRecordDraw(uint32_t vertex_count, uint64_t index_addr) {
 	d.rt_info    = cx[P::CB_COLOR0_INFO];
 	d.rt_attrib3 = cx[P::CB_COLOR0_ATTRIB3];
 	for (int i = 0; i < 6; ++i) std::memcpy(&d.viewport[i], &cx[P::PA_CL_VPORT_XSCALE + i], 4);
+	d.blend0 = cx[P::CB_BLEND0_CONTROL];
+	for (int i = 0; i < 4; ++i) std::memcpy(&d.blend_const[i], &cx[P::CB_BLEND_RED + i], 4);
+	d.target_mask    = cx[P::CB_TARGET_MASK] & 0xfu;
+	d.color_control  = cx[P::CB_COLOR_CONTROL];
+	d.mode_cntl      = cx[P::PA_SU_SC_MODE_CNTL];
+	d.depth_control  = cx[P::DB_DEPTH_CONTROL];
+	d.render_control = cx[P::DB_RENDER_CONTROL];
+	d.z_info         = cx[P::DB_Z_INFO];
+	d.z_read_base    = (static_cast<uint64_t>(cx[P::DB_Z_READ_BASE]) << 8u) |
+	                   (static_cast<uint64_t>(cx[P::DB_Z_READ_BASE_HI] & 0xffu) << 40u);
+	d.z_write_base   = (static_cast<uint64_t>(cx[P::DB_Z_WRITE_BASE]) << 8u) |
+	                   (static_cast<uint64_t>(cx[P::DB_Z_WRITE_BASE_HI] & 0xffu) << 40u);
+	d.depth_width    = (cx[P::DB_DEPTH_SIZE_XY] & 0x3fffu) + 1u;
+	d.depth_height   = ((cx[P::DB_DEPTH_SIZE_XY] >> 16u) & 0x3fffu) + 1u;
+	std::memcpy(&d.depth_clear, &cx[P::DB_DEPTH_CLEAR], 4);
 	g_draws.push_back(d);
 }
 

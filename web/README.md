@@ -338,17 +338,26 @@ The PM4 front end in `hle_kernel.cpp` keeps the SH, context and uconfig register
 `INDEX_BASE`, `INDEX_TYPE` and `NUM_INSTANCES`. Each `DRAW_INDEX_AUTO` or `DRAW_INDEX_2`
 snapshots what a draw needs: the NGG vertex shader (`SPI_SHADER_PGM_*_ES`) and pixel shader
 addresses and user data, the pixel shader input setup, colour target 0 (`CB_COLOR0_*`), the
-viewport and the primitive type. `run.html` takes these records every frame, recompiles the
-shaders read from guest memory, renders into a WebGPU texture per guest colour target and shows
-the last one. `run.html?gpu-readback` shows frames through the 2D canvas instead, for browsers
+viewport, the primitive type, blending (`CB_BLEND0_CONTROL`, `CB_BLEND_*`), the write mask,
+culling (`PA_SU_SC_MODE_CNTL`) and the depth buffer and test (`DB_Z_INFO`, `DB_Z_*_BASE`,
+`DB_DEPTH_CONTROL`, `DB_RENDER_CONTROL` clears). `run.html` takes these records every frame,
+recompiles the shaders read from guest memory, renders into a WebGPU texture per guest colour
+target (8, 16 and 32-bit per channel, 10:10:10:2 and 11:11:10 layouts) and depth buffer, and
+caches pipelines by shader and state. When the game flips (`sceVideoOutSubmitFlip`) to a buffer
+the GPU rendered, that texture is shown directly; otherwise the buffer is read from guest memory
+as before. Programs that never flip show the last target drawn. `run.html?gpu-readback` shows frames through the 2D canvas instead, for browsers
 whose WebGPU canvas does not work (headless test runs).
 
 The "GPU command buffer draw test" program in `run.html` (from `guest/make_draw_test.py`)
-draws a triangle purely from its own command buffer; `tests/draw_test.mjs` checks the record.
+draws a triangle purely from its own command buffer three times, so that its red only reaches
+1.0 if both the depth test and blending work, then flips to it; `tests/draw_test.mjs` checks the
+records.
 
-Not done yet: depth and stencil, blending, colour targets other than 8-bit RGBA and more than one
-target, vertex buffers fetched without the shader, compute dispatches, and copying render
-targets back to guest memory for games that read them on the CPU.
+Not done yet: stencil, scissors, more than one colour target, dual-source blending, colour
+targets with unusual channel orders, shaders that write integer targets, compute dispatches,
+render targets used as textures by later draws, and copying render targets back to guest memory
+for games that read them on the CPU. Shaders are compiled per set of user data values, which
+games change often, so a real game would recompile far too much.
 
 ## Status
 

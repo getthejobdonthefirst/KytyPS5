@@ -11,7 +11,7 @@ export class GpuWeb {
 		if (!navigator.gpu) throw new Error('This browser has no WebGPU (navigator.gpu is missing).');
 		const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'low-power' });
 		if (!adapter) throw new Error('WebGPU found no usable GPU adapter.');
-		const wanted = ['clip-distances'].filter((f) => adapter.features.has(f));
+		const wanted = ['clip-distances', 'rg11b10ufloat-renderable'].filter((f) => adapter.features.has(f));
 		const device = await adapter.requestDevice({ requiredFeatures: wanted });
 		const spirvToWgsl = await loadSpirvToWgsl(wasmUrl);
 		return new GpuWeb(kyty, adapter, device, spirvToWgsl);
@@ -32,7 +32,10 @@ export class GpuWeb {
 		this.kyty = kyty;
 		for (const t of this.targets?.values() ?? []) t.texture.destroy();
 		this.cache = new Map();
+		for (const t of this.depthTargets?.values() ?? []) t.texture.destroy();
 		this.targets = new Map(); // guest render target address -> { texture, width, height, format }
+		this.depthTargets = new Map(); // guest depth buffer address -> { texture, width, height, format }
+		this.pipelines = new Map();
 		this.lastTarget = null;
 		this.drawErrors = new Map(); // message -> count
 		this.stats = { compiled: 0, failed: 0 };
@@ -60,7 +63,7 @@ export class GpuWeb {
 		let wgsl = out.wgsl;
 		if (!this.clipDistances) wgsl = dropClipDistances(wgsl);
 		const module = this.device.createShaderModule({ code: wgsl });
-		const entry = { wgsl, module, spirvWords: compiled.spirv.length, bindings: out.bindings, resources: compiled.bindings };
+		const entry = { id: this.cache.size + 1, wgsl, module, spirvWords: compiled.spirv.length, bindings: out.bindings, resources: compiled.bindings };
 		this.cache.set(key, entry);
 		this.stats.compiled++;
 		return entry;
@@ -114,9 +117,7 @@ export class GpuWeb {
 
 	// The WebGPU texture standing in for a guest color target (CB_COLOR0_*).
 	target(d) {
-		const colorFormat = (d.rtInfo >>> 2) & 0x1f, numberType = (d.rtInfo >>> 8) & 7, swap = (d.rtInfo >>> 11) & 3;
-		if (colorFormat !== 0xa) throw new Error(`color target format ${colorFormat} not supported yet`);
-		const format = swap === 1 ? (numberType === 6 ? 'bgra8unorm-srgb' : 'bgra8unorm') : (numberType === 6 ? 'rgba8unorm-srgb' : 'rgba8unorm');
+		const format = colorTargetFormat(d.rtInfo, this.device.features);
 		const key = d.rtBase;
 		let t = this.targets.get(key);
 		if (!t || t.width !== d.rtWidth || t.height !== d.rtHeight || t.format !== format) {
@@ -125,6 +126,27 @@ export class GpuWeb {
 			t = { texture, width: d.rtWidth, height: d.rtHeight, format, address: key, fresh: true };
 			this.targets.set(key, t);
 		}
+		return t;
+	}
+
+	// The WebGPU depth texture for a guest depth buffer (DB_Z_INFO, DB_Z_WRITE_BASE), or null when
+	// the draw doesn't test or write depth.
+	depthTarget(d) {
+		if (!(d.depthControl & 2) && !(d.renderControl & 1)) return null;
+		const zFormat = d.zInfo & 3;
+		const format = zFormat === 1 ? 'depth16unorm' : zFormat === 3 ? 'depth32float' : null;
+		const key = d.zWriteBase || d.zReadBase;
+		if (!format || !key) return null;
+		// Depth buffers match their colour target in size; DB_DEPTH_SIZE_XY covers older setups.
+		const width = d.depthWidth > 1 ? d.depthWidth : d.rtWidth, height = d.depthHeight > 1 ? d.depthHeight : d.rtHeight;
+		let t = this.depthTargets.get(key);
+		if (!t || t.width !== width || t.height !== height || t.format !== format) {
+			t?.texture.destroy();
+			const texture = this.device.createTexture({ size: [width, height], format, usage: GPUTextureUsage.RENDER_ATTACHMENT });
+			t = { texture, width, height, format, address: key, fresh: true };
+			this.depthTargets.set(key, t);
+		}
+		if (t.width !== d.rtWidth || t.height !== d.rtHeight) return null; // WebGPU needs equal sizes
 		return t;
 	}
 
@@ -158,23 +180,53 @@ export class GpuWeb {
 		const ps = this.translate(psCode, ShaderStage.Pixel, { userData: d.psUserData, shaderBase: d.psAddr,
 			pixel: { inputNum: d.psInControl & 0x3f, settings: d.psInputCntl, inputAddr: d.psInputAddr } });
 		const strip = topology.endsWith('strip') && d.indexAddr ? { stripIndexFormat: d.indexType ? 'uint32' : 'uint16' } : {};
-		const pipeline = this.device.createRenderPipeline({
-			layout: 'auto',
-			vertex: { module: vs.module, entryPoint: 'main' },
-			fragment: { module: ps.module, entryPoint: 'main', targets: [{ format: target.format }] },
-			primitive: { topology, ...strip },
-		});
+		const blend = /int$|32float/.test(target.format) ? null : blendState(d.blend0);
+		const writeMask = d.targetMask ?? 0xf;
+		const cull = ((d.modeCntl & 1) ? 1 : 0) | ((d.modeCntl & 2) ? 2 : 0);
+		const primitive = { topology, ...strip, frontFace: (d.modeCntl & 4) ? 'cw' : 'ccw',
+			cullMode: cull === 1 ? 'front' : cull === 2 ? 'back' : 'none' };
+		if (cull === 3) return; // both faces culled: nothing to draw
+		const depth = this.depthTarget(d);
+		const depthStencil = depth && {
+			format: depth.format,
+			depthWriteEnabled: !!(d.depthControl & 4),
+			depthCompare: ['never', 'less', 'equal', 'less-equal', 'greater', 'not-equal', 'greater-equal', 'always'][(d.depthControl >>> 4) & 7],
+		};
+		const pipeKey = [vs.id, ps.id, target.format, topology, strip.stripIndexFormat || '', d.blend0 >>> 0, writeMask,
+			primitive.frontFace, primitive.cullMode, depth ? `${depth.format}:${depthStencil.depthWriteEnabled}:${depthStencil.depthCompare}` : ''].join('|');
+		let pipeline = this.pipelines.get(pipeKey);
+		if (!pipeline) {
+			pipeline = this.device.createRenderPipeline({
+				layout: 'auto',
+				vertex: { module: vs.module, entryPoint: 'main' },
+				fragment: { module: ps.module, entryPoint: 'main', targets: [{ format: target.format, writeMask, ...(blend ? { blend } : {}) }] },
+				primitive,
+				...(depthStencil ? { depthStencil } : {}),
+			});
+			this.pipelines.set(pipeKey, pipeline);
+		}
 		const entries = [...this.bindingEntries(vs), ...this.bindingEntries(ps)];
-		const pass = encoder.beginRenderPass({ colorAttachments: [{ view: target.texture.createView(),
-			loadOp: target.fresh ? 'clear' : 'load', clearValue: { r: 0, g: 0, b: 0, a: 1 }, storeOp: 'store' }] });
+		const depthClear = depth && (d.renderControl & 1);
+		const pass = encoder.beginRenderPass({
+			colorAttachments: [{ view: target.texture.createView(),
+				loadOp: target.fresh ? 'clear' : 'load', clearValue: { r: 0, g: 0, b: 0, a: 1 }, storeOp: 'store' }],
+			...(depth ? { depthStencilAttachment: { view: depth.texture.createView(),
+				depthLoadOp: depthClear || depth.fresh ? 'clear' : 'load', depthClearValue: Math.min(1, Math.max(0, d.depthClear)),
+				depthStoreOp: 'store' } } : {}),
+		});
 		target.fresh = false;
+		if (depth) depth.fresh = false;
+		if (blend && usesConstant(d.blend0)) pass.setBlendConstant([...d.blendConst]);
 		pass.setPipeline(pipeline);
 		if (entries.length) pass.setBindGroup(0, this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries }));
 		const [xs, xo, ys, yo] = d.viewport;
 		if (xs !== 0 && ys !== 0) {
 			const x = Math.max(0, xo - Math.abs(xs)), y = Math.max(0, yo - Math.abs(ys));
 			const w = Math.min(target.width - x, 2 * Math.abs(xs)), h = Math.min(target.height - y, 2 * Math.abs(ys));
-			if (w > 0 && h > 0) pass.setViewport(x, y, w, h, 0, 1);
+			const z0 = d.viewport[5], z1 = d.viewport[5] + d.viewport[4];
+			const clamp = (v) => Math.min(1, Math.max(0, Number.isFinite(v) ? v : 0));
+			const minZ = clamp(Math.min(z0, z1)), maxZ = clamp(Math.max(z0, z1));
+			if (w > 0 && h > 0) pass.setViewport(x, y, w, h, minZ, maxZ === minZ && maxZ === 0 ? 1 : maxZ);
 		}
 		if (d.indexAddr) {
 			const bytes = d.vertexCount * (d.indexType ? 4 : 2);
@@ -193,19 +245,21 @@ export class GpuWeb {
 
 	// Shows a render target on a WebGPU canvas context.
 	present(context, target = this.lastTarget) {
-		if (!target) return false;
+		if (!target || /int$/.test(target.format)) return false; // integer targets can't be shown as colour
 		if (!this.blit) {
 			const module = this.device.createShaderModule({ code: `
 @group(0) @binding(0) var src: texture_2d<f32>;
-@group(0) @binding(1) var smp: sampler;
 struct Out { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 @vertex fn vs(@builtin(vertex_index) i: u32) -> Out {
 	let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
 	return Out(vec4f(p * vec2f(2, -2) + vec2f(-1, 1), 0, 1), p);
 }
-@fragment fn fs(o: Out) -> @location(0) vec4f { return textureSample(src, smp, o.uv); }` });
+@fragment fn fs(o: Out) -> @location(0) vec4f {
+	let size = vec2f(textureDimensions(src));
+	return textureLoad(src, vec2i(min(o.uv * size, size - 1)), 0);
+}` });
 			const format = navigator.gpu.getPreferredCanvasFormat();
-			this.blit = { format, sampler: this.device.createSampler({ magFilter: 'linear', minFilter: 'linear' }),
+			this.blit = { format,
 				pipeline: this.device.createRenderPipeline({ layout: 'auto', vertex: { module, entryPoint: 'vs' },
 					fragment: { module, entryPoint: 'fs', targets: [{ format }] } }) };
 			context.configure({ device: this.device, format, alphaMode: 'opaque' });
@@ -214,7 +268,7 @@ struct Out { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		const pass = encoder.beginRenderPass({ colorAttachments: [{ view: context.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store' }] });
 		pass.setPipeline(this.blit.pipeline);
 		pass.setBindGroup(0, this.device.createBindGroup({ layout: this.blit.pipeline.getBindGroupLayout(0),
-			entries: [{ binding: 0, resource: target.texture.createView() }, { binding: 1, resource: this.blit.sampler }] }));
+			entries: [{ binding: 0, resource: target.texture.createView() }] }));
 		pass.draw(3);
 		pass.end();
 		this.device.queue.submit([encoder.finish()]);
@@ -224,6 +278,7 @@ struct Out { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 	// Reads a render target back as RGBA bytes (for tests).
 	async readTarget(target = this.lastTarget) {
 		const { width, height } = target;
+		if (!/^(rgba8|bgra8|rgb10a2unorm)/.test(target.format)) throw new Error(`readTarget reads 4-byte formats only, not ${target.format}`);
 		const bytesPerRow = Math.ceil(width * 4 / 256) * 256;
 		const buffer = this.device.createBuffer({ size: bytesPerRow * height, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
 		const encoder = this.device.createCommandEncoder();
@@ -286,6 +341,55 @@ struct Out { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 			primitive: { topology: 'triangle-list' },
 		});
 	}
+}
+
+// CB_COLOR0_INFO -> WebGPU texture format. Channel layouts and types are KytyPS5's
+// Prospero::ChannelLayout / ChannelType (gpu_defs.h); swap is ChannelOrder.
+const TARGET_FORMATS = {
+	1: { 0: 'r8unorm', 1: 'r8snorm', 4: 'r8uint', 5: 'r8sint' },
+	2: { 4: 'r16uint', 5: 'r16sint', 7: 'r16float' },
+	3: { 0: 'rg8unorm', 1: 'rg8snorm', 4: 'rg8uint', 5: 'rg8sint' },
+	4: { 4: 'r32uint', 5: 'r32sint', 7: 'r32float' },
+	5: { 4: 'rg16uint', 5: 'rg16sint', 7: 'rg16float' },
+	6: { 7: 'rg11b10ufloat' },
+	8: { 0: 'rgb10a2unorm', 4: 'rgb10a2uint' },
+	10: { 0: 'rgba8unorm', 1: 'rgba8snorm', 4: 'rgba8uint', 5: 'rgba8sint', 6: 'rgba8unorm-srgb' },
+	11: { 4: 'rg32uint', 5: 'rg32sint', 7: 'rg32float' },
+	12: { 4: 'rgba16uint', 5: 'rgba16sint', 7: 'rgba16float' },
+	14: { 4: 'rgba32uint', 5: 'rgba32sint', 7: 'rgba32float' },
+};
+export function colorTargetFormat(info, features = new Set()) {
+	const layout = (info >>> 2) & 0x1f, type = (info >>> 8) & 7, swap = (info >>> 11) & 3;
+	let format = TARGET_FORMATS[layout]?.[type];
+	if (!format) throw new Error(`color target layout ${layout} type ${type} not supported yet`);
+	if (format === 'rg11b10ufloat' && !features.has('rg11b10ufloat-renderable')) throw new Error('rg11b10ufloat targets need a GPU feature this device lacks');
+	if (swap === 1 && layout === 10 && (type === 0 || type === 6)) format = format.replace('rgba8', 'bgra8');
+	else if (swap !== 0 && layout !== 1 && layout !== 2 && layout !== 4) throw new Error(`color target channel order ${swap} not supported yet`);
+	return format;
+}
+
+// CB_BLEND0_CONTROL -> WebGPU blend state (null when blending is off). Factors and ops are
+// KytyPS5's Prospero::BlendFactor / BlendOp (gpu_defs.h).
+const BLEND_FACTORS = { 0: 'zero', 1: 'one', 2: 'src', 3: 'one-minus-src', 4: 'src-alpha', 5: 'one-minus-src-alpha',
+	6: 'dst-alpha', 7: 'one-minus-dst-alpha', 8: 'dst', 9: 'one-minus-dst', 10: 'src-alpha-saturated',
+	13: 'constant', 14: 'one-minus-constant', 19: 'constant', 20: 'one-minus-constant' };
+const BLEND_OPS = ['add', 'subtract', 'min', 'max', 'reverse-subtract'];
+function blendComponent(src, op, dst) {
+	const operation = BLEND_OPS[op];
+	if (!operation) throw new Error(`blend op ${op} not supported`);
+	if (operation === 'min' || operation === 'max') return { operation, srcFactor: 'one', dstFactor: 'one' };
+	const srcFactor = BLEND_FACTORS[src], dstFactor = BLEND_FACTORS[dst];
+	if (!srcFactor || !dstFactor) throw new Error(`blend factor ${srcFactor ? dst : src} (dual source) not supported yet`);
+	return { operation, srcFactor, dstFactor };
+}
+export function blendState(control) {
+	if (!((control >>> 30) & 1)) return null;
+	const color = blendComponent(control & 0x1f, (control >>> 5) & 7, (control >>> 8) & 0x1f);
+	const alpha = (control >>> 29) & 1 ? blendComponent((control >>> 16) & 0x1f, (control >>> 21) & 7, (control >>> 24) & 0x1f) : color;
+	return { color, alpha };
+}
+function usesConstant(control) {
+	return [control & 0x1f, (control >>> 8) & 0x1f, (control >>> 16) & 0x1f, (control >>> 24) & 0x1f].some((f) => f === 13 || f === 14 || f === 19 || f === 20);
 }
 
 // Devices without the clip-distances feature: the recompiler's clip distance only culls

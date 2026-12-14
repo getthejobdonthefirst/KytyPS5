@@ -17,13 +17,24 @@ m.FS.mkdirTree('/app0');
 m.FS.writeFile('/app0/eboot.bin', fs.readFileSync(path.join(dir, 'eboot.bin')));
 const r = JSON.parse(m.loadGuest('/app0/eboot.bin'));
 assert.ok(r.ok, r.error);
+// The program submits, flips to its colour target (PRESENT status 4) and exits (HLE call 4).
+assert.strictEqual(m.runGuest(1e6), 4);
+assert.strictEqual(m.frameAddress(), 0x800000000 + 0x2000 + 0x1000, 'flip shows the colour target');
 assert.strictEqual(m.runGuest(1e6), 1);
 assert.strictEqual(m.hleIndex(), 4);
 
 const BASE = 0x800000000, DATA = 0x2000;
 const draws = m.takeDraws();
-assert.strictEqual(draws.length, 1);
+assert.strictEqual(draws.length, 3);
 const d = draws[0];
+// Output merger state of the three draws (see make_draw_test.py).
+assert.strictEqual(d.targetMask, 0xf);
+assert.strictEqual(d.zInfo & 3, 3);
+assert.strictEqual(d.zWriteBase, BASE + DATA + 0x11000);
+assert.deepStrictEqual([d.depthWidth, d.depthHeight, d.depthClear], [64, 64, 1]);
+assert.deepStrictEqual(draws.map((x) => x.renderControl & 1), [1, 0, 0]);
+assert.deepStrictEqual(draws.map((x) => (x.depthControl >>> 4) & 7), [1, 1, 3]);
+assert.deepStrictEqual(draws.map((x) => x.blend0 >>> 30), [0, 1, 1]);
 assert.strictEqual(d.vsAddr, BASE + DATA + 0x800);
 assert.strictEqual(d.psAddr, BASE + DATA + 0x900);
 assert.strictEqual(d.vertexCount, 3);

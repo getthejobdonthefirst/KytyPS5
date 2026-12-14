@@ -168,6 +168,21 @@ function present(addr, width, height) {
 
 // A frame the program submitted with sceVideoOutSubmitFlip.
 function presentFrame() {
+	// A flipped buffer the GPU rendered into is shown straight from its WebGPU texture.
+	if (gpu) {
+		flushDraws();
+		const target = gpu.targets.get(kyty.frameAddress());
+		if (target) {
+			gpuFlipSeen = true;
+			showGpuTarget(target);
+			frames++;
+			return;
+		}
+	}
+	if (!$('gpu-screen').hidden) {
+		$('gpu-screen').hidden = true;
+		$('screen').hidden = false;
+	}
 	const f = kyty.getFrame();
 	if (!f) return;
 	const [width, height, rgba] = f;
@@ -181,15 +196,15 @@ function presentFrame() {
 	frames++;
 }
 
-// Runs the guest until it presents a frame, exits, faults or uses up this tick's budget.
 // WebGPU renderer for the draws games record in their command buffers. It is created per
 // module, since it reads shaders and textures from that module's guest memory.
 let gpu = null, gpuCtx = null, gpuFailed = false;
 // ?gpu-readback copies frames to the 2D canvas instead of presenting through WebGPU, for
 // browsers (such as headless test runs) whose WebGPU canvas does not work.
 const gpuReadback = new URLSearchParams(location.search).has('gpu-readback');
-let readbackBusy = false;
+let readbackBusy = false, gpuFlipSeen = false;
 async function ensureGpu() {
+	gpuFlipSeen = false;
 	$('gpu-screen').hidden = true;
 	$('screen').hidden = false;
 	if (gpu) { gpu.reset(kyty); return; }
@@ -206,32 +221,39 @@ async function ensureGpu() {
 	}
 }
 
+// Renders the draws recorded since the last call. Until the game flips a frame, the last
+// colour target drawn is shown (simple test programs never flip).
 function flushDraws() {
 	const draws = kyty.takeDraws();
 	if (!gpu || !draws.length) return;
 	gpu.executeDraws(draws);
-	if (!gpu.lastTarget) return;
+	if (!gpuFlipSeen && gpu.lastTarget) showGpuTarget(gpu.lastTarget);
+}
+
+function showGpuTarget(target) {
 	if (gpuReadback) {
 		if (readbackBusy) return;
 		readbackBusy = true;
-		gpu.readTarget().then(({ width, height, format, data }) => {
+		gpu.readTarget(target).then(({ width, height, format, data }) => {
 			if (format.startsWith('bgra')) for (let i = 0; i < data.length; i += 4) [data[i], data[i + 2]] = [data[i + 2], data[i]];
 			canvas.width = width;
 			canvas.height = height;
+			imageData = null;
 			ctx.putImageData(new ImageData(new Uint8ClampedArray(data.buffer), width, height), 0, 0);
 		}).catch((e) => log(`\nGPU readback failed: ${e.message ?? e}\n`)).finally(() => { readbackBusy = false; });
 		return;
 	}
 	const c = $('gpu-screen');
-	if (c.width !== gpu.lastTarget.width || c.height !== gpu.lastTarget.height) {
-		c.width = gpu.lastTarget.width;
-		c.height = gpu.lastTarget.height;
+	if (c.width !== target.width || c.height !== target.height) {
+		c.width = target.width;
+		c.height = target.height;
 	}
 	c.hidden = false;
 	$('screen').hidden = true;
-	gpu.present(gpuCtx);
+	gpu.present(gpuCtx, target);
 }
 
+// Runs the guest until it presents a frame, exits, faults or uses up this tick's budget.
 function tick(gen) {
 	if (!running || gen !== generation) return;
 	try {
