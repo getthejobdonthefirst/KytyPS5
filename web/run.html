@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>KytyPS5 Web PoC: run guest code</title>
+<meta name="claude:search" content="A test bench for a WebAssembly port of the KytyPS5 emulator. It runs small x86-64 test programs, or game files the viewer picks from their own folder, and shows frames on a canvas, GPU draws through WebGPU and sound through WebAudio, with a log of system calls and stats. Also called a browser emulator test page.">
 <style>
 	:root { color-scheme: light dark; font-family: system-ui, sans-serif; }
 	body { max-width: 960px; margin: 0 auto; padding: 1rem; line-height: 1.4; }
@@ -217,7 +218,7 @@ function presentFrame() {
 
 // WebGPU renderer for the draws games record in their command buffers. It is created per
 // module, since it reads shaders and textures from that module's guest memory.
-let gpu = null, gpuCtx = null, gpuFailed = false;
+let gpu = null, gpuCtx = null, gpuFailed = false, gpuError = '';
 // ?gpu-readback copies frames to the 2D canvas instead of presenting through WebGPU, for
 // browsers (such as headless test runs) whose WebGPU canvas does not work.
 const gpuReadback = new URLSearchParams(location.search).has('gpu-readback');
@@ -238,6 +239,7 @@ async function ensureGpu() {
 		if (gpuReadback) log('Showing GPU frames by reading them back to the CPU (slow, for testing).\n');
 	} catch (e) {
 		gpuFailed = true;
+		gpuError = String(e.message ?? e).replace(/\.$/, '');
 		log(`WebGPU unavailable, game draws will not be shown: ${e.message ?? e}\n`);
 	}
 }
@@ -439,6 +441,7 @@ let bytesRead = 0;
 
 function describeGpu() {
 	const [submits, packets, draws, dispatches] = kyty.gpuStats().split('/').map(Number);
+	if (gpuFailed) return `GPU draws not shown: ${gpuError}` + (submits ? ` (${draws} draws, ${dispatches} dispatches skipped)` : '');
 	if (!submits) return 'no GPU work';
 	let text = `GPU: ${submits} submits, ${packets} packets, ${draws} draws (${gpu?.stats.drawn || 0} drawn), ${dispatches} dispatches`;
 	if (gpu?.drawErrors.size) {
@@ -515,11 +518,23 @@ async function start(bytes, name, keepModule = false) {
 	requestAnimationFrame(() => tick(gen));
 }
 
+// The bundled programs are .elf files next to this page. For hosts that can't serve .elf files,
+// tools/stage_site.py puts them in a module instead and points this at it.
+const PROGRAM_BUNDLE = null;
+async function readBundled(name) {
+	if (PROGRAM_BUNDLE) {
+		const { default: programs } = await import(PROGRAM_BUNDLE);
+		return Uint8Array.from(atob(programs[name]), (c) => c.charCodeAt(0));
+	}
+	const res = await fetch(name);
+	if (!res.ok) throw new Error(`could not load ${name} (${res.status})`);
+	return new Uint8Array(await res.arrayBuffer());
+}
+
 let current = { bytes: null, name: '' };
 async function loadBundled(name) {
 	running = false;
-	const res = await fetch(name);
-	current = { bytes: new Uint8Array(await res.arrayBuffer()), name };
+	current = { bytes: await readBundled(name), name };
 	await start(current.bytes, current.name);
 }
 
@@ -608,7 +623,8 @@ function describeGame() {
 	const dataNote = gameData.size
 		? `<p>Plus ${gameData.size} data files (${(dataSize / 1073741824).toFixed(2)} GB) left in your folder and read on demand.</p>`
 		: '<p class="note">Data files outside <code>sce_module</code> and <code>sce_sys</code> are not available until you pick or reconnect the folder.</p>';
-	info.innerHTML = `<p><b>${escapeHtml(title.trim() || 'Game files')}</b>, ${gameFiles.length} files</p>` + dataNote +
+	const keptNote = gameKeptForVisit ? '<p class="note">This page can\'t store files here, so they are kept only until you leave it.</p>' : '';
+	info.innerHTML = `<p><b>${escapeHtml(title.trim() || 'Game files')}</b>, ${gameFiles.length} files</p>` + keptNote + dataNote +
 		(gameFiles.some((f) => /^eboot\.bin$/i.test(f.rel)) ? '' : '<p>No <code>eboot.bin</code> in this folder.</p>') +
 		`<table><tr><th>File</th><th>Size</th><th>What the loader sees</th></tr>${rows}</table>`;
 }
@@ -628,6 +644,8 @@ $('game-folder').addEventListener('change', async (e) => {
 });
 
 // Copies the core files of a game folder listing into OPFS and keeps the rest as on-demand files.
+// Where the browser gives this page no OPFS (a sandboxed frame), the files are kept for this visit.
+let gameKeptForVisit = false;
 async function storeGame(all) {
 	const picked = all.filter(({ rel }) => isGameFile(rel));
 	if (picked.length === 0) {
@@ -635,15 +653,21 @@ async function storeGame(all) {
 		return;
 	}
 	$('game-info').innerHTML = `<p>Copying ${picked.length} files…</p>`;
-	const root = await navigator.storage.getDirectory();
-	await root.removeEntry('kyty-game', { recursive: true }).catch(() => {});
-	const dir = await gameDir();
+	let dir = null;
+	try {
+		const root = await navigator.storage.getDirectory();
+		await root.removeEntry('kyty-game', { recursive: true }).catch(() => {});
+		dir = await gameDir();
+	} catch {
+		dir = null;
+	}
 	gameFiles = [];
 	for (const { rel, file } of picked) {
 		const bytes = new Uint8Array(await (await file()).arrayBuffer());
-		await writeOpfs(dir, rel, bytes);
+		if (dir) await writeOpfs(dir, rel, bytes).catch(() => { dir = null; });
 		gameFiles.push({ rel, bytes });
 	}
+	gameKeptForVisit = !dir;
 	gameData = new Map(all.filter(({ rel }) => !isGameFile(rel)).map((e) => [e.rel, e]));
 	describeGame();
 }
@@ -688,16 +712,19 @@ async function useLinkedFolder(handle, copyCore) {
 	$('game-reconnect').hidden = true;
 }
 
-if ('showDirectoryPicker' in window) {
+// Browsers offer the folder picker to top-level pages only.
+const canLinkFolder = 'showDirectoryPicker' in window && window.self === window.top;
+if (canLinkFolder) {
 	$('game-link').hidden = false;
 	$('game-link').addEventListener('click', async () => {
 		let handle;
 		try {
 			handle = await window.showDirectoryPicker({ id: 'kyty-game', mode: 'read' });
-		} catch {
-			return; // cancelled
+		} catch (e) {
+			if (e?.name !== 'AbortError') log(`\nThe folder picker didn't open (${e.message ?? e}). Use the "Game folder" box instead.\n`);
+			return;
 		}
-		await saveLinkedFolder(handle);
+		await saveLinkedFolder(handle).catch(() => {});
 		await useLinkedFolder(handle, true);
 	});
 	$('game-reconnect').addEventListener('click', async () => {
@@ -709,8 +736,12 @@ if ('showDirectoryPicker' in window) {
 }
 
 $('game-forget').addEventListener('click', async () => {
-	const root = await navigator.storage.getDirectory();
-	await root.removeEntry('kyty-game', { recursive: true }).catch(() => {});
+	try {
+		const root = await navigator.storage.getDirectory();
+		await root.removeEntry('kyty-game', { recursive: true }).catch(() => {});
+	} catch {
+		// no OPFS here: the files were only in memory
+	}
 	await forgetLinkedFolder();
 	gameFiles = [];
 	gameData = new Map();
@@ -743,7 +774,7 @@ async function loadStoredGame() {
 	}
 	describeGame();
 	// A linked folder can be read again without asking only if the browser kept the permission.
-	const handle = 'showDirectoryPicker' in window ? await loadLinkedFolder() : undefined;
+	const handle = canLinkFolder ? await loadLinkedFolder() : undefined;
 	if (handle) {
 		if ((await handle.queryPermission({ mode: 'read' })) === 'granted') await useLinkedFolder(handle, false);
 		else $('game-reconnect').hidden = false;

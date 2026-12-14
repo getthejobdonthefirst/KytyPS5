@@ -61,6 +61,11 @@ python3 -m http.server 8000
 ```
 
 Then open <http://localhost:8000/run.html>. On a Chromebook, any static host such as GitHub Pages works too.
+`python3 web/tools/stage_site.py _Build/web <folder>` puts the pages in one folder for a host,
+with the run page as `index.html`. Hosts that serve only common file types get the test programs
+in `programs.js` instead of `.elf` files, and `.js` in place of `.mjs`. The run page also works
+inside a sandboxed frame: there the folder picker button is hidden, and if the browser gives the
+page no storage, a picked game folder's files are kept only for the visit.
 
 ## How guest code runs
 
