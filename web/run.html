@@ -48,12 +48,16 @@
 	<h2>Your game files</h2>
 	<p class="note">
 		Choose the folder of a PS5 game you dumped from your own console. KytyPS5 implements the
-		system libraries itself, so no firmware is needed: it uses the game's <code>eboot.bin</code>,
-		the modules in <code>sce_module/</code> and <code>sce_sys/param.json</code>. Only those files
-		are copied, into this browser's private storage, so you don't have to pick the folder again.
+		system libraries itself, so no firmware is needed. The game's <code>eboot.bin</code>, the
+		modules in <code>sce_module/</code> and <code>sce_sys/param.json</code> are copied into this
+		browser's private storage. Everything else stays in your folder and is read when the game
+		asks for it, so big games don't need copying. With "Link game folder" the browser remembers
+		the folder; with the plain folder picker you pick it again on each visit to run data files.
 		Nothing is uploaded to a server.
 	</p>
 	<p>
+		<button id="game-link" hidden>Link game folder</button>
+		<button id="game-reconnect" hidden>Reconnect game folder</button>
 		<label>Game folder: <input type="file" id="game-folder" webkitdirectory></label>
 		<button id="game-run" disabled>Run eboot.bin</button>
 		<button id="game-forget" disabled>Forget files</button>
@@ -67,7 +71,7 @@ import createKyty from './kyty_web.js';
 const $ = (id) => document.getElementById(id);
 const HLE = { PRINT: 0, PRESENT: 1, GET_TIME_US: 2, GET_BUTTONS: 3, EXIT: 4 };
 let firstImport = 6; // from loadGuest's result
-const STATUS = { BUDGET_USED: 0, HLE_CALL: 1, FAULT: 2 };
+const STATUS = { BUDGET_USED: 0, HLE_CALL: 1, FAULT: 2, IO_WAIT: 3 };
 const BUTTON = { UP: 1, DOWN: 2, LEFT: 4, RIGHT: 8, CROSS: 16 };
 // The guest runs in slices of this many instructions until it presents a frame or this tick has
 // used its time budget, so a guest that never presents can't freeze the tab.
@@ -138,6 +142,10 @@ function tick(gen) {
 				running = false;
 				return;
 			}
+			if (status === STATUS.IO_WAIT) {
+				serveRead(gen);
+				return;
+			}
 			if (status !== STATUS.HLE_CALL) continue;
 			let result = 0;
 			let yieldFrame = false;
@@ -149,6 +157,7 @@ function tick(gen) {
 				case HLE.EXIT:
 					log(`\nGuest exited with code ${kyty.hleArg(0) | 0}\n`);
 					running = false;
+					updateStats(true);
 					return;
 				default:
 					if (kyty.hleIndex() >= firstImport) {
@@ -220,6 +229,28 @@ function reportImportCall(i) {
 		: `KytyPS5 doesn't implement this function either, so it stops here.\n`);
 }
 
+// The guest is reading a game file that stayed in the picked folder: read that slice, hand it
+// over, and carry on.
+async function serveRead(gen) {
+	const [path, offset, length] = kyty.pendingRead();
+	try {
+		const entry = gameData.get(path.replace(/^\/app0\//, ''));
+		if (!entry) throw new Error(`${path} is not in the game folder`);
+		const file = await entry.file();
+		const bytes = new Uint8Array(await file.slice(offset, offset + length).arrayBuffer());
+		if (gen !== generation) return;
+		kyty.ioBuffer(bytes.length).set(bytes);
+		kyty.completeRead(bytes.length);
+		bytesRead += bytes.length;
+	} catch (e) {
+		log(`\nCould not read ${path}: ${e.message ?? e}\n`);
+		running = false;
+		return;
+	}
+	requestAnimationFrame(() => tick(gen));
+}
+let bytesRead = 0;
+
 function updateStats(force = false) {
 	const now = performance.now();
 	if (!force && now - lastStats.time < 500) return;
@@ -228,7 +259,7 @@ function updateStats(force = false) {
 	const fps = (frames - lastStats.frames) / dt;
 	const mips = (insns - lastStats.insns) / dt / 1e6;
 	$('stats').textContent = `${fps.toFixed(1)} fps · ${mips.toFixed(1)} million x86 instructions/s · ` +
-		`${(insns / 1e6).toFixed(1)}M executed · ${kyty.jitBlocks()} translated blocks · ${kyty.hleCalls()} system calls · rip ${kyty.guestIp()}`;
+		`${(insns / 1e6).toFixed(1)}M executed · ${kyty.jitBlocks()} translated blocks · ${kyty.hleCalls()} system calls · ${bytesRead < 1048576 ? bytesRead + ' bytes' : (bytesRead / 1048576).toFixed(1) + ' MB'} read from the game folder · rip ${kyty.guestIp()}`;
 	lastStats = { time: now, frames, insns };
 }
 
@@ -350,7 +381,12 @@ function describeGame() {
 		}
 		return `<tr><td class="mono">${escapeHtml(f.rel)}</td><td>${(f.bytes.length / 1024).toFixed(0)} KB</td><td>${status}</td></tr>`;
 	}).join('');
-	info.innerHTML = `<p><b>${escapeHtml(title.trim() || 'Game files')}</b>, ${gameFiles.length} files</p>` +
+	let dataSize = 0;
+	for (const e of gameData.values()) dataSize += e.size;
+	const dataNote = gameData.size
+		? `<p>Plus ${gameData.size} data files (${(dataSize / 1073741824).toFixed(2)} GB) left in your folder and read on demand.</p>`
+		: '<p class="note">Data files outside <code>sce_module</code> and <code>sce_sys</code> are not available until you pick or reconnect the folder.</p>';
+	info.innerHTML = `<p><b>${escapeHtml(title.trim() || 'Game files')}</b>, ${gameFiles.length} files</p>` + dataNote +
 		(gameFiles.some((f) => /^eboot\.bin$/i.test(f.rel)) ? '' : '<p>No <code>eboot.bin</code> in this folder.</p>') +
 		`<table><tr><th>File</th><th>Size</th><th>What the loader sees</th></tr>${rows}</table>`;
 }
@@ -359,10 +395,19 @@ function escapeHtml(s) {
 	return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 }
 
+// Data files read on demand: path relative to the game folder -> { size, file() }.
+let gameData = new Map();
+
 $('game-folder').addEventListener('change', async (e) => {
-	const picked = [...e.target.files]
-		.map((f) => ({ f, rel: f.webkitRelativePath.split('/').slice(1).join('/') }))
-		.filter(({ rel }) => isGameFile(rel));
+	const all = [...e.target.files]
+		.map((f) => ({ f, rel: f.webkitRelativePath.split('/').slice(1).join('/') }));
+	await storeGame(all.map(({ f, rel }) => ({ rel, size: f.size, file: async () => f })));
+	await forgetLinkedFolder();
+});
+
+// Copies the core files of a game folder listing into OPFS and keeps the rest as on-demand files.
+async function storeGame(all) {
+	const picked = all.filter(({ rel }) => isGameFile(rel));
 	if (picked.length === 0) {
 		$('game-info').innerHTML = '<p>That folder has no <code>eboot.bin</code>, <code>sce_module</code> or <code>sce_sys/param.json</code>. Pick the top folder of the game.</p>';
 		return;
@@ -372,18 +417,82 @@ $('game-folder').addEventListener('change', async (e) => {
 	await root.removeEntry('kyty-game', { recursive: true }).catch(() => {});
 	const dir = await gameDir();
 	gameFiles = [];
-	for (const { f, rel } of picked) {
-		const bytes = new Uint8Array(await f.arrayBuffer());
+	for (const { rel, file } of picked) {
+		const bytes = new Uint8Array(await (await file()).arrayBuffer());
 		await writeOpfs(dir, rel, bytes);
 		gameFiles.push({ rel, bytes });
 	}
+	gameData = new Map(all.filter(({ rel }) => !isGameFile(rel)).map((e) => [e.rel, e]));
 	describeGame();
-});
+}
+
+// ---- "Link game folder": File System Access API, handle remembered in IndexedDB --------------
+
+function idb(mode, fn) {
+	return new Promise((resolve, reject) => {
+		const open = indexedDB.open('kyty-web', 1);
+		open.onupgradeneeded = () => open.result.createObjectStore('handles');
+		open.onerror = () => reject(open.error);
+		open.onsuccess = () => {
+			const tx = open.result.transaction('handles', mode);
+			const req = fn(tx.objectStore('handles'));
+			tx.oncomplete = () => resolve(req.result);
+			tx.onerror = () => reject(tx.error);
+		};
+	});
+}
+const saveLinkedFolder = (h) => idb('readwrite', (s) => s.put(h, 'game'));
+const loadLinkedFolder = () => idb('readonly', (s) => s.get('game')).catch(() => undefined);
+const forgetLinkedFolder = () => idb('readwrite', (s) => s.delete('game')).catch(() => {});
+
+async function listFolder(dir, prefix = '', out = []) {
+	for await (const [name, handle] of dir.entries()) {
+		const rel = prefix + name;
+		if (handle.kind === 'directory') await listFolder(handle, rel + '/', out);
+		else out.push({ rel, size: (await handle.getFile()).size, file: () => handle.getFile() });
+	}
+	return out;
+}
+
+async function useLinkedFolder(handle, copyCore) {
+	$('game-info').innerHTML = '<p>Reading the folder listing…</p>';
+	const all = await listFolder(handle);
+	if (copyCore) {
+		await storeGame(all);
+	} else {
+		gameData = new Map(all.filter(({ rel }) => !isGameFile(rel)).map((e) => [e.rel, e]));
+		describeGame();
+	}
+	$('game-reconnect').hidden = true;
+}
+
+if ('showDirectoryPicker' in window) {
+	$('game-link').hidden = false;
+	$('game-link').addEventListener('click', async () => {
+		let handle;
+		try {
+			handle = await window.showDirectoryPicker({ id: 'kyty-game', mode: 'read' });
+		} catch {
+			return; // cancelled
+		}
+		await saveLinkedFolder(handle);
+		await useLinkedFolder(handle, true);
+	});
+	$('game-reconnect').addEventListener('click', async () => {
+		const handle = await loadLinkedFolder();
+		if (handle && (await handle.requestPermission({ mode: 'read' })) === 'granted') {
+			await useLinkedFolder(handle, false);
+		}
+	});
+}
 
 $('game-forget').addEventListener('click', async () => {
 	const root = await navigator.storage.getDirectory();
 	await root.removeEntry('kyty-game', { recursive: true }).catch(() => {});
+	await forgetLinkedFolder();
 	gameFiles = [];
+	gameData = new Map();
+	$('game-reconnect').hidden = true;
 	describeGame();
 });
 
@@ -395,6 +504,8 @@ $('game-run').addEventListener('click', async () => {
 		kyty.FS.mkdirTree(path.slice(0, path.lastIndexOf('/')));
 		kyty.FS.writeFile(path, bytes);
 	}
+	for (const [rel, e] of gameData) kyty.addLazyFile('/app0/' + rel, e.size);
+	bytesRead = 0;
 	const eboot = gameFiles.find((f) => /^eboot\.bin$/i.test(f.rel));
 	current = { bytes: eboot.bytes, name: 'eboot.bin' };
 	await start(eboot.bytes, 'eboot.bin', true);
@@ -408,6 +519,12 @@ async function loadStoredGame() {
 		gameFiles = [];
 	}
 	describeGame();
+	// A linked folder can be read again without asking only if the browser kept the permission.
+	const handle = 'showDirectoryPicker' in window ? await loadLinkedFolder() : undefined;
+	if (handle) {
+		if ((await handle.queryPermission({ mode: 'read' })) === 'granted') await useLinkedFolder(handle, false);
+		else $('game-reconnect').hidden = false;
+	}
 }
 
 $('program').addEventListener('change', () =>

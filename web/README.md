@@ -12,7 +12,10 @@ run PS5 games.** It has two pages:
 - **Your game files.** `run.html` also has a "Your game files" section. You pick the folder of a
   game you dumped from your own console, and the page copies `eboot.bin`, `sce_module/*.prx` and
   `sce_sys/param.json`/`param.sfo`/`icon0.png` into the browser's private storage (the Origin
-  Private File System), so they are still there next visit. It shows the title and what the
+  Private File System), so they are still there next visit. Every other file stays in the folder
+  and is read when the game asks for it, so big games don't need copying. Where the browser has
+  the File System Access API (Chrome, including on ChromeOS), "Link game folder" remembers the
+  folder between visits; after a restart "Reconnect game folder" asks for read access again. It shows the title and what the
   loader sees in each executable, and "Run eboot.bin" mounts the files at `/app0` and starts the
   game's `eboot.bin`. No firmware is needed, because KytyPS5 implements the system libraries
   itself. Nothing is uploaded to a server. A real game won't get far yet: it stops at its first
@@ -194,7 +197,13 @@ memory through `kyty_cpu_read`/`kyty_cpu_write`. They cover time (process time, 
 `pthread_once`, thread keys), flexible and direct memory (fresh zeroed mappings; Blink only backs
 pages that are touched) and files (`sceKernelOpen`/`Read`/`Write`/`Lseek`/`Stat`/`Fstat` on the
 in-browser file system, with `/app0` as the game folder and other mount points under `/ps5`).
-Writes to stdout and stderr show up in `run.html`'s log. Imports without a handler still stop the
+Writes to stdout and stderr show up in `run.html`'s log.
+
+Game data files that weren't copied are registered with `addLazyFile(path, size)`. Opening one
+gives a file handle without touching the data; a read on it returns status 3 (`IO_WAIT`) from
+`runGuest` with the guest still inside the call. `run.html` then reads that slice of the file with
+`File.slice()`, copies it in through `ioBuffer(n)` and calls `completeRead(n)`, which finishes the
+guest's call, and the run loop carries on. Imports without a handler still stop the
 program and are reported. Creating threads isn't supported.
 
 At build time `tools/gen_nid_table.py` scans KytyPS5's `src/libs` for `LIB_NAME`/`LIB_FUNC` and
@@ -211,7 +220,8 @@ the program calls a function exported by libc, libc's initializer has to run fir
 reads a TLS variable through `fs`. `tests/link_test.mjs` checks all three:
 
 `guest/make_hle_test.py` writes a program that maps flexible memory, reads a file from `/app0`,
-calls `pthread_once` twice and calls `__error`; `tests/hle_test.mjs` checks the results.
+calls `pthread_once` twice and calls `__error`; `tests/hle_test.mjs` checks the results, once with
+the file in memory and once read on demand.
 
 ```bash
 node web/tests/import_test.mjs
@@ -241,8 +251,7 @@ it on the host CPU. Running that in a browser needs:
    yet. It dereferences guest pointers directly, because on the desktop
    guest and host addresses are the same, and here guest memory lives in Blink's page table. Each
    library function needs a version that copies its arguments in and out of guest memory, the
-   way `src/hle_kernel.cpp` does. Only `eboot.bin`, `sce_module` and `sce_sys` files are kept from
-   the game folder, so games that read data files from `/app0` won't find them. Games also load
+   way `src/hle_kernel.cpp` does. Directory listing (`getdents`) isn't implemented yet. Games also load
    more modules from `sce_module` at run time through `sceKernelLoadStartModule`, and use several
    threads.
 

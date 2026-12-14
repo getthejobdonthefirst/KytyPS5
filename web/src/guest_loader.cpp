@@ -536,7 +536,11 @@ int RunGuest(double budget) {
 				}
 				uint64_t result = 0;
 				WebHle::CountCall();
-				if (handler(args, &result) == WebHle::Action::Return) {
+				const auto action = handler(args, &result);
+				if (action == WebHle::Action::Wait) {
+					return KYTY_CPU_IO_WAIT; // JavaScript reads the data, then calls completeRead
+				}
+				if (action == WebHle::Action::Return) {
 					kyty_cpu_return(result);
 				}
 				continue;
@@ -583,6 +587,38 @@ emscripten::val ImportInfo(int i) {
 		arr.call<void>("push", g_import_handlers[i] != nullptr);
 	}
 	return arr;
+}
+
+void AddLazyFile(const std::string& path, double size) {
+	WebHle::AddLazyFile(path, static_cast<uint64_t>(size));
+}
+
+// [path, offset, length] of the file read the guest is waiting on, or null.
+emscripten::val PendingRead() {
+	std::string path;
+	uint64_t    offset = 0, length = 0;
+	if (!WebHle::PendingRead(&path, &offset, &length)) {
+		return emscripten::val::null();
+	}
+	auto arr = emscripten::val::array();
+	arr.call<void>("push", path);
+	arr.call<void>("push", static_cast<double>(offset));
+	arr.call<void>("push", static_cast<double>(length));
+	return arr;
+}
+
+// A buffer in the module's memory for JavaScript to put read data in, then completeRead(n).
+std::vector<uint8_t> g_io_buffer;
+emscripten::val IoBuffer(double size) {
+	g_io_buffer.resize(static_cast<size_t>(size));
+	return emscripten::val(emscripten::typed_memory_view(g_io_buffer.size(), g_io_buffer.data()));
+}
+
+bool CompleteRead(double size) {
+	const auto n = std::min<uint64_t>(static_cast<uint64_t>(size), g_io_buffer.size());
+	const bool ok = WebHle::CompleteRead(g_io_buffer.data(), n);
+	std::vector<uint8_t>().swap(g_io_buffer);
+	return ok;
 }
 
 double HleCalls() {
@@ -636,6 +672,11 @@ EMSCRIPTEN_BINDINGS(kyty_web_guest) {
 	emscripten::function("importInfo", &ImportInfo);
 	emscripten::function("importCount", &ImportCount);
 	emscripten::function("hleCalls", &HleCalls);
+	emscripten::function("addLazyFile", &AddLazyFile);
+	emscripten::function("clearLazyFiles", &WebHle::ClearLazyFiles);
+	emscripten::function("pendingRead", &PendingRead);
+	emscripten::function("ioBuffer", &IoBuffer);
+	emscripten::function("completeRead", &CompleteRead);
 	emscripten::function("setJitMaxBlock", &kyty_jit_set_max_block);
 	emscripten::function("jitBlocks", &JitBlocks);
 	emscripten::function("guestState", &GuestState);

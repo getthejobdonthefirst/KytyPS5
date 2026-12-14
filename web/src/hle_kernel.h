@@ -17,6 +17,7 @@ namespace WebHle {
 enum class Action {
 	Return, // return `result` to the caller
 	Jumped, // the handler changed rip itself (tail call or exit); don't return
+	Wait,   // a file read needs data from JavaScript; see PendingRead/CompleteRead
 };
 
 using Handler = Action (*)(const uint64_t args[6], uint64_t* result);
@@ -32,6 +33,16 @@ void Reset(const Context& ctx);
 
 // The handler for a NID, or nullptr.
 Handler Find(const std::string& nid);
+
+// Game files that stay in the folder the user picked and are read on demand by JavaScript
+// (path like "/app0/data/level1.pak"). Kept across Reset.
+void AddLazyFile(const std::string& path, uint64_t size);
+void ClearLazyFiles();
+
+// After a handler returned Action::Wait: the file, offset and length JavaScript must read.
+bool PendingRead(std::string* path, uint64_t* offset, uint64_t* length);
+// Gives the pending read its data (at most the length asked for) and returns from the guest call.
+bool CompleteRead(const uint8_t* data, uint64_t size);
 
 // Number of calls the handlers have served since Reset, and counting one more.
 uint64_t CallCount();

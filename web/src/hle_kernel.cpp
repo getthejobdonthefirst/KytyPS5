@@ -8,6 +8,7 @@
 #include <emscripten/html5.h>
 
 #include <cerrno>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -53,6 +54,29 @@ std::unordered_map<uint64_t, uint64_t> g_specific; // pthread key -> value
 uint64_t                               g_next_key = 1;
 std::unordered_map<int, int>           g_fds; // guest fd -> host fd
 int                                    g_next_fd = 3;
+
+// Files read on demand from the picked folder (see AddLazyFile), and open handles to them.
+std::map<std::string, uint64_t> g_lazy; // path -> size
+struct LazyFd {
+	std::string path;
+	uint64_t    size = 0;
+	uint64_t    pos  = 0;
+};
+std::unordered_map<int, LazyFd> g_lazy_fds;
+struct PendingIo {
+	bool     active = false;
+	int      fd     = 0;
+	bool     pread  = false; // pread doesn't move the file position
+	bool     posix  = false;
+	uint64_t offset = 0, length = 0, buffer = 0;
+};
+PendingIo g_pending;
+
+bool IsLazyDir(const std::string& path) {
+	const std::string prefix = path.back() == '/' ? path : path + "/";
+	auto it = g_lazy.lower_bound(prefix);
+	return it != g_lazy.end() && it->first.rfind(prefix, 0) == 0;
+}
 
 uint64_t Read64(uint64_t addr) {
 	uint64_t v = 0;
@@ -305,20 +329,41 @@ uint64_t KernelErrno(int e) {
 	                                          : e == EEXIST ? 17 : e == ENOTDIR ? 20
 	                                          : e == EISDIR ? 21 : 22);
 }
-Action KernelOpen(const uint64_t* a, uint64_t* r) {
+uint64_t OpenImpl(const uint64_t* a) {
 	const std::string path  = HostPath(ReadString(a[0]));
 	const int         flags = OpenFlags(a[1]);
+	if (auto it = g_lazy.find(path); it != g_lazy.end() && (flags & 3) == O_RDONLY) {
+		g_lazy_fds[g_next_fd] = {path, it->second, 0};
+		return static_cast<uint64_t>(g_next_fd++);
+	}
 	if ((flags & O_CREAT) != 0) {
 		std::error_code ec;
 		std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
 	}
 	const int fd = ::open(path.c_str(), flags, 0644);
 	if (fd < 0) {
-		*r = KernelErrno(errno);
-		return Action::Return;
+		return KernelErrno(errno);
 	}
 	g_fds[g_next_fd] = fd;
-	*r               = static_cast<uint64_t>(g_next_fd++);
+	return static_cast<uint64_t>(g_next_fd++);
+}
+bool IsKernelError(uint64_t v) {
+	return (v & 0xffffffff80000000ull) == 0x80000000ull && (v >> 32) == 0;
+}
+// POSIX flavour: -1 with errno set instead of an SCE error code.
+uint64_t ToPosix(uint64_t v) {
+	if (IsKernelError(v)) {
+		SetErrno(static_cast<int>(v & 0xffu));
+		return static_cast<uint64_t>(-1);
+	}
+	return v;
+}
+Action KernelOpen(const uint64_t* a, uint64_t* r) {
+	*r = OpenImpl(a);
+	return Action::Return;
+}
+Action PosixOpen(const uint64_t* a, uint64_t* r) {
+	*r = ToPosix(OpenImpl(a));
 	return Action::Return;
 }
 int HostFd(uint64_t guest_fd) {
@@ -326,6 +371,10 @@ int HostFd(uint64_t guest_fd) {
 	return it == g_fds.end() ? -1 : it->second;
 }
 Action KernelClose(const uint64_t* a, uint64_t* r) {
+	if (g_lazy_fds.erase(static_cast<int>(a[0])) != 0) {
+		*r = kOk;
+		return Action::Return;
+	}
 	const int fd = HostFd(a[0]);
 	if (fd < 0) {
 		*r = kErrBadf;
@@ -336,19 +385,53 @@ Action KernelClose(const uint64_t* a, uint64_t* r) {
 	*r = kOk;
 	return Action::Return;
 }
-Action KernelRead(const uint64_t* a, uint64_t* r) {
-	const int fd = HostFd(a[0]);
+// read/pread. For a lazy file this asks JavaScript for the data and waits.
+Action ReadImpl(uint64_t guest_fd, uint64_t buffer, uint64_t length, bool pread, uint64_t offset,
+                bool posix, uint64_t* r) {
+	if (auto it = g_lazy_fds.find(static_cast<int>(guest_fd)); it != g_lazy_fds.end()) {
+		const uint64_t pos = pread ? offset : it->second.pos;
+		const uint64_t n   = pos >= it->second.size ? 0 : std::min(length, it->second.size - pos);
+		if (n == 0) {
+			*r = 0;
+			return Action::Return;
+		}
+		g_pending = {true, static_cast<int>(guest_fd), pread, posix, pos, n, buffer};
+		return Action::Wait;
+	}
+	const int fd = HostFd(guest_fd);
 	if (fd < 0) {
-		*r = kErrBadf;
+		*r = posix ? ToPosix(kErrBadf) : kErrBadf;
 		return Action::Return;
 	}
-	std::vector<uint8_t> buf(a[2]);
-	const ssize_t n = ::read(fd, buf.data(), buf.size());
-	if (n < 0 || (n > 0 && kyty_cpu_write(a[1], buf.data(), static_cast<uint64_t>(n)) != 0)) {
-		*r = n < 0 ? KernelErrno(errno) : kErrInval;
-		return Action::Return;
+	std::vector<uint8_t> buf(length);
+	const ssize_t n = pread ? ::pread(fd, buf.data(), buf.size(), static_cast<off_t>(offset))
+	                        : ::read(fd, buf.data(), buf.size());
+	uint64_t v = static_cast<uint64_t>(n);
+	if (n < 0 || (n > 0 && kyty_cpu_write(buffer, buf.data(), static_cast<uint64_t>(n)) != 0)) {
+		v = n < 0 ? KernelErrno(errno) : kErrInval;
 	}
-	*r = static_cast<uint64_t>(n);
+	*r = posix ? ToPosix(v) : v;
+	return Action::Return;
+}
+Action KernelRead(const uint64_t* a, uint64_t* r) {
+	return ReadImpl(a[0], a[1], a[2], false, 0, false, r);
+}
+Action PosixRead(const uint64_t* a, uint64_t* r) {
+	return ReadImpl(a[0], a[1], a[2], false, 0, true, r);
+}
+Action KernelPread(const uint64_t* a, uint64_t* r) {
+	return ReadImpl(a[0], a[1], a[2], true, a[3], false, r);
+}
+Action PosixClose(const uint64_t* a, uint64_t* r) {
+	Action act = KernelClose(a, r);
+	*r = ToPosix(*r);
+	return act;
+}
+Action KernelMkdir(const uint64_t* a, uint64_t* r) {
+	const std::string path = HostPath(ReadString(a[0]));
+	std::error_code ec;
+	std::filesystem::create_directories(path, ec);
+	*r = ec ? kErrInval : kOk;
 	return Action::Return;
 }
 uint64_t WriteImpl(uint64_t guest_fd, uint64_t addr, uint64_t len) {
@@ -383,6 +466,19 @@ Action PosixWrite(const uint64_t* a, uint64_t* r) {
 	return Action::Return;
 }
 Action KernelLseek(const uint64_t* a, uint64_t* r) {
+	if (auto it = g_lazy_fds.find(static_cast<int>(a[0])); it != g_lazy_fds.end()) {
+		auto&         f    = it->second;
+		const int64_t base = a[2] == 0 ? 0 : a[2] == 1 ? static_cast<int64_t>(f.pos)
+		                                                : static_cast<int64_t>(f.size);
+		const int64_t pos  = base + static_cast<int64_t>(a[1]);
+		if (pos < 0 || a[2] > 2) {
+			*r = kErrInval;
+		} else {
+			f.pos = static_cast<uint64_t>(pos);
+			*r    = f.pos;
+		}
+		return Action::Return;
+	}
 	const int fd = HostFd(a[0]);
 	if (fd < 0) {
 		*r = kErrBadf;
@@ -394,10 +490,10 @@ Action KernelLseek(const uint64_t* a, uint64_t* r) {
 }
 // FreeBSD struct stat: st_mode is a u16 at 8, st_size an i64 at 72, st_blocks at 80,
 // st_blksize a u32 at 88; 120 bytes in all.
-uint64_t WriteStat(const struct stat& st, uint64_t out) {
+uint64_t WriteStat(bool dir, int64_t size, uint64_t out) {
 	uint8_t buf[120] = {};
-	const uint16_t mode = static_cast<uint16_t>((S_ISDIR(st.st_mode) ? 0040000 : 0100000) | 0555);
-	const int64_t size = st.st_size, blocks = (st.st_size + 511) / 512;
+	const uint16_t mode = static_cast<uint16_t>((dir ? 0040000 : 0100000) | 0555);
+	const int64_t blocks = (size + 511) / 512;
 	const uint32_t blksize = 0x10000;
 	std::memcpy(buf + 8, &mode, 2);
 	std::memcpy(buf + 72, &size, 8);
@@ -406,14 +502,27 @@ uint64_t WriteStat(const struct stat& st, uint64_t out) {
 	return kyty_cpu_write(out, buf, sizeof(buf)) == 0 ? kOk : kErrInval;
 }
 Action KernelStat(const uint64_t* a, uint64_t* r) {
-	struct stat st {};
-	*r = ::stat(HostPath(ReadString(a[0])).c_str(), &st) != 0 ? kErrNoent : WriteStat(st, a[1]);
+	const std::string path = HostPath(ReadString(a[0]));
+	struct stat       st {};
+	if (auto it = g_lazy.find(path); it != g_lazy.end()) {
+		*r = WriteStat(false, static_cast<int64_t>(it->second), a[1]);
+	} else if (::stat(path.c_str(), &st) == 0) {
+		*r = WriteStat(S_ISDIR(st.st_mode), st.st_size, a[1]);
+	} else if (IsLazyDir(path)) {
+		*r = WriteStat(true, 0, a[1]);
+	} else {
+		*r = kErrNoent;
+	}
 	return Action::Return;
 }
 Action KernelFstat(const uint64_t* a, uint64_t* r) {
+	if (auto it = g_lazy_fds.find(static_cast<int>(a[0])); it != g_lazy_fds.end()) {
+		*r = WriteStat(false, static_cast<int64_t>(it->second.size), a[1]);
+		return Action::Return;
+	}
 	struct stat st {};
 	const int fd = HostFd(a[0]);
-	*r = fd < 0 || ::fstat(fd, &st) != 0 ? kErrBadf : WriteStat(st, a[1]);
+	*r = fd < 0 || ::fstat(fd, &st) != 0 ? kErrBadf : WriteStat(S_ISDIR(st.st_mode), st.st_size, a[1]);
 	return Action::Return;
 }
 
@@ -502,6 +611,12 @@ const std::map<std::string, Handler>& Table() {
 	    {"oib76F-12fk", KernelLseek},              // sceKernelLseek
 	    {"eV9wAD2riIA", KernelStat},               // sceKernelStat
 	    {"kBwCPsYX-m4", KernelFstat},              // sceKernelFstat
+	    {"+r3rMFwItV4", KernelPread},              // sceKernelPread
+	    {"1-LFLmRFxxM", KernelMkdir},              // sceKernelMkdir
+	    {"6c3rCVE-fTU", PosixOpen},                // open
+	    {"DRuBt2pvICk", PosixRead},                // read
+	    {"AqBioC2vF3I", PosixRead},                // read (Posix library)
+	    {"NNtFaKJbPt0", PosixClose},               // close
 	};
 	return table;
 }
@@ -521,6 +636,8 @@ void Reset(const Context& ctx) {
 		::close(host);
 	}
 	g_fds.clear();
+	g_lazy_fds.clear();
+	g_pending = {};
 	g_next_fd = 3;
 
 	kyty_cpu_map(kObjects, kObjectsSize, KYTY_CPU_PROT_READ | KYTY_CPU_PROT_WRITE);
@@ -535,6 +652,40 @@ void Reset(const Context& ctx) {
 	};
 	kyty_cpu_map(kCode, 0x1000, KYTY_CPU_PROT_READ | KYTY_CPU_PROT_EXEC);
 	kyty_cpu_write(kCallVoidAndReturn0, kTrampoline, sizeof(kTrampoline));
+}
+
+void AddLazyFile(const std::string& path, uint64_t size) {
+	g_lazy[path] = size;
+}
+
+void ClearLazyFiles() {
+	g_lazy.clear();
+}
+
+bool PendingRead(std::string* path, uint64_t* offset, uint64_t* length) {
+	if (!g_pending.active) {
+		return false;
+	}
+	*path   = g_lazy_fds[g_pending.fd].path;
+	*offset = g_pending.offset;
+	*length = g_pending.length;
+	return true;
+}
+
+bool CompleteRead(const uint8_t* data, uint64_t size) {
+	if (!g_pending.active) {
+		return false;
+	}
+	const PendingIo io = g_pending;
+	g_pending          = {};
+	const uint64_t n   = std::min(size, io.length);
+	uint64_t       result = n;
+	if (n != 0 && kyty_cpu_write(io.buffer, data, n) != 0) {
+		result = io.posix ? ToPosix(kErrInval) : kErrInval;
+	} else if (!io.pread) {
+		g_lazy_fds[io.fd].pos += n;
+	}
+	return kyty_cpu_return(result) == 0;
 }
 
 Handler Find(const std::string& nid) {

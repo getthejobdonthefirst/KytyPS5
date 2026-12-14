@@ -19,6 +19,8 @@ enum KytyCpuStatus {
 	KYTY_CPU_BUDGET_USED = 0, // ran the requested number of instructions
 	KYTY_CPU_HLE_CALL    = 1, // reached a trap stub; see kyty_cpu_hle_index()
 	KYTY_CPU_FAULT       = 2, // the guest faulted; see kyty_cpu_fault_*()
+	// Not returned by kyty_cpu_run: guest_loader.cpp uses it for a file read waiting on JavaScript.
+	KYTY_CPU_IO_WAIT     = 3,
 };
 
 // Creates the guest machine. Returns 0 on success.
