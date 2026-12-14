@@ -11,6 +11,7 @@
 	.note { opacity: .75; font-size: .9rem; }
 	canvas { width: 100%; max-width: 960px; aspect-ratio: 16 / 9; image-rendering: pixelated;
 		background: #000; border-radius: 8px; display: block; }
+	canvas[hidden] { display: none; }
 	#stats { font-family: ui-monospace, monospace; font-size: .85rem; margin: .5rem 0; }
 	section { border: 1px solid #8884; border-radius: 8px; padding: 0 1rem 1rem; margin: 1rem 0; }
 	h2 { font-size: 1.1rem; }
@@ -36,6 +37,8 @@
 	<button id="pause">Pause</button>
 	<button id="restart">Restart</button>
 	<label><input type="checkbox" id="jit" checked> x86 → WebAssembly translator</label>
+	<label title="Like KytyPS5, a system function the browser build doesn't have returns 0 and the program runs on. Off: the program stops at the first one."><input type="checkbox" id="lenient" checked> Skip missing system functions</label>
+	<label><input type="checkbox" id="sound" checked> Sound</label>
 	<select id="program">
 		<option value="demo.elf">Integer demo</option>
 		<option value="sse_demo.elf">SSE float demo (Julia set)</option>
@@ -43,6 +46,7 @@
 		<option value="draw_test.elf">GPU command buffer draw test (WebGPU)</option>
 		<option value="compute_test.elf">GPU compute dispatch test (WebGPU)</option>
 		<option value="raster_test.elf">GPU scissor, stencil and two render targets test (WebGPU)</option>
+		<option value="audio_test.elf">Sound test (sceAudioOut, a one-second tone)</option>
 	</select>
 	Run your own: <input type="file" id="elf-file">
 </p>
@@ -72,6 +76,7 @@
 <script type="module">
 import createKyty from './kyty_web.js';
 import { GpuWeb } from './gpu_web.mjs';
+import { AudioWeb } from './audio_web.mjs';
 
 const $ = (id) => document.getElementById(id);
 const HLE = { PRINT: 0, PRESENT: 1, GET_TIME_US: 2, GET_BUTTONS: 3, EXIT: 4 };
@@ -87,10 +92,22 @@ const canvas = $('screen');
 const ctx = canvas.getContext('2d');
 const log = (text) => { $('log').textContent += text; };
 
+// Sound the guest outputs through sceAudioOut. Browsers start audio only after a click or a key
+// press, so the first one turns it on.
+const audio = new AudioWeb();
+window.kytyAudio = audio;
+const startAudio = () => { if ($('sound').checked) audio.resume(); };
+addEventListener('pointerdown', startAudio);
+$('sound').addEventListener('change', () => {
+	audio.setVolume($('sound').checked ? 1 : 0);
+	startAudio();
+});
+
 const keys = new Set();
 addEventListener('keydown', (e) => {
 	if (e.key.startsWith('Arrow')) e.preventDefault();
 	keys.add(e.key.toLowerCase());
+	startAudio();
 });
 addEventListener('keyup', (e) => keys.delete(e.key.toLowerCase()));
 
@@ -269,6 +286,7 @@ function tick(gen) {
 		tickGuest(gen);
 	} finally {
 		try { flushDraws(); } catch (e) { log(`\nGPU error: ${e.message ?? e}\n`); }
+		try { audio.play(kyty.takeAudio()); } catch (e) { log(`\nSound error: ${e.message ?? e}\n`); }
 		if (!running) updateStats(true);
 	}
 }
@@ -278,7 +296,11 @@ function tickGuest(gen) {
 	try {
 		updatePad();
 		while (performance.now() < tickEnd) {
+			const before = kyty.guestInstructions();
 			const status = kyty.runGuest(SLICE);
+			// Every thread sleeps or waits (on time, a GPU fence, a file): try again next frame
+			// instead of spinning.
+			if (status === STATUS.BUDGET_USED && kyty.guestInstructions() === before) break;
 			if (status === STATUS.FAULT) {
 				log(`\nGuest crashed: ${kyty.faultInfo()}\n`);
 				running = false;
@@ -306,6 +328,10 @@ function tickGuest(gen) {
 					updateStats(true);
 					return;
 				default:
+					if (kyty.hleIndex() >= firstImport && $('lenient').checked) {
+						skipMissingImport(kyty.hleIndex() - firstImport);
+						break; // returns 0
+					}
 					if (kyty.hleIndex() >= firstImport) {
 						reportImportCall(kyty.hleIndex() - firstImport);
 						running = false;
@@ -366,6 +392,20 @@ function reportImports(count) {
 	}
 }
 
+// With "Skip missing system functions" on, a function the browser build doesn't have returns 0 and
+// the program runs on, as with KytyPS5's UnresolvedImportStub. Each one is logged once.
+const missing = new Map(); // import index -> calls
+let missingCalls = 0;
+function skipMissingImport(i) {
+	const n = missing.get(i) ?? 0;
+	missing.set(i, n + 1);
+	missingCalls++;
+	if (n > 0 || missing.size > 300) return;
+	const d = describeImport(i);
+	log(`Skipped ${d.name} from ${d.library} (returned 0)${d.known ? '' : '; KytyPS5 does not implement it either'}\n`);
+	if (missing.size === 300) log('More missing functions are counted below but not listed.\n');
+}
+
 function reportImportCall(i) {
 	const d = describeImport(i);
 	const args = [0, 1, 2, 3].map((k) => '0x' + BigInt.asUintN(64, BigInt(kyty.hleArg(k))).toString(16));
@@ -408,6 +448,20 @@ function describeGpu() {
 	return text;
 }
 
+function describeSound() {
+	const [outputs, frames, ports] = kyty.audioStats().split('/').map(Number);
+	if (!outputs) return '';
+	const s = audio.stats;
+	let text = ` · sound: ${ports} port${ports === 1 ? '' : 's'}, ${s.seconds.toFixed(1)} s played`;
+	if (!audio.running) text += $('sound').checked ? ' (click the page to hear it)' : ' (off)';
+	if (s.underruns) text += `, ${s.underruns} gaps`;
+	return text;
+}
+
+function describeMissing() {
+	return missing.size ? ` · ${missing.size} missing functions skipped (${missingCalls} calls)` : '';
+}
+
 function describeThreads() {
 	const [running, blocked, sleeping, finished] = kyty.threadStats().split('/').map(Number);
 	const total = running + blocked + sleeping + finished;
@@ -423,7 +477,7 @@ function updateStats(force = false) {
 	const fps = (frames - lastStats.frames) / dt;
 	const mips = (insns - lastStats.insns) / dt / 1e6;
 	$('stats').textContent = `${fps.toFixed(1)} fps · ${mips.toFixed(1)} million x86 instructions/s · ` +
-		`${(insns / 1e6).toFixed(1)}M executed · ${kyty.jitBlocks()} translated blocks · ${kyty.hleCalls()} system calls · ${describeThreads()} · ${describeGpu()} · ${bytesRead < 1048576 ? bytesRead + ' bytes' : (bytesRead / 1048576).toFixed(1) + ' MB'} read from the game folder · rip ${kyty.guestIp()}`;
+		`${(insns / 1e6).toFixed(1)}M executed · ${kyty.jitBlocks()} translated blocks · ${kyty.hleCalls()} system calls${describeMissing()} · ${describeThreads()} · ${describeGpu()}${describeSound()} · ${bytesRead < 1048576 ? bytesRead + ' bytes' : (bytesRead / 1048576).toFixed(1) + ' MB'} read from the game folder · rip ${kyty.guestIp()}`;
 	lastStats = { time: now, frames, insns };
 }
 
@@ -450,6 +504,9 @@ async function start(bytes, name, keepModule = false) {
 		reportImports(result.imports);
 	}
 	frames = 0;
+	missing.clear();
+	missingCalls = 0;
+	audio.reset();
 	startTime = performance.now();
 	lastStats = { time: startTime, frames: 0, insns: 0 };
 	running = true;

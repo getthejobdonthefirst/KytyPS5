@@ -130,6 +130,21 @@ struct PadState {
 };
 void SetPad(const PadState& state);
 
+// Sound output through sceAudioOut since the last call: per open port, its handle, sample rate
+// and stereo float samples (interleaved, volume applied, more channels mixed down).
+struct AudioChunk {
+	int                port = 0;
+	uint32_t           rate = 0;
+	std::vector<float> samples;
+};
+void TakeAudio(std::vector<AudioChunk>* out);
+struct AudioStats {
+	uint64_t outputs = 0; // output calls
+	uint64_t frames  = 0; // sample frames queued for the page
+	int      ports   = 0; // ports open now
+};
+AudioStats GetAudioStats();
+
 // Game files that stay in the folder the user picked and are read on demand by JavaScript
 // (path like "/app0/data/level1.pak"). Kept across Reset.
 void AddLazyFile(const std::string& path, uint64_t size);

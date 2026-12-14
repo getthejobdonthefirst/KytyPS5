@@ -124,6 +124,7 @@ configure_file(${CMAKE_CURRENT_SOURCE_DIR}/index.html ${CMAKE_CURRENT_BINARY_DIR
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/run.html ${CMAKE_CURRENT_BINARY_DIR}/run.html COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/gpu.html ${CMAKE_CURRENT_BINARY_DIR}/gpu.html COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/src/gpu_web.mjs ${CMAKE_CURRENT_BINARY_DIR}/gpu_web.mjs COPYONLY)
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/src/audio_web.mjs ${CMAKE_CURRENT_BINARY_DIR}/audio_web.mjs COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/src/spirv_to_wgsl.mjs ${CMAKE_CURRENT_BINARY_DIR}/spirv_to_wgsl.mjs COPYONLY)
 
 # SPIR-V -> WGSL (naga) for WebGPU, built with Rust when cargo and the wasm32 target are present.
@@ -151,7 +152,7 @@ endforeach()
 
 # Small programs whose command buffers draw and dispatch, for run.html's GPU path.
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
-foreach(test draw compute raster)
+foreach(test draw compute raster audio)
 	add_custom_command(
 		OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${test}_test.elf
 		COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/guest/make_${test}_test.py ${CMAKE_CURRENT_BINARY_DIR}/${test}_test

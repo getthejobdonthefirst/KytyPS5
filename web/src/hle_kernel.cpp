@@ -1061,6 +1061,256 @@ Action UserServiceGetUserName(const uint64_t* a, uint64_t* r) { // (id, char*, s
 	return Action::Return;
 }
 
+// --- AudioOut (src/libs/audio.cpp) ---
+//
+// A port keeps the format the game opened it with. Each output is converted to stereo float and
+// queued for the page, which plays it with WebAudio (see TakeAudio). An output returns when its
+// buffer is due, by the port's sample clock: KytyPS5 paces a port that has no audio device the
+// same way, so the game makes sound at the speed the page plays it.
+
+constexpr uint64_t kAudioErrInvalidPort     = 0x80260003u;
+constexpr uint64_t kAudioErrInvalidPointer  = 0x80260004u;
+constexpr uint64_t kAudioErrPortFull        = 0x80260005u;
+constexpr uint64_t kAudioErrInvalidSize     = 0x80260006u;
+constexpr uint64_t kAudioErrInvalidFormat   = 0x80260007u;
+constexpr uint64_t kAudioErrInvalidFreq     = 0x80260008u;
+constexpr uint64_t kAudioErrInvalidPortType = 0x8026000Au;
+constexpr int      kAudioPortTypeVibration  = 10; // goes to the controller's haptics, not speakers
+constexpr size_t   kAudioQueueMax           = 2 * 2 * 48000; // per port: 2 s of stereo at 48 kHz
+
+struct AudioPort {
+	bool     used     = false;
+	int      type     = 0;
+	uint32_t frames   = 0; // samples per channel in each output
+	uint32_t freq     = 0;
+	int      channels = 0;
+	bool     is_float = false;
+	int32_t  volume[8] {};
+	uint64_t next_us = 0, remainder = 0; // KytyPS5's OutputClock
+};
+std::array<AudioPort, 32> g_audio;
+// Per port: stereo samples, interleaved, not yet taken by the page, and their rate. Kept apart
+// from the port so a buffer output just before sceAudioOutClose still plays.
+std::array<std::vector<float>, 32> g_audio_queue;
+std::array<uint32_t, 32>           g_audio_rate {};
+AudioStats                         g_audio_stats;
+
+AudioPort* AudioPortAt(uint64_t handle) {
+	const auto h = static_cast<int32_t>(handle);
+	return h >= 1 && h <= static_cast<int32_t>(g_audio.size()) && g_audio[h - 1].used ? &g_audio[h - 1]
+	                                                                                   : nullptr;
+}
+
+// OutputClock::Advance: when this buffer starts playing, in microseconds since Reset.
+uint64_t AdvanceAudioClock(AudioPort& p, uint64_t now) {
+	if (p.next_us == 0 || (now > p.next_us && now - p.next_us > 100000)) {
+		p.next_us   = now; // first output, or more than 100 ms late: drop the timing debt
+		p.remainder = 0;
+	}
+	const uint64_t deadline = p.next_us;
+	const uint64_t duration = 1000000ull * p.frames + p.remainder;
+	p.next_us += duration / p.freq;
+	p.remainder = duration % p.freq;
+	return deadline;
+}
+
+// Converts one buffer to stereo float with the port's volumes and queues it.
+void QueueAudio(AudioPort& p, uint64_t data) {
+	if (data == 0 || p.type == kAudioPortTypeVibration) {
+		return;
+	}
+	const size_t         samples = static_cast<size_t>(p.frames) * p.channels;
+	std::vector<uint8_t> raw(samples * (p.is_float ? 4 : 2));
+	if (kyty_cpu_read(data, raw.data(), raw.size()) != 0) {
+		return;
+	}
+	float scale[8];
+	for (int ch = 0; ch < p.channels; ch++) {
+		scale[ch] = static_cast<float>(p.volume[ch]) / 32768.0f;
+	}
+	const size_t port  = static_cast<size_t>(&p - g_audio.data());
+	auto&        queue = g_audio_queue[port];
+	if (g_audio_rate[port] != p.freq) {
+		queue.clear(); // a new port with another rate: the old samples went unplayed
+		g_audio_rate[port] = p.freq;
+	}
+	const size_t base = queue.size();
+	queue.resize(base + 2 * static_cast<size_t>(p.frames));
+	float* out = queue.data() + base;
+	for (uint32_t f = 0; f < p.frames; f++) {
+		float s[8];
+		for (int ch = 0; ch < p.channels; ch++) {
+			const size_t i = static_cast<size_t>(f) * p.channels + ch;
+			float        v = 0;
+			if (p.is_float) {
+				std::memcpy(&v, raw.data() + 4 * i, 4);
+			} else {
+				int16_t x = 0;
+				std::memcpy(&x, raw.data() + 2 * i, 2);
+				v = static_cast<float>(x) / 32768.0f;
+			}
+			s[ch] = v * scale[ch];
+		}
+		if (p.channels == 1) {
+			out[2 * f] = out[2 * f + 1] = s[0];
+		} else if (p.channels == 2) {
+			out[2 * f]     = s[0];
+			out[2 * f + 1] = s[1];
+		} else {
+			// 7.1 to stereo, LFE left out. Side and back speakers swap places between the STD and
+			// non-STD layouts, but both pairs are left (4, 6) and right (5, 7).
+			constexpr float k = 0.7071f;
+			out[2 * f]        = s[0] + k * (s[2] + s[4] + s[6]);
+			out[2 * f + 1]    = s[1] + k * (s[2] + s[5] + s[7]);
+		}
+	}
+	if (queue.size() > kAudioQueueMax) { // the page isn't taking it: keep the newest 2 s
+		queue.erase(queue.begin(), queue.begin() + static_cast<ptrdiff_t>(queue.size() - kAudioQueueMax));
+	}
+	g_audio_stats.frames += p.frames;
+}
+
+// Audio::AudioOutOutputs without a device: queue every buffer, then wait until the latest
+// buffer's start time.
+Action AudioOutputs(AudioPort* const* ports, const uint64_t* data, uint32_t num, uint64_t* r) {
+	const uint64_t now      = NowNs() / 1000;
+	uint64_t       deadline = 0;
+	for (uint32_t i = 0; i < num; i++) {
+		QueueAudio(*ports[i], data[i]);
+		deadline = std::max(deadline, AdvanceAudioClock(*ports[i], now));
+	}
+	g_audio_stats.outputs++;
+	*r = ports[0]->frames;
+	if (deadline <= now) {
+		return Action::Return;
+	}
+	Cur().wake_ms = g_start_ms + static_cast<double>(deadline) / 1000.0;
+	return Action::Yield;
+}
+
+Action AudioOutOpen(const uint64_t* a, uint64_t* r) { // (user, type, index, len, freq, param)
+	const auto type  = static_cast<int32_t>(a[1]);
+	const auto len   = static_cast<uint32_t>(a[3]);
+	const auto freq  = static_cast<uint32_t>(a[4]);
+	const auto param = static_cast<uint32_t>(a[5]);
+	// S16 mono, stereo, 8ch; float mono, stereo, 8ch; S16 8ch STD; float 8ch STD.
+	static constexpr int kChannels[8] = {1, 2, 8, 1, 2, 8, 8, 8};
+	const uint32_t       format       = param & 0xffu;
+	if (!((type >= 0 && type <= 4) || type == kAudioPortTypeVibration || type == 126 || type == 127)) {
+		*r = kAudioErrInvalidPortType;
+	} else if (freq == 0) {
+		*r = kAudioErrInvalidFreq;
+	} else if (format >= 8) {
+		*r = kAudioErrInvalidFormat;
+	} else if (len == 0) {
+		*r = kAudioErrInvalidSize;
+	} else {
+		*r = kAudioErrPortFull;
+		for (size_t i = 0; i < g_audio.size(); i++) {
+			if (g_audio[i].used) {
+				continue;
+			}
+			AudioPort& p = g_audio[i];
+			p            = {};
+			p.used       = true;
+			p.type       = type;
+			p.frames     = len;
+			p.freq       = freq;
+			p.channels   = kChannels[format];
+			p.is_float   = format == 3 || format == 4 || format == 5 || format == 7;
+			for (auto& v: p.volume) {
+				v = 32768;
+			}
+			*r = i + 1;
+			break;
+		}
+	}
+	return Action::Return;
+}
+Action AudioOutClose(const uint64_t* a, uint64_t* r) {
+	AudioPort* p = AudioPortAt(a[0]);
+	if (p != nullptr) {
+		*p = {};
+	}
+	*r = p != nullptr ? kOk : kAudioErrInvalidPort;
+	return Action::Return;
+}
+Action AudioOutOutput(const uint64_t* a, uint64_t* r) { // (handle, const void* data)
+	AudioPort* p = AudioPortAt(a[0]);
+	if (p == nullptr) {
+		*r = kAudioErrInvalidPort;
+		return Action::Return;
+	}
+	return AudioOutputs(&p, &a[1], 1, r);
+}
+Action AudioOutOutputs(const uint64_t* a, uint64_t* r) { // ({int handle; const void* ptr}*, num)
+	const auto num = static_cast<uint32_t>(a[1]);
+	if (a[0] == 0) {
+		*r = kAudioErrInvalidPointer;
+		return Action::Return;
+	}
+	if (num == 0 || num > g_audio.size()) {
+		*r = kAudioErrInvalidSize;
+		return Action::Return;
+	}
+	AudioPort* ports[32];
+	uint64_t   data[32];
+	for (uint32_t i = 0; i < num; i++) {
+		ports[i] = AudioPortAt(Read32(a[0] + 16 * i));
+		data[i]  = Read64(a[0] + 16 * i + 8);
+		if (ports[i] == nullptr) {
+			*r = kAudioErrInvalidPort;
+			return Action::Return;
+		}
+	}
+	return AudioOutputs(ports, data, num, r);
+}
+Action AudioOutSetVolume(const uint64_t* a, uint64_t* r) { // (handle, channel bits, const int* vol)
+	AudioPort* p = AudioPortAt(a[0]);
+	if (p == nullptr || a[2] == 0) {
+		*r = p == nullptr ? kAudioErrInvalidPort : kAudioErrInvalidPointer;
+		return Action::Return;
+	}
+	for (int ch = 0; ch < p->channels; ch++) {
+		if ((a[1] >> ch) & 1u) {
+			p->volume[ch] = static_cast<int32_t>(Read32(a[2] + 4 * ch));
+		}
+	}
+	*r = kOk;
+	return Action::Return;
+}
+Action AudioOutGetPortState(const uint64_t* a, uint64_t* r) { // (handle, SceAudioOutPortState*)
+	const AudioPort* p = AudioPortAt(a[0]);
+	if (p == nullptr) {
+		*r = kAudioErrInvalidPort;
+		return Action::Return;
+	}
+	// GetPortOutput for KytyPS5's default output (stereo speakers): personal ports only play on
+	// headphones, the pad speaker reports a volume.
+	uint16_t output = 1, channels = 2;
+	int16_t  volume = -1;
+	if (p->type == 3) {
+		output = channels = 0;
+	} else if (p->type == 4) {
+		output = 4, channels = 1, volume = 127;
+	} else if (p->type == kAudioPortTypeVibration) {
+		output = 4;
+	}
+	uint8_t state[32] = {}; // output u16, channel u8, reserved, volume s16, reroute counter u16, flag u64
+	std::memcpy(state, &output, 2);
+	state[2] = static_cast<uint8_t>(std::min<int>(p->channels, channels));
+	std::memcpy(state + 4, &volume, 2);
+	*r = kyty_cpu_write(a[1], state, sizeof(state)) == 0 ? kOk : kAudioErrInvalidPointer;
+	return Action::Return;
+}
+Action AudioOutGetSystemState(const uint64_t* a, uint64_t* r) { // (SceAudioOutSystemState*)
+	uint8_t     state[32] = {};
+	const float loudness  = -70.0f; // AUDIO_OUT_STATE_LOUDNESS_MIN
+	std::memcpy(state, &loudness, 4);
+	*r = a[0] != 0 && kyty_cpu_write(a[0], state, sizeof(state)) == 0 ? kOk : kAudioErrInvalidPointer;
+	return Action::Return;
+}
+
 // --- GPU command processor front end (src/libs/agc.cpp submits, pm4Handlers.cpp) ---
 //
 // Command buffers the program submits are walked packet by packet, as CommandProcessor does. The
@@ -1906,6 +2156,15 @@ const std::map<std::string, Handler>& Table() {
 	    {"eNb53LQJmIM", UserServiceGetInitialUser},     // sceUserServiceGetForegroundUser
 	    {"fPhymKNvK-A", UserServiceGetLoginUserIdList}, // sceUserServiceGetLoginUserIdList
 	    {"1xxcMiGu2fo", UserServiceGetUserName},        // sceUserServiceGetUserName
+	    // AudioOut
+	    {"JfEPXVxhFqA", ReturnZero},               // sceAudioOutInit
+	    {"ekNvsT22rsY", AudioOutOpen},             // sceAudioOutOpen
+	    {"s1--uE9mBFw", AudioOutClose},            // sceAudioOutClose
+	    {"QOQtbeDqsT4", AudioOutOutput},           // sceAudioOutOutput
+	    {"w3PdaSTSwGE", AudioOutOutputs},          // sceAudioOutOutputs
+	    {"b+uAV89IlxE", AudioOutSetVolume},        // sceAudioOutSetVolume
+	    {"GrQ9s4IrNaQ", AudioOutGetPortState},     // sceAudioOutGetPortState
+	    {"R5hemoKKID8", AudioOutGetSystemState},   // sceAudioOutGetSystemState
 	    // memory
 	    {"pO96TwzOm5E", GetDirectMemorySize},      // sceKernelGetDirectMemorySize
 	    {"rTXw65xmLIA", AllocateDirectMemory},     // sceKernelAllocateDirectMemory
@@ -1974,6 +2233,14 @@ void Reset(const Context& ctx) {
 	for (auto& v: g_video) {
 		v = {};
 	}
+	for (auto& p: g_audio) {
+		p = {};
+	}
+	for (auto& q: g_audio_queue) {
+		q.clear();
+	}
+	g_audio_rate  = {};
+	g_audio_stats = {};
 
 	g_threads.clear();
 	g_threads.emplace_back();
@@ -2055,6 +2322,26 @@ bool TakeFrame(Frame* out) {
 
 void SetPad(const PadState& state) {
 	g_pad = state;
+}
+
+void TakeAudio(std::vector<AudioChunk>* out) {
+	out->clear();
+	for (size_t i = 0; i < g_audio_queue.size(); i++) {
+		if (g_audio_queue[i].empty()) {
+			continue;
+		}
+		AudioChunk c;
+		c.port = static_cast<int>(i + 1);
+		c.rate = g_audio_rate[i];
+		c.samples.swap(g_audio_queue[i]);
+		out->push_back(std::move(c));
+	}
+}
+
+AudioStats GetAudioStats() {
+	AudioStats st = g_audio_stats;
+	st.ports      = static_cast<int>(std::count_if(g_audio.begin(), g_audio.end(), [](const AudioPort& p) { return p.used; }));
+	return st;
 }
 
 bool EnsureRunnable() {

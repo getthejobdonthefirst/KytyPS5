@@ -761,6 +761,28 @@ std::string GpuStats() {
 	       "/" + std::to_string(g.dispatches) + "/" + std::to_string(g.labels);
 }
 
+// Sound output since the last call: [{port, rate, samples: Float32Array (stereo, interleaved)}].
+emscripten::val TakeAudio() {
+	std::vector<WebHle::AudioChunk> chunks;
+	WebHle::TakeAudio(&chunks);
+	auto arr = emscripten::val::array();
+	for (const auto& c: chunks) {
+		auto o = emscripten::val::object();
+		o.set("port", c.port);
+		o.set("rate", c.rate);
+		o.set("samples", emscripten::val(emscripten::typed_memory_view(c.samples.size(), c.samples.data()))
+		                     .call<emscripten::val>("slice"));
+		arr.call<void>("push", o);
+	}
+	return arr;
+}
+
+// "outputs/frames/open ports".
+std::string AudioStats() {
+	const auto a = WebHle::GetAudioStats();
+	return std::to_string(a.outputs) + "/" + std::to_string(a.frames) + "/" + std::to_string(a.ports);
+}
+
 double HleCalls() {
 	return static_cast<double>(WebHle::CallCount());
 }
@@ -914,6 +936,8 @@ EMSCRIPTEN_BINDINGS(kyty_web_guest) {
 	emscripten::function("getFrame", &GetFrame);
 	emscripten::function("frameAddress", &FrameAddress);
 	emscripten::function("gpuStats", &GpuStats);
+	emscripten::function("takeAudio", &TakeAudio);
+	emscripten::function("audioStats", &AudioStats);
 	emscripten::function("takeDraws", &TakeDraws);
 	emscripten::function("drawBatch", &WebHle::DrawBatch);
 	emscripten::function("completeDrawBatch", &WebHle::CompleteDrawBatch);

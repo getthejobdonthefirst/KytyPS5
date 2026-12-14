@@ -226,7 +226,11 @@ module handle.
 At build time `tools/gen_nid_table.py` scans KytyPS5's `src/libs` for `LIB_NAME`/`LIB_FUNC` and
 writes `kyty_nids.json`, which maps the 1,765 NIDs KytyPS5 implements to their library and C++
 function. When a program loads, `run.html` lists its unresolved imports per library with how many
-KytyPS5 implements. When the program calls an import, the page names the function and stops.
+KytyPS5 implements. When the program calls an import the browser build doesn't have,
+`run.html` does what KytyPS5's `UnresolvedImportStub` does: the call returns 0 and the program
+runs on. Each such function is logged the first time it is called (named from the table, and
+marked when KytyPS5 doesn't implement it either), and the stats line counts them. With "Skip
+missing system functions" unchecked, the page names the first one and stops there instead.
 
 `guest/make_import_test.py` writes `import_test.elf`, a small hand-assembled program laid out like a
 PS5 executable, with a RELATIVE relocation and two imports. `tests/import_test.mjs` checks that the
@@ -248,6 +252,7 @@ python3 web/guest/make_thread_test.py /tmp/threadtest && node web/tests/thread_t
 python3 web/guest/make_module_test.py /tmp/moduletest && node web/tests/module_test.mjs /tmp/moduletest
 python3 web/guest/make_video_test.py /tmp/videotest && node web/tests/video_test.mjs /tmp/videotest
 python3 web/guest/make_gpu_test.py /tmp/gputest && node web/tests/gpu_test.mjs /tmp/gputest
+python3 web/guest/make_audio_test.py /tmp/audiotest && node web/tests/audio_test.mjs /tmp/audiotest
 ```
 
 ### Display and controller
@@ -264,6 +269,20 @@ the controller run in the browser too:
   keyboard (arrows, Z/X/A/S = Cross/Circle/Square/Triangle, Q/W = L1/R1, 1/2 = L2/R2, Enter =
   Options, I/J/K/L = left stick) or any gamepad through the Gamepad API.
 - **UserService:** one signed-in user (id 1, "Player").
+- **Sound:** `sceAudioOutInit`, `Open`, `Output`, `Outputs`, `SetVolume`, `GetPortState`,
+  `GetSystemState` and `Close`, following KytyPS5's `src/libs/audio.cpp`: 32 ports, all eight
+  sample formats (16-bit and float; mono, stereo and 7.1), per-channel volume. Each output is
+  converted to stereo float (7.1 mixed down) and queued; `takeAudio()` hands it to the page, and
+  `src/audio_web.mjs` schedules it back to back on a WebAudio `AudioContext`, a little ahead of
+  the current time. Like KytyPS5 with a port that has no device, an output returns when its buffer
+  is due by the port's sample clock, so the game produces sound at the speed it plays. Browsers
+  start audio only after a click or key press, and the run page's "Sound" box mutes it.
+  `AudioOut2`, the newer PS5 interface, isn't done yet.
+
+`guest/make_audio_test.py` (the "Sound test" program) plays a one-second 750 Hz tone through
+`sceAudioOutOutput`, halving the left channel with `SetVolume` part way, and closes the port right
+after its last `Outputs` call. `tests/audio_test.mjs` checks every sample, the pacing and the
+error for a closed port; the browser test checks that an analyser on the page hears the tone.
 
 `guest/make_video_test.py` draws 120 frames with the CPU into two VideoOut buffers, flips them and
 waits for the flip event, turning green while Cross is held.
@@ -400,14 +419,16 @@ pipeline (`tests/draw_test.mjs` checks this).
 ## Status
 
 What runs in the browser today: loading decrypted PS5 executables and the game's own modules,
-linking, TLS, about 230 libkernel, VideoOut, Pad and UserService functions, threads taking turns
-on one core, game files read on demand, CPU-drawn frames on the canvas and controller input, with
-x86-64 code translated to WebAssembly at roughly 400 million instructions per second.
+linking, TLS, about 190 libkernel, VideoOut, AGC, Pad, UserService and AudioOut functions, threads
+taking turns on one core, game files read on demand, CPU-drawn frames on the canvas, GPU draws and
+compute dispatches through WebGPU, sound through WebAudio and controller input, with x86-64 code
+translated to WebAssembly at roughly 400 million instructions per second.
 
-What doesn't: anything drawn by the PS5 GPU (command buffers are processed and simple shaders
-translate to WebGPU, but game draws are not rendered yet), audio, networking,
-the many other system libraries, AVX, and real parallelism. In practice a commercial game gets as
-far as its first GPU, audio or other unimplemented call, and stops there with the function named.
+What doesn't: much of what the PS5 GPU draws (see "Not done yet" above), AudioOut2 and the other
+audio libraries, networking, the many other system libraries, AVX, and real parallelism. In
+practice a commercial game soon calls functions the browser build doesn't have. By default those
+return 0 and the game runs on, which gets it further but often into a crash or a wait that never
+ends; the log lists every function it skipped.
 
 ## Why games don't run in the browser
 
