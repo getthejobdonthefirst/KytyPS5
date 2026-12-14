@@ -16,7 +16,13 @@ eboot.bin:
              call [GOT1]                                  (sceKernelUsleep, served by the web HLE)
              ret
 
-The files are hand-made test data, not from any game. Usage: python3 make_link_test.py <out dir>
+With --std-tags, both files name their string, symbol, hash and relocation tables with the
+standard ELF tags (DT_STRTAB, DT_SYMTAB, DT_HASH, DT_RELA, DT_JMPREL...) as addresses in the loaded
+image, and their libraries and modules with the newer DT_OS_*_1 tags, the way newer PS5
+executables do, instead of DT_OS_* offsets into the SCE dynlib data.
+
+The files are hand-made test data, not from any game.
+Usage: python3 make_link_test.py <out dir> [--std-tags]
 """
 
 import os
@@ -26,13 +32,18 @@ import sys
 DT = dict(INIT=0x0C, NEEDED_MODULE=0x6100000F, MODULE_INFO=0x6100000D, EXPORT_LIB=0x61000013,
           IMPORT_LIB=0x61000015, JMPREL=0x61000029, PLTRELSZ=0x6100002D, RELA=0x6100002F,
           RELASZ=0x61000031, STRTAB=0x61000035, STRSZ=0x61000037, SYMTAB=0x61000039,
-          SYMTABSZ=0x6100003F)
+          SYMTABSZ=0x6100003F, NEEDED_MODULE_1=0x61000045, MODULE_INFO_1=0x61000043,
+          EXPORT_LIB_1=0x61000047, IMPORT_LIB_1=0x61000049)
+STD_DT = dict(PLTRELSZ=2, HASH=4, STRTAB=5, SYMTAB=6, RELA=7, RELASZ=8, RELAENT=9, STRSZ=10,
+              SYMENT=11, PLTREL=20, JMPREL=23)
 R_JUMP_SLOT = 7
 CODE, DATA, DYNLIB, DYNAMIC, TLS = 0x1000, 0x2000, 0x3000, 0x3800, 0x2800
+TABLES = 0x2A00  # with --std-tags: the tables, inside the loaded image
 LOAD_SIZE = 0x3000
 
 
-def write_elf(path, e_type, entry, code, data, libs, modules, symbols, jmprel, init=0, tls=None):
+def write_elf(path, e_type, entry, code, data, libs, modules, symbols, jmprel, init=0, tls=None,
+              std_tags=False):
     """symbols: list of (name, value, type); jmprel: list of (got vaddr, symbol index)."""
     strtab = bytearray(b"\0")
 
@@ -42,10 +53,8 @@ def write_elf(path, e_type, entry, code, data, libs, modules, symbols, jmprel, i
         return off
 
     dyn = []
-    for tag, ident, name in libs:
-        dyn.append((DT[tag], (ident << 48) | string(name)))
-    for tag, ident, name in modules:
-        dyn.append((DT[tag], (ident << 48) | string(name)))
+    for tag, ident, name in libs + modules:
+        dyn.append((DT[tag + "_1" if std_tags else tag], (ident << 48) | string(name)))
     symtab = bytes(24)
     for name, value, typ in symbols:
         symtab += struct.pack("<IBBHQQ", string(name), (1 << 4) | typ, 0, 1 if value else 0, value, 0)
@@ -60,10 +69,29 @@ def write_elf(path, e_type, entry, code, data, libs, modules, symbols, jmprel, i
         dynlib.extend(blob)
         return off
 
-    str_off, sym_off, rel_off = put(strtab), put(symtab), put(rela)
-    dyn += [(DT["STRTAB"], str_off), (DT["STRSZ"], len(strtab)), (DT["SYMTAB"], sym_off),
-            (DT["SYMTABSZ"], len(symtab)), (DT["JMPREL"], rel_off), (DT["PLTRELSZ"], len(rela)),
-            (DT["RELA"], rel_off), (DT["RELASZ"], 0)]
+    tables = b""
+    if std_tags:
+        # SysV hash table: nbucket 1, nchain = the number of symbols; the loader counts them by it.
+        n = len(symtab) // 24
+        chain = [0] + [i + 1 if i + 1 < n else 0 for i in range(1, n)]
+        hash_table = struct.pack(f"<II{1 + n}I", 1, n, 1 if n > 1 else 0, *chain)
+        sym_at = TABLES
+        str_at = sym_at + len(symtab)
+        hash_at = (str_at + len(strtab) + 7) & ~7
+        rel_at = (hash_at + len(hash_table) + 7) & ~7
+        tables = bytearray(rel_at + len(rela) - TABLES)
+        for at, blob in ((sym_at, symtab), (str_at, strtab), (hash_at, hash_table), (rel_at, rela)):
+            tables[at - TABLES:at - TABLES + len(blob)] = blob
+        assert TABLES + len(tables) <= LOAD_SIZE
+        dyn += [(STD_DT["STRTAB"], str_at), (STD_DT["STRSZ"], len(strtab)), (STD_DT["SYMTAB"], sym_at),
+                (STD_DT["SYMENT"], 24), (STD_DT["HASH"], hash_at), (STD_DT["JMPREL"], rel_at),
+                (STD_DT["PLTRELSZ"], len(rela)), (STD_DT["PLTREL"], STD_DT["RELA"]),
+                (STD_DT["RELA"], rel_at), (STD_DT["RELASZ"], 0), (STD_DT["RELAENT"], 24)]
+    else:
+        str_off, sym_off, rel_off = put(strtab), put(symtab), put(rela)
+        dyn += [(DT["STRTAB"], str_off), (DT["STRSZ"], len(strtab)), (DT["SYMTAB"], sym_off),
+                (DT["SYMTABSZ"], len(symtab)), (DT["JMPREL"], rel_off), (DT["PLTRELSZ"], len(rela)),
+                (DT["RELA"], rel_off), (DT["RELASZ"], 0)]
     if init:
         dyn.append((DT["INIT"], init))
     dyn.append((0, 0))
@@ -73,11 +101,13 @@ def write_elf(path, e_type, entry, code, data, libs, modules, symbols, jmprel, i
     image[CODE:CODE + len(code)] = code
     image[DATA:DATA + len(data)] = data
     image[DYNLIB:DYNLIB + len(dynlib)] = dynlib
+    image[TABLES:TABLES + len(tables)] = tables
     image[DYNAMIC:DYNAMIC + len(dynamic)] = dynamic
 
     phdrs = [(1, 7, 0, 0, 0, LOAD_SIZE, LOAD_SIZE, 0x1000),
-             (2, 4, DYNAMIC, 0, 0, len(dynamic), len(dynamic), 8),
-             (0x61000000, 4, DYNLIB, 0, 0, len(dynlib), len(dynlib), 16)]
+             (2, 4, DYNAMIC, 0, 0, len(dynamic), len(dynamic), 8)]
+    if not std_tags:
+        phdrs.append((0x61000000, 4, DYNLIB, 0, 0, len(dynlib), len(dynlib), 16))
     if tls:
         vaddr, filesz, memsz = tls
         phdrs.append((7, 4, vaddr, vaddr, vaddr, filesz, memsz, 8))
@@ -96,6 +126,7 @@ def rel(insn_end, target):
 
 def main():
     out = sys.argv[1]
+    std_tags = "--std-tags" in sys.argv[2:]
     os.makedirs(os.path.join(out, "sce_module"), exist_ok=True)
 
     # libc.prx
@@ -110,7 +141,7 @@ def main():
     code += b"\xc3"
     write_elf(os.path.join(out, "sce_module", "libc.prx"), 0xFE18, 0, code, bytes(8),
               libs=[("EXPORT_LIB", 0, "libc")], modules=[("MODULE_INFO", 0, "libc")],
-              symbols=[("answerNID00#A#A", answer, 2)], jmprel=[], init=init)
+              symbols=[("answerNID00#A#A", answer, 2)], jmprel=[], init=init, std_tags=std_tags)
 
     # eboot.bin
     got = DATA
@@ -128,7 +159,7 @@ def main():
               libs=[("IMPORT_LIB", 0, "libc"), ("IMPORT_LIB", 1, "libkernel")],
               modules=[("NEEDED_MODULE", 0, "libc"), ("NEEDED_MODULE", 1, "libkernel")],
               symbols=[("answerNID00#A#A", 0, 2), ("1jfXLRVzisc#B#B", 0, 2)],
-              jmprel=[(got, 1), (got + 8, 2)], tls=(TLS, 8, 8))
+              jmprel=[(got, 1), (got + 8, 2)], tls=(TLS, 8, 8), std_tags=std_tags)
 
 
 if __name__ == "__main__":

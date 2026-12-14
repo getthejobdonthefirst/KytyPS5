@@ -177,8 +177,12 @@ linked at 0, which is what PS5 executables are, are loaded at `0x800000000`.
 
 It then reads the SCE dynamic info the same way `src/loader/runtimeLinker.cpp` does: the string
 and symbol tables, the library and module ids (`DT_OS_IMPORT_LIB`/`EXPORT_LIB`,
-`DT_OS_NEEDED_MODULE`/`MODULE_INFO`), each module's exports, and the `DT_OS_RELA` and
-`DT_OS_JMPREL` relocation tables.
+`DT_OS_NEEDED_MODULE`/`MODULE_INFO` and their `_1` forms), each module's exports, and the
+`DT_OS_RELA` and `DT_OS_JMPREL` relocation tables. Like `ParseProgramDynamicInfo`, it also takes
+the standard tags (`DT_STRTAB`, `DT_SYMTAB`, `DT_RELA`, `DT_JMPREL` and their sizes), which newer
+PS5 executables use: those tables are addresses in the loaded image rather than offsets into the
+SCE dynlib data. Without a symbol count (`DT_OS_SYMTABSZ`), the symbols are counted by the hash
+table. `run.html` warns when a module has neither kind, since nothing in it can be linked then.
 
 Like `RuntimeLinker::Execute`, it also loads the game's own `/app0/sce_module/libc.prx` when it is
 there, at the next free address after the program. Imports (`NID#library#module`) are linked to
@@ -252,6 +256,7 @@ the file in memory and once read on demand.
 ```bash
 node web/tests/import_test.mjs
 python3 web/guest/make_link_test.py /tmp/linktest && node web/tests/link_test.mjs /tmp/linktest
+python3 web/guest/make_link_test.py /tmp/linktest-std --std-tags && node web/tests/link_test.mjs /tmp/linktest-std
 python3 web/guest/make_hle_test.py /tmp/hletest && node web/tests/hle_test.mjs /tmp/hletest
 python3 web/guest/make_thread_test.py /tmp/threadtest && node web/tests/thread_test.mjs /tmp/threadtest
 python3 web/guest/make_module_test.py /tmp/moduletest && node web/tests/module_test.mjs /tmp/moduletest

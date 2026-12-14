@@ -116,6 +116,11 @@ struct Module {
 	const char*                    strtab   = nullptr;
 	const Loader::Elf64_Sym*       symtab   = nullptr;
 	uint64_t                       symcount = 0;
+	const Loader::Elf64_Rela*      rela     = nullptr; // DT_RELA
+	uint64_t                       rela_size = 0;
+	const Loader::Elf64_Rela*      jmprel   = nullptr; // DT_JMPREL
+	uint64_t                       jmprel_size = 0;
+	std::vector<std::vector<uint8_t>> copies; // tables copied out of the loaded image
 	IdNames                        libs;    // imported and exported libraries
 	IdNames                        modules; // needed modules and this module
 	// PT_TLS
@@ -130,6 +135,49 @@ struct Module {
 	uint64_t Value(Loader::Elf64_Sxword tag) const {
 		const auto* d = elf->GetDynValue(tag);
 		return d == nullptr ? 0 : d->d_un.d_val;
+	}
+	uint64_t Value(Loader::Elf64_Sxword os_tag, Loader::Elf64_Sxword tag) const {
+		return elf->GetDynValue(os_tag) != nullptr ? Value(os_tag) : Value(tag);
+	}
+	// A table the dynamic section names the way KytyPS5's ParseProgramDynamicInfo accepts: by a
+	// DT_OS_* tag, as an offset into the SCE dynlib data, or by the standard tag (newer PS5
+	// executables), as an address in the loaded image, which is copied out of guest memory.
+	template <class T>
+	const T* Table(Loader::Elf64_Sxword os_tag, Loader::Elf64_Sxword tag, uint64_t size) {
+		if (elf->GetDynValue(os_tag) != nullptr) {
+			return Data<const T*>(os_tag);
+		}
+		const auto* d = elf->GetDynValue(tag);
+		if (d == nullptr || size == 0 || size > (256u << 20u)) {
+			return nullptr;
+		}
+		std::vector<uint8_t> copy(size);
+		if (kyty_cpu_read(base + d->d_un.d_ptr, copy.data(), size) != 0) {
+			return nullptr;
+		}
+		copies.push_back(std::move(copy));
+		return reinterpret_cast<const T*>(copies.back().data());
+	}
+	// Symbols in the table: DT_OS_SYMTABSZ, else the hash table's chain count, else the room
+	// between the symbol and string tables (dynsym is laid out just before dynstr).
+	uint64_t SymbolCount() const {
+		if (elf->GetDynValue(Loader::DT_OS_SYMTABSZ) != nullptr) {
+			return Value(Loader::DT_OS_SYMTABSZ) / sizeof(Loader::Elf64_Sym);
+		}
+		uint32_t hash[2] = {};
+		if (const auto* h = Data<const uint32_t*>(Loader::DT_OS_HASH); h != nullptr) {
+			return h[1];
+		}
+		if (const auto* d = elf->GetDynValue(Loader::DT_HASH); d != nullptr &&
+		    kyty_cpu_read(base + d->d_un.d_ptr, hash, sizeof(hash)) == 0) {
+			return hash[1];
+		}
+		const auto* sym = elf->GetDynValue(Loader::DT_SYMTAB);
+		const auto* str = elf->GetDynValue(Loader::DT_STRTAB);
+		if (sym != nullptr && str != nullptr && str->d_un.d_ptr > sym->d_un.d_ptr) {
+			return std::min<uint64_t>((str->d_un.d_ptr - sym->d_un.d_ptr) / sizeof(Loader::Elf64_Sym), 1u << 20u);
+		}
+		return 0;
 	}
 	void Ids(Loader::Elf64_Sxword tag, IdNames* out) const {
 		for (const auto* d: elf->GetDynList(tag)) {
@@ -229,10 +277,23 @@ struct Linker {
 			}
 		}
 
-		m->strtab = m->Data<const char*>(Loader::DT_OS_STRTAB);
+		m->strtab = m->Table<char>(Loader::DT_OS_STRTAB, Loader::DT_STRTAB,
+		                           m->Value(Loader::DT_OS_STRSZ, Loader::DT_STRSZ));
 		if (m->strtab != nullptr) {
-			m->symtab   = m->Data<const Loader::Elf64_Sym*>(Loader::DT_OS_SYMTAB);
-			m->symcount = m->Value(Loader::DT_OS_SYMTABSZ) / sizeof(Loader::Elf64_Sym);
+			m->rela_size   = m->Value(Loader::DT_OS_RELASZ, Loader::DT_RELASZ);
+			m->rela        = m->Table<Loader::Elf64_Rela>(Loader::DT_OS_RELA, Loader::DT_RELA, m->rela_size);
+			m->jmprel_size = m->Value(Loader::DT_OS_PLTRELSZ, Loader::DT_PLTRELSZ);
+			m->jmprel      = m->Table<Loader::Elf64_Rela>(Loader::DT_OS_JMPREL, Loader::DT_JMPREL, m->jmprel_size);
+			m->symcount    = m->SymbolCount();
+			if (m->symcount == 0) { // at least every symbol a relocation names
+				for (const auto& [table, size]: {std::pair {m->rela, m->rela_size}, std::pair {m->jmprel, m->jmprel_size}}) {
+					for (uint64_t i = 0; table != nullptr && i < size / sizeof(Loader::Elf64_Rela); i++) {
+						m->symcount = std::max<uint64_t>(m->symcount, table[i].GetSymbol() + 1ull);
+					}
+				}
+			}
+			m->symtab = m->Table<Loader::Elf64_Sym>(Loader::DT_OS_SYMTAB, Loader::DT_SYMTAB,
+			                                        m->symcount * sizeof(Loader::Elf64_Sym));
 			for (auto tag: {Loader::DT_OS_IMPORT_LIB, Loader::DT_OS_IMPORT_LIB_1,
 			                Loader::DT_OS_EXPORT_LIB, Loader::DT_OS_EXPORT_LIB_1}) {
 				m->Ids(tag, &m->libs);
@@ -338,9 +399,8 @@ struct Linker {
 		if (m.strtab == nullptr) {
 			return;
 		}
-		Relocate(m, m.Data<const Loader::Elf64_Rela*>(Loader::DT_OS_RELA), m.Value(Loader::DT_OS_RELASZ));
-		Relocate(m, m.Data<const Loader::Elf64_Rela*>(Loader::DT_OS_JMPREL),
-		         m.Value(Loader::DT_OS_PLTRELSZ));
+		Relocate(m, m.rela, m.rela_size);
+		Relocate(m, m.jmprel, m.jmprel_size);
 	}
 
 	void RelocateAll() {
@@ -520,9 +580,17 @@ std::string LoadGuestImpl(const std::string& path) {
 
 	std::string mods = "[";
 	for (const auto& m: linker.modules) {
+		// Which dynamic tags name its symbol, string and relocation tables: "sce" (DT_OS_*, in the
+		// dynlib data), "standard" (DT_*, in the loaded image) or "none".
+		const char* tables = m->elf->HasDynValue(Loader::DT_OS_STRTAB) ? "sce"
+		                     : m->elf->HasDynValue(Loader::DT_STRTAB)  ? "standard"
+		                                                                : "none";
+		const uint64_t relocations = (m->rela_size + m->jmprel_size) / sizeof(Loader::Elf64_Rela);
 		mods += (mods.size() > 1 ? "," : "") + std::string("{\"path\":\"") + m->path +
 		        "\",\"base\":\"" + Hex(m->base) + "\",\"self\":" + (m->elf->IsSelf() ? "true" : "false") +
-		        ",\"tls\":" + std::to_string(m->tls_size) + "}";
+		        ",\"tls\":" + std::to_string(m->tls_size) + ",\"tables\":\"" + tables +
+		        "\",\"relocations\":" + std::to_string(m->rela != nullptr || m->jmprel != nullptr ? relocations : 0) +
+		        ",\"symbols\":" + std::to_string(m->symtab != nullptr ? m->symcount : 0) + "}";
 	}
 	mods += "]";
 	return std::string("{\"ok\":true,\"entry\":\"") + Hex(entry) + "\",\"base\":\"" + Hex(main->base) +

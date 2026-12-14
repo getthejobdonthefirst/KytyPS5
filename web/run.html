@@ -500,6 +500,12 @@ async function start(bytes, name, keepModule = false) {
 	log(`Loaded ${name}${result.self ? ' (SELF)' : ''} at ${result.base}, entry ${result.entry}\n`);
 	firstImport = result.firstImport;
 	for (const mod of result.modules.slice(1)) log(`Linked ${mod.path}${mod.self ? ' (SELF)' : ''} at ${mod.base}\n`);
+	for (const mod of result.modules) {
+		if (mod.base !== '0x0' && mod.tables === 'none') {
+			log(`Warning: the loader found no symbol or relocation tables in ${mod.path}, so its addresses ` +
+				`and system calls can't be linked and it will probably crash.\n`);
+		}
+	}
 	if (result.resolvedImports) log(`${result.resolvedImports} import${result.resolvedImports === 1 ? ' was' : 's were'} linked to functions in the game's own modules\n`);
 	if (result.unsupportedRelocations) log(`${result.unsupportedRelocations} relocations of unsupported types were skipped\n`);
 	if (result.imports) {
