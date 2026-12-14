@@ -12,6 +12,11 @@
 	canvas { width: 100%; max-width: 960px; aspect-ratio: 16 / 9; image-rendering: pixelated;
 		background: #000; border-radius: 8px; display: block; }
 	#stats { font-family: ui-monospace, monospace; font-size: .85rem; margin: .5rem 0; }
+	section { border: 1px solid #8884; border-radius: 8px; padding: 0 1rem 1rem; margin: 1rem 0; }
+	h2 { font-size: 1.1rem; }
+	table { border-collapse: collapse; width: 100%; font-size: .85rem; }
+	th, td { text-align: left; padding: 2px 8px; border-bottom: 1px solid #8883; }
+	td.mono { font-family: ui-monospace, monospace; }
 	pre { overflow: auto; max-height: 200px; background: #8881; padding: .75rem; border-radius: 6px; font-size: .8rem; }
 	button { padding: .4rem .9rem; }
 </style>
@@ -37,6 +42,23 @@
 	Run your own: <input type="file" id="elf-file">
 </p>
 <pre id="log"></pre>
+
+<section id="game">
+	<h2>Your game files</h2>
+	<p class="note">
+		Choose the folder of a PS5 game you dumped from your own console. KytyPS5 implements the
+		system libraries itself, so no firmware is needed: it uses the game's <code>eboot.bin</code>,
+		the modules in <code>sce_module/</code> and <code>sce_sys/param.json</code>. Only those files
+		are copied, into this browser's private storage, so you don't have to pick the folder again.
+		Nothing is uploaded to a server.
+	</p>
+	<p>
+		<label>Game folder: <input type="file" id="game-folder" webkitdirectory></label>
+		<button id="game-run" disabled>Run eboot.bin</button>
+		<button id="game-forget" disabled>Forget files</button>
+	</p>
+	<div id="game-info"></div>
+</section>
 
 <script type="module">
 import createKyty from './kyty_web.js';
@@ -152,9 +174,9 @@ function updateStats() {
 	lastStats = { time: now, frames, insns };
 }
 
-async function start(bytes, name) {
+async function start(bytes, name, keepModule = false) {
 	// A fresh module per run gives the guest a clean address space.
-	kyty = await createKyty();
+	if (!keepModule) kyty = await createKyty();
 	kyty.FS.writeFile('/guest.elf', bytes);
 	const result = JSON.parse(kyty.loadGuest('/guest.elf'));
 	kyty.setJit($('jit').checked);
@@ -201,9 +223,132 @@ $('elf-file').addEventListener('change', async (e) => {
 	await start(current.bytes, current.name);
 });
 
+// ---- Game files: picked once, kept in the Origin Private File System (OPFS) -----------------
+
+// Files the emulator needs from a game folder, by path relative to the folder.
+const isGameFile = (rel) =>
+	/^eboot\.bin$/i.test(rel) || /^sce_module\/[^/]+\.s?prx$/i.test(rel) ||
+	/^sce_sys\/(param\.json|param\.sfo|icon0\.png)$/i.test(rel);
+
+async function gameDir(create = true) {
+	const root = await navigator.storage.getDirectory();
+	return root.getDirectoryHandle('kyty-game', { create });
+}
+
+async function writeOpfs(dir, rel, data) {
+	const parts = rel.split('/');
+	for (const part of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(part, { create: true });
+	const file = await dir.getFileHandle(parts[parts.length - 1], { create: true });
+	const w = await file.createWritable();
+	await w.write(data);
+	await w.close();
+}
+
+async function readOpfsTree(dir, prefix = '', out = []) {
+	for await (const [name, handle] of dir.entries()) {
+		const rel = prefix + name;
+		if (handle.kind === 'directory') await readOpfsTree(handle, rel + '/', out);
+		else out.push({ rel, bytes: new Uint8Array(await (await handle.getFile()).arrayBuffer()) });
+	}
+	return out;
+}
+
+let gameFiles = [];
+
+function describeGame() {
+	const info = $('game-info');
+	$('game-run').disabled = $('game-forget').disabled = gameFiles.length === 0;
+	if (gameFiles.length === 0) {
+		info.innerHTML = '<p class="note">No game files stored.</p>';
+		return;
+	}
+	let title = '';
+	const pj = gameFiles.find((f) => /^sce_sys\/param\.json$/i.test(f.rel));
+	if (pj) {
+		try {
+			const j = JSON.parse(new TextDecoder().decode(pj.bytes));
+			const loc = j.localizedParameters || {};
+			const lang = loc.defaultLanguage;
+			title = `${(lang && loc[lang] && loc[lang].titleName) || ''} ${j.titleId ? '(' + j.titleId + ')' : ''}`;
+		} catch { title = 'param.json could not be read'; }
+	}
+	const rows = gameFiles.map((f) => {
+		let status = '';
+		if (/\.(bin|s?prx)$/i.test(f.rel)) {
+			kyty.FS.writeFile('/inspect.bin', f.bytes);
+			const r = JSON.parse(kyty.inspectElf('/inspect.bin'));
+			kyty.FS.unlink('/inspect.bin');
+			status = !r.valid ? `not a PS5 executable${r.error ? ': ' + escapeHtml(r.error) : ''}`
+				: `${r.self ? 'SELF' : 'ELF'}${r.nextGen ? ', PS5' : ''}, entry ${r.entry}` +
+				  (r.needed.length ? `, needs ${r.needed.map(escapeHtml).join(', ')}` : '');
+		}
+		return `<tr><td class="mono">${escapeHtml(f.rel)}</td><td>${(f.bytes.length / 1024).toFixed(0)} KB</td><td>${status}</td></tr>`;
+	}).join('');
+	info.innerHTML = `<p><b>${escapeHtml(title.trim() || 'Game files')}</b>, ${gameFiles.length} files</p>` +
+		(gameFiles.some((f) => /^eboot\.bin$/i.test(f.rel)) ? '' : '<p>No <code>eboot.bin</code> in this folder.</p>') +
+		`<table><tr><th>File</th><th>Size</th><th>What the loader sees</th></tr>${rows}</table>`;
+}
+
+function escapeHtml(s) {
+	return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+}
+
+$('game-folder').addEventListener('change', async (e) => {
+	const picked = [...e.target.files]
+		.map((f) => ({ f, rel: f.webkitRelativePath.split('/').slice(1).join('/') }))
+		.filter(({ rel }) => isGameFile(rel));
+	if (picked.length === 0) {
+		$('game-info').innerHTML = '<p>That folder has no <code>eboot.bin</code>, <code>sce_module</code> or <code>sce_sys/param.json</code>. Pick the top folder of the game.</p>';
+		return;
+	}
+	$('game-info').innerHTML = `<p>Copying ${picked.length} files…</p>`;
+	const root = await navigator.storage.getDirectory();
+	await root.removeEntry('kyty-game', { recursive: true }).catch(() => {});
+	const dir = await gameDir();
+	gameFiles = [];
+	for (const { f, rel } of picked) {
+		const bytes = new Uint8Array(await f.arrayBuffer());
+		await writeOpfs(dir, rel, bytes);
+		gameFiles.push({ rel, bytes });
+	}
+	describeGame();
+});
+
+$('game-forget').addEventListener('click', async () => {
+	const root = await navigator.storage.getDirectory();
+	await root.removeEntry('kyty-game', { recursive: true }).catch(() => {});
+	gameFiles = [];
+	describeGame();
+});
+
+$('game-run').addEventListener('click', async () => {
+	running = false;
+	kyty = await createKyty();
+	for (const { rel, bytes } of gameFiles) {
+		const path = '/app0/' + rel;
+		kyty.FS.mkdirTree(path.slice(0, path.lastIndexOf('/')));
+		kyty.FS.writeFile(path, bytes);
+	}
+	const eboot = gameFiles.find((f) => /^eboot\.bin$/i.test(f.rel));
+	current = { bytes: eboot.bytes, name: 'eboot.bin' };
+	await start(eboot.bytes, 'eboot.bin', true);
+});
+
+async function loadStoredGame() {
+	try {
+		const dir = await gameDir(false);
+		gameFiles = await readOpfsTree(dir);
+	} catch {
+		gameFiles = [];
+	}
+	describeGame();
+}
+
 $('program').addEventListener('change', () =>
 	loadBundled($('program').value).catch((e) => log(`Error: ${e.message ?? e}\n`)));
-loadBundled($('program').value).catch((e) => log(`Error: ${e.message ?? e}\n`));
+loadBundled($('program').value)
+	.then(loadStoredGame)
+	.catch((e) => log(`Error: ${e.message ?? e}\n`));
 </script>
 </body>
 </html>

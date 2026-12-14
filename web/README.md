@@ -9,6 +9,14 @@ run PS5 games.** It has two pages:
   are serviced in JavaScript. It ships with two test programs: `guest/demo.elf` animates a
   framebuffer with integer code and moves a square with the arrow keys or a gamepad, and
   `guest/sse_demo.elf` renders an animated Julia set with SSE scalar and packed float math.
+- **Your game files.** `run.html` also has a "Your game files" section. You pick the folder of a
+  game you dumped from your own console, and the page copies `eboot.bin`, `sce_module/*.prx` and
+  `sce_sys/param.json`/`param.sfo`/`icon0.png` into the browser's private storage (the Origin
+  Private File System), so they are still there next visit. It shows the title and what the
+  loader sees in each executable, and "Run eboot.bin" mounts the files at `/app0` and starts the
+  game's `eboot.bin`. No firmware is needed, because KytyPS5 implements the system libraries
+  itself. Nothing is uploaded to a server. A real game won't get far yet: SELF containers aren't
+  supported in the web loader, and its imports aren't linked (see below).
 - **`index.html` is an ELF inspector and PM4 decoder.** It uses `src/loader/elf.cpp` to show the
   entry point, segments and needed modules of an `eboot.bin`, `.elf` or `.prx`, and
   `src/graphics/guest_gpu/pm4.cpp` to decode a GPU command buffer.
