@@ -5,11 +5,12 @@
 // interpreter alone.
 //
 // Usage: node web/tests/kernel_test.mjs [system_test.elf | ampr_test.elf | audio2_test.elf |
-//                                         json_test.elf | np_test.elf]
+//                                         json_test.elf | np_test.elf | agc_test.elf]
 //
 // With an argument it runs that program from web/guest instead: system_test.elf checks the system
 // libraries the same way, ampr_test.elf the Ampr command buffers, audio2_test.elf AudioOut2 and
-// Ajm (and the audio its ports played), json_test.elf Json2, np_test.elf the PSN libraries.
+// Ajm (and the audio its ports played), json_test.elf Json2, np_test.elf the PSN libraries,
+// agc_test.elf the Agc command-buffer builders and the command buffers the GPU emulator runs.
 // Every program gets two game
 // files, as the page would: /app0/mem.bin in the file system and /app0/lazy.bin, which stays
 // "in the picked folder" and is read on demand. Reads the guest waits for are served right away;

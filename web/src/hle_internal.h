@@ -70,6 +70,11 @@ uint64_t ElapsedUs();
 // Calls the guest function `fn` with up to four arguments, then returns `ret` to the caller of
 // the import. The handler must return Action::Jumped afterwards.
 void CallGuestThenReturn(uint64_t fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t ret);
+// Calls the guest function `fn` with three arguments, then runs the import the handler serves
+// again with the arguments in `args` (the handler returns Action::Jumped). On that second call
+// TakeRetry is true and gives the function's result (rax); any other call gets false.
+void CallGuestThenRetry(const uint64_t* args, uint64_t fn, uint64_t a0, uint64_t a1, uint64_t a2);
+bool TakeRetry(uint64_t* callback_result);
 // Loads a module from the game folder at run time and runs its initializer, then returns `ret`
 // to the caller (Action::Jumped), or returns an error right away (Action::Return).
 Action LoadModuleThenReturn(const std::string& guest_path, uint64_t ret, uint64_t* result);
@@ -109,6 +114,12 @@ uint64_t OpenStereoAudioPort(int type, uint32_t frames, uint32_t freq);
 void     QueueStereoAudio(uint64_t handle, const float* samples, uint32_t frames);
 void     CloseAudioPort(uint64_t handle);
 
+// Runs a command buffer as AgcDriver's submit functions do; `compute` for an asynchronous
+// compute queue (an ACB).
+void GpuSubmit(uint64_t addr, uint32_t num_dw, bool compute);
+// The 16 flip labels (uint64_t each) of the VideoOut port `handle`, 0 if it isn't open.
+uint64_t VideoOutLabels(int handle);
+
 // --- The system libraries (hle_system.cpp) ---
 
 using HandlerTable = std::unordered_map<std::string, Handler>;
@@ -137,6 +148,11 @@ bool JsonStringMember(const std::string& doc, const std::string& key, std::strin
 
 const HandlerTable& NpTable();
 void                ResetNp();
+
+// --- The Agc command-buffer library (hle_agc.cpp) ---
+
+const HandlerTable& AgcTable();
+void                ResetAgc();
 
 } // namespace WebHle
 

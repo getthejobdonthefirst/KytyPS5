@@ -19,6 +19,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -57,6 +58,12 @@ constexpr uint64_t kDirectMemorySize = 0x140000000ull; // 5 GiB
 constexpr uint64_t kPage16k          = 0x4000;
 
 Context  g_ctx;
+// Calls CallGuestThenRetry started, by the stack pointer of the call they run again.
+struct PendingRetry {
+	uint64_t stub = 0, cookie = 0;
+};
+std::unordered_map<uint64_t, PendingRetry> g_retries;
+uint64_t                                   g_retry_cookie = 0;
 uint64_t g_calls       = 0;
 uint64_t g_next_object = 0;
 uint64_t g_next_phys   = 0;
@@ -1339,6 +1346,9 @@ Action CancelEventFlag(const uint64_t* a, uint64_t* r) { // (ef, set_pattern, in
 
 constexpr uint64_t kCallInitReturnHandle = kCode + 0x20;
 constexpr uint64_t kCallThenReturn       = kCode + 0x40; // r8(rdi, rsi, rdx, rcx), then return r9
+// Pops the six argument registers, r11 (CallGuestThenRetry's cookie) and a pad, then returns to
+// the import stub the frame names, which runs the call again.
+constexpr uint64_t kCallThenRetry        = kCode + 0x60;
 
 // sceKernelLoadStartModule(path, args, argp, flags, opt, int* res): loads and links the module
 // through the loader, then runs its initializer through a trampoline that stores the result in
@@ -1806,7 +1816,11 @@ int          g_current_buffer = -1;
 Frame        g_frame;
 bool         g_frame_pending = false;
 
+bool         g_video_open    = false;
+uint64_t     g_flip_labels   = 0; // 16 uint64_t labels for sceAgcDcbSetFlip (VideoOutGetBufferLabels)
+
 Action VideoOutOpen(const uint64_t* /*a*/, uint64_t* r) {
+	g_video_open = true;
 	*r = 1;
 	return Action::Return;
 }
@@ -1828,17 +1842,21 @@ Action VideoOutRegisterBuffers2(const uint64_t* a, uint64_t* r) {
 	*r = static_cast<uint32_t>(a[1]);
 	return Action::Return;
 }
-Action VideoOutSubmitFlip(const uint64_t* a, uint64_t* r) { // (handle, index, mode, arg)
-	const int index = static_cast<int>(a[1]);
+// Shows display buffer `index` (-1 and -2 show none) and signals the flip events, for
+// sceVideoOutSubmitFlip and the flips command buffers carry.
+void ShowFlip(int index, int64_t arg) {
 	g_flip_count++;
-	g_flip_arg = static_cast<int64_t>(a[3]);
+	g_flip_arg = arg;
 	if (index >= 0 && index < 16) {
 		const auto& v = g_video[g_buffer_set[index]];
 		g_current_buffer = index;
 		g_frame          = {v.addr[index], v.width, v.height, v.pitch, v.format, v.tiling};
 		g_frame_pending  = v.addr[index] != 0;
 	}
-	TriggerEvents(kEvfiltVideoOut, kVideoOutEventFlip, VideoOutEventData(g_flip_count, a[3]));
+	TriggerEvents(kEvfiltVideoOut, kVideoOutEventFlip, VideoOutEventData(g_flip_count, static_cast<uint64_t>(arg)));
+}
+Action VideoOutSubmitFlip(const uint64_t* a, uint64_t* r) { // (handle, index, mode, arg)
+	ShowFlip(static_cast<int>(a[1]), static_cast<int64_t>(a[3]));
 	*r = kOk;
 	return Action::Return;
 }
@@ -2214,7 +2232,8 @@ void GpuReleaseMemNow(uint32_t data_sel, uint32_t int_sel, uint64_t addr, uint64
 struct DeferredRelease {
 	uint32_t data_sel, int_sel;
 	uint64_t addr, data;
-	uint32_t batch; // 0 while its draws are still waiting to be taken
+	uint32_t batch;    // 0 while its draws are still waiting to be taken
+	bool     flip = false; // a flip the command buffer carries: buffer index in data_sel, arg in data
 };
 std::vector<DrawRecord>      g_draws;
 bool                         g_defer_fences = false;
@@ -2432,7 +2451,92 @@ void GpuRecordDispatch(const uint32_t* b) {
 	g_draws.push_back(d);
 }
 
-void GpuProcess(uint64_t addr, uint32_t num_dw, int depth = 0) {
+// A flip a command buffer carries (sceAgcDcbSetFlip): shown once the draws before it are drawn.
+void GpuFlip(int index, int64_t arg) {
+	if (g_defer_fences && (!g_draws.empty() || !g_deferred.empty())) {
+		g_deferred.push_back({static_cast<uint32_t>(index), 0, 0, static_cast<uint64_t>(arg), 0, true});
+		return;
+	}
+	ShowFlip(index, arg);
+}
+
+// The context registers sceAgcDcbContextStateOp and the queue reset save (CommandProcessor's
+// ApplyContextStateOperation and ResetQueue in src/graphics/guest_gpu/graphicsRun.cpp).
+struct SavedContext {
+	std::array<uint32_t, 0x400> cx;
+	std::array<bool, 0x400>     cx_set;
+};
+std::optional<SavedContext> g_saved_cx;
+
+void GpuContextState(uint32_t operation) {
+	const auto clear = [] {
+		g_regs.cx.fill(0);
+		g_regs.cx_set.fill(false);
+	};
+	switch (operation) {
+		case 0: clear(); break; // Clear
+		case 1: g_saved_cx = SavedContext {g_regs.cx, g_regs.cx_set}; break; // Push
+		case 2: // Pop
+			if (g_saved_cx) {
+				g_regs.cx     = g_saved_cx->cx;
+				g_regs.cx_set = g_saved_cx->cx_set;
+				g_saved_cx.reset();
+			}
+			break;
+		case 3: // PushClear
+			g_saved_cx = SavedContext {g_regs.cx, g_regs.cx_set};
+			clear();
+			break;
+		default: break;
+	}
+}
+
+// The driver operations Agc tags into SQ_THREAD_TRACE_USERDATA_2 (CpOpSetUconfigReg in
+// src/graphics/guest_gpu/command_processor/pm4Handlers.cpp): the dwords the block covers from its
+// header, or 0 for an ordinary register write. `b` is the packet after its header.
+uint32_t GpuUserDataOp(uint32_t header, const uint32_t* b, uint32_t avail) {
+	namespace P = Libs::Graphics::Pm4;
+	const uint32_t tag = b[1];
+	switch (tag & 0xff000000u) {
+		case P::USERDATA_TAG_FLIP:
+			if (avail + 1 < P::FLIP_PACKET_DW) return 0;
+			// The tag holds the buffer index (bits 3..7, signed) and the flip mode; the WRITE_DATA
+			// after it the flip argument; the RELEASE_MEM the port.
+			GpuFlip(static_cast<int32_t>(tag << 24u) >> 27, static_cast<int64_t>(b[7] | (static_cast<uint64_t>(b[8]) << 32u)));
+			return P::FLIP_PACKET_DW;
+		case P::USERDATA_TAG_WAIT_FLIP_DONE:
+			// Flips here are done as soon as they are shown.
+			return avail + 1 >= P::WAIT_FLIP_DONE_PACKET_DW ? P::WAIT_FLIP_DONE_PACKET_DW : 0;
+		case P::USERDATA_TAG_WORKLOAD_ACTIVE:
+			return avail + 1 >= P::WORKLOAD_ACTIVE_PACKET_DW ? P::WORKLOAD_ACTIVE_PACKET_DW : 0;
+		case P::USERDATA_TAG_WORKLOAD_COMPLETE:
+			return avail + 1 >= P::WORKLOAD_COMPLETE_PACKET_DW ? P::WORKLOAD_COMPLETE_PACKET_DW : 0;
+		case P::USERDATA_TAG_RESET_QUEUE:
+			if ((tag & P::ResetQueueOp::PopContext) != 0 && g_saved_cx) GpuContextState(2);
+			if ((tag & P::ResetQueueOp::CxState) != 0) GpuContextState(0);
+			if ((tag & P::ResetQueueOp::ShState) != 0) g_regs.sh.fill(0);
+			if ((tag & P::ResetQueueOp::UcState) != 0) g_regs.uc.fill(0);
+			return P::PacketSizeDw(header);
+		default: return 0;
+	}
+}
+
+// TestWaitRegMemValue (src/graphics/guest_gpu/graphicsRun.cpp).
+bool GpuCompare(uint64_t value, uint64_t ref, uint64_t mask, uint32_t func) {
+	value &= mask;
+	switch (func) {
+		case 0: return true;
+		case 1: return value < ref;
+		case 2: return value <= ref;
+		case 3: return value == ref;
+		case 4: return value != ref;
+		case 5: return value >= ref;
+		case 6: return value > ref;
+		default: return false;
+	}
+}
+
+void GpuProcess(uint64_t addr, uint32_t num_dw, int depth = 0, bool compute = false) {
 	if (addr == 0 || num_dw == 0 || num_dw > (16u << 20u) || depth > 8) {
 		return;
 	}
@@ -2451,10 +2555,18 @@ void GpuProcess(uint64_t addr, uint32_t num_dw, int depth = 0) {
 			const uint32_t avail = num_dw - dw - 1;
 			g_gpu_packets++;
 			switch (op) {
-				case 0x37: // WRITE_DATA: control, addr lo, addr hi, data...
+				case 0x37: // WRITE_DATA: control, addr lo, addr hi, data... (CommandProcessor::WriteData)
 					if (avail >= 3 && size >= 4) {
+						const uint32_t sel = ((b[0] >> 30u) & 1u) | ((b[0] >> 7u) & 0x1eu);
 						const uint64_t dst = b[1] | (static_cast<uint64_t>(b[2]) << 32u);
-						kyty_cpu_write(dst, b + 3, (size - 4) * 4ull);
+						const uint32_t n   = std::min(size - 4, avail - 3);
+						if (sel == 6 || n == 0) {
+							// A GDS destination: there is no GDS here.
+						} else if ((b[0] & 0x10000u) != 0) {
+							kyty_cpu_write(dst, b + 3 + n - 1, 4); // all to one address: the last stays
+						} else {
+							kyty_cpu_write(dst, b + 3, n * 4ull);
+						}
 					}
 					break;
 				case 0x50: if (avail >= 6) GpuDmaData(b); break;
@@ -2476,8 +2588,32 @@ void GpuProcess(uint64_t addr, uint32_t num_dw, int depth = 0) {
 				case 0x33:
 					if (avail >= 3 && size == 4) {
 						GpuProcess((b[0] & ~3u) | (static_cast<uint64_t>(b[1]) << 32u), b[2] & 0xfffffu,
-						           depth + 1);
+						           depth + 1, compute);
+					} else if (op == 0x3F && size == 14 && avail >= 13) {
+						// sceAgcCbBranch: a compare picks the "then" or (mode 2) the "else" buffer.
+						const uint64_t compare = (b[1] & 0xfffffff8u) | (static_cast<uint64_t>(b[2]) << 32u);
+						uint64_t       value   = 0;
+						if (compare != 0 && kyty_cpu_read(compare, &value, 8) == 0) {
+							const uint64_t mask = b[3] | (static_cast<uint64_t>(b[4]) << 32u);
+							const uint64_t ref  = b[5] | (static_cast<uint64_t>(b[6]) << 32u);
+							if (GpuCompare(value, ref, mask, (b[0] >> 8u) & 7u)) {
+								GpuProcess((b[7] & ~3u) | (static_cast<uint64_t>(b[8]) << 32u), b[9] & 0xfffffu, depth + 1, compute);
+							} else if ((b[0] & 3u) == 2u) {
+								GpuProcess((b[10] & ~3u) | (static_cast<uint64_t>(b[11]) << 32u), b[12] & 0xfffffu, depth + 1, compute);
+							}
+						}
 					}
+					break;
+				case 0x22: // COND_EXEC: skips the next count dwords when the dword at the address is 0
+					if (avail >= 4) {
+						const uint64_t cond = (b[0] & 0xfffffffcu) | (static_cast<uint64_t>(b[1]) << 32u);
+						uint32_t       value = 1;
+						if (cond != 0) kyty_cpu_read(cond, &value, 4);
+						if (value == 0) size += b[3] & 0x3fffu;
+					}
+					break;
+				case 0x10: // NOP: Agc's context state operations ride on one (sceAgcDcbContextStateOp)
+					if (((header >> 2u) & 0x3fu) == Libs::Graphics::Pm4::R_CONTEXT_STATE && avail >= 1) GpuContextState(b[0]);
 					break;
 				case 0x76: // SET_SH_REG
 					if (avail >= 1 && size >= 2) GpuSetRegs(g_regs.sh.data(), 0x400, b[0] & ~kRegSelectorMask, b + 1, std::min(size - 2, avail - 1));
@@ -2486,6 +2622,14 @@ void GpuProcess(uint64_t addr, uint32_t num_dw, int depth = 0) {
 					if (avail >= 1 && size >= 2) GpuSetRegs(g_regs.cx.data(), 0x400, b[0] & ~kRegSelectorMask, b + 1, std::min(size - 2, avail - 1), g_regs.cx_set.data());
 					break;
 				case 0x79: case 0x7A: // SET_UCONFIG_REG(_INDEX)
+					// Tagged driver operations have R = 1 in a DCB, any R on a compute queue.
+					if (op == 0x79 && avail >= 2 && size >= 3 && b[0] == Libs::Graphics::Pm4::SQ_THREAD_TRACE_USERDATA_2 &&
+					    (((header >> 2u) & 0x3fu) == 1u || compute)) {
+						if (const uint32_t block = GpuUserDataOp(header, b, avail); block != 0) {
+							size = block;
+							break;
+						}
+					}
 					if (avail >= 1 && size >= 2) GpuSetRegs(g_regs.uc.data(), 0x1000, b[0] & 0x0fffffffu & ~kRegSelectorMask, b + 1, std::min(size - 2, avail - 1));
 					break;
 				case 0x63: if (avail >= 4) GpuSetRegsIndirect(g_regs.sh.data(), 0x400, b); break; // SET_SH_REG_INDIRECT
@@ -2528,24 +2672,46 @@ Action AgcDriverSubmitDcb(const uint64_t* a, uint64_t* r) {
 	*r = kOk;
 	return Action::Return;
 }
+constexpr uint64_t kAgcErrEmptySubmit = 0x8a6d0109u; // AGC_DRIVER_ERROR_EMPTY_SUBMIT
 Action AgcDriverSubmitMultiDcbs(const uint64_t* a, uint64_t* r) { // (addrs*, sizes*, count)
-	for (uint32_t i = 0; i < static_cast<uint32_t>(a[2]); i++) {
+	const uint32_t count = static_cast<uint32_t>(a[2]);
+	if (count == 0 || a[0] == 0 || a[1] == 0) {
+		*r = count == 0 ? kAgcErrEmptySubmit : kErrInval;
+		return Action::Return;
+	}
+	for (uint32_t i = 0; i < count; i++) {
 		g_gpu_submits++;
 		GpuProcess(Read64(a[0] + 8ull * i), Read32(a[1] + 4ull * i));
 	}
 	*r = kOk;
 	return Action::Return;
 }
+// The queue context names its queue at +4; queues 0x20..0x57 are asynchronous compute
+// (get_driver_queue and submit_command_buffer in src/libs/agc.cpp).
+bool IsComputeQueue(uint64_t queue_context) {
+	const uint32_t queue = Read32(queue_context + 4);
+	return queue >= 0x20 && queue < 0x58;
+}
 Action AgcDriverSubmitCommandBuffer(const uint64_t* a, uint64_t* r) { // (queue_ctx, packet)
+	if (a[0] == 0 || a[1] == 0) {
+		*r = kErrInval;
+		return Action::Return;
+	}
 	g_gpu_submits++;
-	GpuProcess(Read64(a[1]), Read32(a[1] + 8));
+	GpuProcess(Read64(a[1]), Read32(a[1] + 8), 0, IsComputeQueue(a[0]));
 	*r = kOk;
 	return Action::Return;
 }
 Action AgcDriverSubmitMultiCommandBuffers(const uint64_t* a, uint64_t* r) { // (ctx, addrs*, sizes*, n)
-	for (uint32_t i = 0; i < static_cast<uint32_t>(a[3]); i++) {
+	const uint32_t count = static_cast<uint32_t>(a[3]);
+	if (count == 0 || a[0] == 0 || a[1] == 0 || a[2] == 0) {
+		*r = count == 0 ? kAgcErrEmptySubmit : kErrInval;
+		return Action::Return;
+	}
+	const bool compute = IsComputeQueue(a[0]);
+	for (uint32_t i = 0; i < count; i++) {
 		g_gpu_submits++;
-		GpuProcess(Read64(a[1] + 8ull * i), Read32(a[2] + 4ull * i));
+		GpuProcess(Read64(a[1] + 8ull * i), Read32(a[2] + 4ull * i), 0, compute);
 	}
 	*r = kOk;
 	return Action::Return;
@@ -2553,7 +2719,7 @@ Action AgcDriverSubmitMultiCommandBuffers(const uint64_t* a, uint64_t* r) { // (
 Action AgcDriverSubmitAcb(const uint64_t* a, uint64_t* r) { // (queue, packet)
 	if (a[1] != 0) {
 		g_gpu_submits++;
-		GpuProcess(Read64(a[1]), Read32(a[1] + 8));
+		GpuProcess(Read64(a[1]), Read32(a[1] + 8), 0, true);
 	}
 	*r = kOk;
 	return Action::Return;
@@ -4481,6 +4647,9 @@ void Reset(const Context& ctx) {
 	g_deferred.clear();
 	g_draw_batch = 0;
 	g_flip_count     = 0;
+	g_video_open     = false;
+	g_flip_labels    = 0;
+	g_saved_cx.reset();
 	g_vblank_count   = 0;
 	g_current_buffer = -1;
 	g_frame_pending  = false;
@@ -4548,6 +4717,19 @@ void Reset(const Context& ctx) {
 	kyty_cpu_write(kCallVoidAndReturn0, kTrampoline, sizeof(kTrampoline));
 	kyty_cpu_write(kCallInitReturnHandle, kInitTrampoline, sizeof(kInitTrampoline));
 	kyty_cpu_write(kCallThenReturn, kCallTrampoline, sizeof(kCallTrampoline));
+	static const uint8_t kRetryTrampoline[] = {
+	    0x5f,       // pop rdi
+	    0x5e,       // pop rsi
+	    0x5a,       // pop rdx
+	    0x59,       // pop rcx
+	    0x41, 0x58, // pop r8
+	    0x41, 0x59, // pop r9
+	    0x41, 0x5b, // pop r11
+	    0x41, 0x5a, // pop r10
+	    0xc3,       // ret
+	};
+	kyty_cpu_write(kCallThenRetry, kRetryTrampoline, sizeof(kRetryTrampoline));
+	g_retries.clear();
 	g_mounts.clear();
 	for (const char* dir: {"/ps5/download0", "/ps5/temp0", "/ps5/temp", "/ps5/data"}) {
 		std::error_code ec;
@@ -4558,6 +4740,7 @@ void Reset(const Context& ctx) {
 	ResetAudio();
 	ResetJson();
 	ResetNp();
+	ResetAgc();
 }
 
 void TakeDraws(std::vector<DrawRecord>* out) {
@@ -4579,7 +4762,11 @@ void CompleteDrawBatch(uint32_t batch) {
 	size_t done = 0;
 	while (done < g_deferred.size() && g_deferred[done].batch != 0 && g_deferred[done].batch <= batch) {
 		const auto& r = g_deferred[done++];
-		GpuReleaseMemNow(r.data_sel, r.int_sel, r.addr, r.data);
+		if (r.flip) {
+			ShowFlip(static_cast<int32_t>(r.data_sel), static_cast<int64_t>(r.data));
+		} else {
+			GpuReleaseMemNow(r.data_sel, r.int_sel, r.addr, r.data);
+		}
 	}
 	g_deferred.erase(g_deferred.begin(), g_deferred.begin() + static_cast<ptrdiff_t>(done));
 }
@@ -4732,7 +4919,7 @@ Handler Find(const std::string& nid) {
 	if (auto it = t.find(nid); it != t.end()) {
 		return it->second;
 	}
-	for (const HandlerTable* table: {&SystemTable(), &AmprTable(), &AudioTable(), &JsonTable(), &NpTable()}) {
+	for (const HandlerTable* table: {&SystemTable(), &AmprTable(), &AudioTable(), &JsonTable(), &NpTable(), &AgcTable()}) {
 		if (auto it = table->find(nid); it != table->end()) {
 			return it->second;
 		}
@@ -4764,6 +4951,37 @@ void CallGuestThenReturn(uint64_t fn, uint64_t a0, uint64_t a1, uint64_t a2, uin
 	kyty_cpu_set_reg(9, ret); // r9
 	kyty_cpu_set_ip(kCallThenReturn);
 }
+void CallGuestThenRetry(const uint64_t* args, uint64_t fn, uint64_t a0, uint64_t a1, uint64_t a2) {
+	// The frame below the caller's return address: the callback returns into the trampoline, which
+	// restores the arguments and r11 and returns to the stub. 80 bytes keep the callback's stack
+	// aligned as a call would.
+	const uint64_t sp     = kyty_cpu_get_sp();
+	const uint64_t stub   = kyty_cpu_get_ip();
+	const uint64_t cookie = 0x4b59545952540000ull | (++g_retry_cookie & 0xffffull);
+	const uint64_t frame[10] = {kCallThenRetry, args[0], args[1], args[2], args[3], args[4], args[5], cookie, 0, stub};
+	kyty_cpu_write(sp - sizeof(frame), frame, sizeof(frame));
+	kyty_cpu_set_sp(sp - sizeof(frame));
+	g_retries[sp] = {stub, cookie};
+	kyty_cpu_set_args(a0, a1, a2);
+	kyty_cpu_set_ip(fn);
+}
+bool TakeRetry(uint64_t* callback_result) {
+	if (g_retries.empty()) {
+		return false;
+	}
+	const auto it = g_retries.find(kyty_cpu_get_sp());
+	if (it == g_retries.end() || it->second.stub != kyty_cpu_get_ip()) {
+		return false;
+	}
+	KytyCpuContext ctx;
+	kyty_cpu_save(&ctx);
+	if (ctx.gpr[11] != it->second.cookie) {
+		return false; // a new call from the same place: the callback never came back
+	}
+	g_retries.erase(it);
+	*callback_result = ctx.gpr[0];
+	return true;
+}
 Action LoadModuleThenReturn(const std::string& guest_path, uint64_t ret, uint64_t* result) {
 	uint64_t       init = 0, handle = 0;
 	const uint64_t err  = g_ctx.load_module != nullptr ? g_ctx.load_module(HostPath(guest_path), &init, &handle)
@@ -4777,6 +4995,19 @@ Action LoadModuleThenReturn(const std::string& guest_path, uint64_t ret, uint64_
 }
 const Context& HleContext() {
 	return g_ctx;
+}
+void GpuSubmit(uint64_t addr, uint32_t num_dw, bool compute) {
+	g_gpu_submits++;
+	GpuProcess(addr, num_dw, 0, compute);
+}
+uint64_t VideoOutLabels(int handle) {
+	if (handle != 1 || !g_video_open) {
+		return 0;
+	}
+	if (g_flip_labels == 0) {
+		g_flip_labels = NewObject(16 * 8);
+	}
+	return g_flip_labels;
 }
 uint64_t PosixResult(uint64_t v) {
 	return ToPosix(v);

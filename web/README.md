@@ -398,8 +398,12 @@ pieces, and checks waits, counters, AMPR events, AMM mappings and thread-exit de
 arrays (with float arguments), and Ajm: a real ATRAC9 superframe whose decoded samples must match
 LibAtrac9's on the desktop, MP3 and Opus frames, gapless decoding and sideband results;
 `tests/kernel_test.mjs` then checks the grains the ports played. `guest/json_test.c` (491 checks)
-parses, builds, copies, serializes and iterates Json2 values, and `guest/np_test.c` (211 checks)
-drives the PSN libraries signed out. `tests/module_test.mjs` also checks that a
+parses, builds, copies, serializes and iterates Json2 values, `guest/np_test.c` (211 checks)
+drives the PSN libraries signed out, and `guest/agc_test.c` (610 checks) compares every packet the
+Agc builders write with the encodings in KytyPS5's `agc.cpp`, patches packets, creates and fuses
+shaders, grows command buffers through guest callbacks (one of them nested in another) and runs
+command buffers with writes, branches, `COND_EXEC`, the driver's blocks and flips on both queues.
+`tests/module_test.mjs` also checks that a
 program can call a function in a module it loads at run time, and that the function's
 `__tls_get_addr` gets the module's own TLS rather than the program's.
 
@@ -416,6 +420,7 @@ node web/tests/kernel_test.mjs ampr_test.elf
 node web/tests/kernel_test.mjs audio2_test.elf
 node web/tests/kernel_test.mjs json_test.elf
 node web/tests/kernel_test.mjs np_test.elf
+node web/tests/kernel_test.mjs agc_test.elf
 python3 web/guest/make_video_test.py /tmp/videotest && node web/tests/video_test.mjs /tmp/videotest
 python3 web/guest/make_gpu_test.py /tmp/gputest && node web/tests/gpu_test.mjs /tmp/gputest
 python3 web/guest/make_audio_test.py /tmp/audiotest && node web/tests/audio_test.mjs /tmp/audiotest
@@ -468,6 +473,20 @@ packets whose effects the CPU can see: `WRITE_DATA`, `DMA_DATA` copies and fills
 `sceAgcDriverAddEqEvent` queues. So programs that wait on GPU fences carry on. Draws and dispatches
 are counted (shown in `run.html`'s stats) but not rendered: that is the WebGPU renderer and shader
 translation still to come. `guest/make_gpu_test.py` and `tests/gpu_test.mjs` check the packets.
+
+`src/hle_agc.cpp` ports libSceAgc, the library games build those command buffers with
+(`src/libs/agc.cpp`): all 184 of KytyPS5's functions besides the submits. The `Dcb`/`Acb`/`Cb`
+builders write the same PM4 packets as KytyPS5, including its driver blocks tagged through
+`SQ_THREAD_TRACE_USERDATA_2` (flips, waits until a buffer is safe to draw to, workloads, queue
+resets, context state), into the game's command buffer in guest memory. When the buffer is full,
+the builder calls the game's grow callback (it runs in the guest, and may itself build packets)
+and then finishes the packet in the room it made. Also there: the helpers that patch packets,
+`CreateShader`, fusing shader halves, primitive state, GS oversubscription, interpolant mappings,
+KytyPS5's register defaults tables and the driver's queries. The command processor runs what the
+builders write: `WRITE_DATA` (one address or many), `CbBranch`'s compare-and-branch, `COND_EXEC`,
+flips from either queue (shown as `sceVideoOutSubmitFlip` would, with their flip labels), and it
+skips the driver blocks it has no use for. Resource registration (a debugging aid) is off, as on
+KytyPS5.
 
 ### Shaders: KytyPS5's recompiler, naga and WebGPU
 
@@ -586,8 +605,8 @@ pipeline (`tests/draw_test.mjs` checks this).
 ## Status
 
 What runs in the browser today: loading decrypted PS5 executables and the game's own modules,
-linking (including modules loaded at run time), TLS, about 1,080 system functions (all of
-KytyPS5's libkernel and POSIX ones except `sceKernelAio*`, VideoOut, AGC, Pad, AudioOut, AudioOut2,
+linking (including modules loaded at run time), TLS, about 1,270 system functions (all of
+KytyPS5's libkernel and POSIX ones except `sceKernelAio*`, VideoOut, AGC and its command builders, Pad, AudioOut, AudioOut2,
 Ajm, Ampr, Json2, and the services, PlayGo, Rtc, offline network and PSN, save data and dialog
 libraries), threads
 taking turns on one core, game files read on demand, CPU-drawn frames on the canvas, GPU draws and
@@ -595,8 +614,8 @@ compute dispatches through WebGPU, sound through WebAudio and controller input, 
 translated to WebAssembly at roughly 400 million instructions per second.
 
 What doesn't: much of what the PS5 GPU draws (see "Not done yet" above), MP3, AAC and Opus sound
-(decoded as silence), video decoding, a real network, the remaining system libraries (AGC command
-builders, the trophy list, Audiodec, voice, IME and others), translating AVX code (it runs in
+(decoded as silence), video decoding, a real network, the remaining system libraries (the trophy
+list, Audiodec, voice, IME and others), translating AVX code (it runs in
 the interpreter), and real parallelism. In practice a commercial game soon calls functions the browser build doesn't have. By default those
 return 0 and the game runs on, which gets it further but often into a crash or a wait that never
 ends; the log lists every function it skipped.
