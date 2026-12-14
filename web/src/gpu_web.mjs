@@ -32,22 +32,68 @@ export class GpuWeb {
 		return [i.vendor, i.architecture, i.description].filter(Boolean).join(' ') || 'unknown adapter';
 	}
 
-	// RDNA code (Uint32Array) -> { wgsl, module } or throws with the stage that failed.
-	translate(code, stage) {
-		const key = stage + ':' + hashWords(code);
+	// RDNA code (Uint32Array) -> { wgsl, module, bindings, resources } or throws with the stage
+	// that failed. Pixel shaders take WebGPU bindings from 500 up so they don't meet the vertex
+	// shader's in the pipeline's bind group 0.
+	translate(code, stage, userData) {
+		const key = stage + ':' + hashWords(code) + (userData ? ':' + hashWords(userData) : '');
 		const hit = this.cache.get(key);
 		if (hit) return hit;
-		const compiled = this.kyty.compileShader(code, stage, false);
+		const compiled = this.kyty.compileShader(code, stage, false, userData);
 		if (!compiled.ok) { this.stats.failed++; throw new Error('recompiler: ' + compiled.error); }
-		const out = this.spirvToWgsl(compiled.spirv);
+		const out = this.spirvToWgsl(compiled.spirv, stage === ShaderStage.Pixel ? 500 : 0);
 		if (!out.ok) { this.stats.failed++; throw new Error('SPIR-V to WGSL: ' + out.error); }
 		let wgsl = out.wgsl;
 		if (!this.clipDistances) wgsl = dropClipDistances(wgsl);
 		const module = this.device.createShaderModule({ code: wgsl });
-		const entry = { wgsl, module, spirvWords: compiled.spirv.length };
+		const entry = { wgsl, module, spirvWords: compiled.spirv.length, bindings: out.bindings, resources: compiled.bindings };
 		this.cache.set(key, entry);
 		this.stats.compiled++;
 		return entry;
+	}
+
+	// Returns { pipeline, bindGroup } for a vertex and pixel shader pair with their user data.
+	draw(vsCode, psCode, format, vsUserData, psUserData) {
+		const vs = this.translate(vsCode, ShaderStage.Vertex, vsUserData);
+		const ps = this.translate(psCode, ShaderStage.Pixel, psUserData);
+		const pipeline = this.device.createRenderPipeline({
+			layout: 'auto',
+			vertex: { module: vs.module, entryPoint: 'main' },
+			fragment: { module: ps.module, entryPoint: 'main', targets: [{ format }] },
+			primitive: { topology: 'triangle-list' },
+		});
+		const entries = [...this.bindingEntries(vs), ...this.bindingEntries(ps)];
+		const bindGroup = entries.length ? this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries }) : null;
+		return { pipeline, bindGroup };
+	}
+
+	// One stage's bind group entries: guest buffers copied from memory, shader_data and the
+	// flattened SRT uploaded as storage buffers (bindings as KytyPS5's renderer fills them).
+	bindingEntries(stage) {
+		const r = stage.resources;
+		const entries = [];
+		for (const { binding, element, slot } of stage.bindings) {
+			let words = null, bytes = null;
+			if (binding === r.shaderDataBinding) words = r.shaderData;
+			else if (binding === r.flattenedSrtBinding) words = r.flattenedSrt;
+			else if (binding === r.buffersBinding) {
+				const b = r.buffers.find((x) => x.element === element);
+				bytes = b && b.size ? this.kyty.readShaderMemory(b.address, b.size) : new Uint8Array(4);
+			} else {
+				throw new Error(`binding ${binding} is not supported in the browser yet`);
+			}
+			if (words) bytes = new Uint8Array(words.buffer, words.byteOffset, words.byteLength);
+			entries.push({ binding: slot, resource: { buffer: this.upload(bytes) } });
+		}
+		return entries;
+	}
+
+	upload(bytes) {
+		const size = Math.max(16, (bytes.byteLength + 3) & ~3);
+		const buffer = this.device.createBuffer({ size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, mappedAtCreation: true });
+		new Uint8Array(buffer.getMappedRange()).set(bytes);
+		buffer.unmap();
+		return buffer;
 	}
 
 	pipeline(vsCode, psCode, format) {
@@ -109,5 +155,19 @@ export const TestShaders = (() => {
 	const pixel = new Uint32Array([
 		vop1(V_MOV, 0, ONE), vop1(V_MOV, 1, ZERO), vop1(V_MOV, 2, ONE), vop1(V_MOV, 3, ONE),
 		exp0(0, 0xf), exp1(0, 1, 2, 3), END]);
-	return { vertex, pixel };
+	// SMEM (gfx10): op, sdst, sbase pair, byte offset; soffset is SGPR_NULL.
+	const smem = (op, sdst, sbase, offset) => [((0x3d << 26) | (op << 18) | (sdst << 6) | (sbase >> 1)) >>> 0, ((0x7d << 25) | offset) >>> 0];
+	const S_LOAD_DWORDX4 = 2, S_BUFFER_LOAD_DWORD = 8, WAIT_LGKM0 = 0xbf8cc07f;
+	// Pixel: red = constant buffer DWORD 0, read through the V# in s[0:3].
+	const pixelConstant = new Uint32Array([
+		...smem(S_BUFFER_LOAD_DWORD, 4, 0, 0), WAIT_LGKM0,
+		vop1(V_MOV, 0, 4), vop1(V_MOV, 1, ZERO), vop1(V_MOV, 2, ZERO), vop1(V_MOV, 3, ONE),
+		exp0(0, 0xf), exp1(0, 1, 2, 3), END]);
+	// Pixel: the same, but s[0:1] points at a table in memory that holds the V#.
+	const pixelTable = new Uint32Array([
+		...smem(S_LOAD_DWORDX4, 4, 0, 0), WAIT_LGKM0,
+		...smem(S_BUFFER_LOAD_DWORD, 8, 4, 0), WAIT_LGKM0,
+		vop1(V_MOV, 0, 8), vop1(V_MOV, 1, ZERO), vop1(V_MOV, 2, ZERO), vop1(V_MOV, 3, ONE),
+		exp0(0, 0xf), exp1(0, 1, 2, 3), END]);
+	return { vertex, pixel, pixelConstant, pixelTable };
 })();

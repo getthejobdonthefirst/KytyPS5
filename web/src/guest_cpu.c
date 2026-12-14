@@ -164,6 +164,7 @@ int kyty_cpu_write(uint64_t vaddr, const void* src, uint64_t size) {
 }
 
 int kyty_cpu_read(uint64_t vaddr, void* dst, uint64_t size) {
+	if (g_cpu == NULL) return -1;
 	return CopyFromUser(g_cpu, dst, (i64)vaddr, size);
 }
 

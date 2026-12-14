@@ -289,27 +289,40 @@ PS5 shaders are translated by KytyPS5's own shader recompiler (`src/graphics/sha
 RDNA2 decode, control flow, IR passes and the SPIR-V back end), compiled into `kyty_web.wasm`
 unchanged apart from three web stand-ins:
 
-- `src/srt_walker_web.cpp` replaces `SrtWalker.cpp`. The desktop build JIT-compiles an x86 walker
-  over the shader's resource tables with Xbyak, which can't run in WebAssembly. The web version
-  keeps the validator and, for now, only resolves shaders that read no resource tables.
+- `src/srt_walker_web.cpp` replaces `SrtWalker.cpp`. The SRT walker works out, before a draw,
+  which descriptors and constants a shader will read from the game's resource tables. The desktop
+  build compiles that walk to x86 with Xbyak, which can't run in WebAssembly. The web version
+  keeps KytyPS5's analysis code as is and runs the result with a small interpreter that follows
+  the x86 code's rules (reachability passes, restarts, gating, bounds checks, scratch layout).
+  Its loads read the running game's memory through `SetSrtGuestRead`.
+  `tests/native_walker/run.sh` builds KytyPS5's own walker test suites (ResourceMaterialization,
+  ScalarProvenance and ResourceTracking) natively against this file, and all three pass.
 - `shims/xbyak/xbyak.h` gives `ResourcePlan::srt_code` a type to point to.
 - `shims/graphics/host_gpu/renderer/cache/bufferCache.h` supplies the page constants the SPIR-V
   back end needs instead of the Vulkan buffer cache.
 
-`compileShader(code, stage, wantIr)` (embind) returns the SPIR-V. `spirv_to_wgsl/` is a small Rust
-crate around [naga](https://github.com/gfx-rs/wgpu/tree/trunk/naga) that turns it into WGSL. It
-first drops the float-controls modes (denormal and rounding control) that WebGPU doesn't have.
+`compileShader(code, stage, wantIr, userData)` (embind) returns the SPIR-V and what to bind:
+the `shader_data` words and the guest range of each buffer, filled the way KytyPS5's
+`RenderExecutor` fills them (`descriptors.cpp`). WebGPU has no push constants, so shaders are
+compiled with an empty push window and take that data from a storage buffer instead.
+
+`spirv_to_wgsl/` is a small Rust crate around [naga](https://github.com/gfx-rs/wgpu/tree/trunk/naga)
+that turns the SPIR-V into WGSL. It first drops the float-controls modes (denormal and rounding
+control) that WebGPU doesn't have. WebGPU also has no arrays of buffers, textures or samplers, so
+each array element becomes its own binding (array indices must be constant), and bindings are
+renumbered with a map back to KytyPS5's.
 `src/gpu_web.mjs` ties the two together for WebGPU, caches the results and drops clip distances on
 devices without the `clip-distances` feature.
 
-`gpu.html` is the self test. Two hand-assembled RDNA2 shaders, a vertex shader that places a
-triangle by vertex index and a pixel shader that writes magenta, go through the whole path. The
-page draws them with WebGPU, reads the pixels back and checks them. `tests/shader_test.mjs` checks
-the recompiler and naga steps in Node.
+`gpu.html` is the self test. Hand-assembled RDNA2 shaders go through the whole path: a vertex
+shader that places a triangle by vertex index, a pixel shader that writes magenta, and a pixel
+shader that loads a buffer descriptor from a table in PS5 memory and reads a constant through it.
+The page draws both with WebGPU, reads the pixels back and checks them. `tests/shader_test.mjs`
+checks the recompiler, walker and naga steps in Node.
 
-Not done yet: shaders that read resource tables (buffers, textures, constants), which is nearly
-every game shader and needs a WebAssembly version of the SRT walker; turning draw packets and GPU
-registers into WebGPU pipelines and render targets; and textures and PS5 tiling.
+Not done yet: textures and samplers (and PS5 tiling), resource arrays indexed at run time, WebGPU's
+limit of 8 storage buffers per stage, and turning a game's draw packets and GPU registers into
+WebGPU pipelines and render targets.
 
 ## Status
 

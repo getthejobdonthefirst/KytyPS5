@@ -4,13 +4,18 @@ export async function loadSpirvToWgsl(source) {
 		? source : await (await fetch(source)).arrayBuffer();
 	const { instance } = await WebAssembly.instantiate(bytes, {});
 	const x = instance.exports;
-	return function spirvToWgsl(words) {
+	return function spirvToWgsl(words, bindingBase = 0) {
 		const input = new Uint8Array(words.buffer, words.byteOffset, words.byteLength);
 		const ptr = x.alloc(input.length);
 		new Uint8Array(x.memory.buffer, ptr, input.length).set(input);
-		const ok = x.translate(ptr, input.length);
+		const ok = x.translate_at(ptr, input.length, bindingBase);
 		x.dealloc(ptr, input.length);
 		const text = new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.result_ptr(), x.result_len()).slice());
-		return ok ? { ok: true, wgsl: text } : { ok: false, error: text };
+		if (!ok) return { ok: false, error: text };
+		// First line: "// kyty-bindings: group binding element newBinding;..."
+		const first = text.slice(0, text.indexOf('\n'));
+		const bindings = first.replace('// kyty-bindings:', '').trim().split(';').filter(Boolean)
+			.map((entry) => { const [group, binding, element, slot] = entry.split(' ').map(Number); return { group, binding, element, slot }; });
+		return { ok: true, wgsl: text, bindings };
 	};
 }

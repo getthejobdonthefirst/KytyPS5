@@ -12,51 +12,69 @@ pre { background: #1b1b1b; padding: 10px; overflow: auto; max-height: 320px; fon
 </head>
 <body>
 <h1>GPU self test</h1>
-<p>Two hand-written PS5 (RDNA2) shaders go through KytyPS5's shader recompiler, then naga to WGSL, then WebGPU.
-A magenta triangle below means the whole shader path works on this device.</p>
-<canvas id="screen" width="320" height="240"></canvas>
+<p>Hand-written PS5 (RDNA2) shaders go through KytyPS5's shader recompiler, then naga to WGSL, then WebGPU.
+Left: a pixel shader that writes magenta. Right: a pixel shader that finds a buffer descriptor in a table in
+PS5 memory, reads a constant from that buffer (0.75) and writes it as red.</p>
+<div style="display:flex;gap:12px"><canvas id="screen" width="320" height="240"></canvas><canvas id="screen2" width="320" height="240"></canvas></div>
 <div id="status">Starting...</div>
 <h3>Vertex shader (WGSL)</h3><pre id="vs"></pre>
-<h3>Pixel shader (WGSL)</h3><pre id="ps"></pre>
+<h3>Pixel shader reading the constant buffer (WGSL)</h3><pre id="ps"></pre>
 <script type="module">
 import createModule from './kyty_web.js';
 import { GpuWeb, TestShaders } from './gpu_web.mjs';
 const status = document.getElementById('status');
 const say = (text, ok) => { status.textContent = text; status.className = ok === undefined ? '' : ok ? 'ok' : 'bad'; };
-try {
-	const kyty = await createModule({ print: () => {}, printErr: () => {} });
-	const gpu = await GpuWeb.create(kyty);
-	// Render into a texture and read it back, then show it on a 2D canvas. Reading back lets the
-	// page check its own result, and it does not depend on WebGPU canvas presentation.
-	const canvas = document.getElementById('screen');
-	const [w, h] = [canvas.width, canvas.height];
-	const format = 'rgba8unorm';
-	const t0 = performance.now();
-	const pipeline = gpu.pipeline(TestShaders.vertex, TestShaders.pixel, format);
-	const ms = (performance.now() - t0).toFixed(1);
-	document.getElementById('vs').textContent = gpu.translate(TestShaders.vertex, 1).wgsl;
-	document.getElementById('ps').textContent = gpu.translate(TestShaders.pixel, 2).wgsl;
-	const target = gpu.device.createTexture({ size: [w, h], format,
+const W = 320, H = 240, format = 'rgba8unorm';
+
+// Renders one draw into a texture, reads it back (this does not depend on WebGPU canvas
+// presentation) and shows it on a 2D canvas.
+async function render(gpu, canvas, { pipeline, bindGroup }) {
+	const target = gpu.device.createTexture({ size: [W, H], format,
 		usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
-	const readback = gpu.device.createBuffer({ size: w * h * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+	const readback = gpu.device.createBuffer({ size: W * H * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
 	const enc = gpu.device.createCommandEncoder();
 	const pass = enc.beginRenderPass({ colorAttachments: [{ view: target.createView(),
 		clearValue: { r: 0.05, g: 0.05, b: 0.1, a: 1 }, loadOp: 'clear', storeOp: 'store' }] });
 	pass.setPipeline(pipeline);
+	if (bindGroup) pass.setBindGroup(0, bindGroup);
 	pass.draw(3);
 	pass.end();
-	enc.copyTextureToBuffer({ texture: target }, { buffer: readback, bytesPerRow: w * 4 }, [w, h]);
+	enc.copyTextureToBuffer({ texture: target }, { buffer: readback, bytesPerRow: W * 4 }, [W, H]);
 	gpu.device.queue.submit([enc.finish()]);
 	await readback.mapAsync(GPUMapMode.READ);
 	const pixels = new Uint8ClampedArray(readback.getMappedRange().slice(0));
 	readback.unmap();
-	canvas.getContext('2d').putImageData(new ImageData(pixels, w, h), 0, 0);
-	const at = (x, y) => [...pixels.subarray((y * w + x) * 4, (y * w + x) * 4 + 4)];
-	const inside = at(w / 2 + 20, h / 2), outside = at(4, 4);
-	const drawn = inside[0] > 200 && inside[1] < 40 && inside[2] > 200 && outside[0] < 40;
-	if (!drawn) throw new Error(`triangle missing: inside ${inside}, outside ${outside}`);
-	window.gpuTest = { ok: true, adapter: gpu.adapterName, compileMs: ms, inside, outside };
-	say(`Drew the triangle on ${gpu.adapterName}. Shader translation took ${ms} ms.`, true);
+	canvas.getContext('2d').putImageData(new ImageData(pixels, W, H), 0, 0);
+	const at = (x, y) => [...pixels.subarray((y * W + x) * 4, (y * W + x) * 4 + 4)];
+	return { inside: at(W / 2 + 20, H / 2), outside: at(4, 4) };
+}
+
+try {
+	const kyty = await createModule({ print: () => {}, printErr: () => {} });
+	const gpu = await GpuWeb.create(kyty);
+	const t0 = performance.now();
+	const solid = gpu.draw(TestShaders.vertex, TestShaders.pixel, format);
+	// Guest memory for the second draw: a descriptor table at 0x3_0000_0000 whose V# points at a
+	// constant buffer 256 bytes further on, holding 0.75. The pixel shader writes it as red.
+	const base = 0x300000000;
+	const memory = new Uint32Array(128);
+	memory.set([0x100, 3, 16, 0x00027fac]);
+	memory[64] = new Uint32Array(new Float32Array([0.75]).buffer)[0];
+	kyty.setShaderMemory(base, memory);
+	const table = new Uint32Array([base >>> 0, Math.floor(base / 2 ** 32)]);
+	const fromMemory = gpu.draw(TestShaders.vertex, TestShaders.pixelTable, format, undefined, table);
+	const ms = (performance.now() - t0).toFixed(1);
+	document.getElementById('vs').textContent = gpu.translate(TestShaders.vertex, 1).wgsl;
+	document.getElementById('ps').textContent = gpu.translate(TestShaders.pixelTable, 2, table).wgsl;
+	const a = await render(gpu, document.getElementById('screen'), solid);
+	const b = await render(gpu, document.getElementById('screen2'), fromMemory);
+	const near = (px, want) => want.every((v, i) => Math.abs(px[i] - v) <= 3);
+	if (!near(a.inside, [255, 0, 255, 255]) || !near(a.outside, [13, 13, 26, 255]))
+		throw new Error(`constant triangle wrong: inside ${a.inside}, outside ${a.outside}`);
+	if (!near(b.inside, [191, 0, 0, 255]))
+		throw new Error(`constant-buffer triangle wrong: inside ${b.inside} (want 191,0,0)`);
+	window.gpuTest = { ok: true, adapter: gpu.adapterName, compileMs: ms, solid: a, fromMemory: b };
+	say(`Both triangles drew correctly on ${gpu.adapterName}. Translating the shaders took ${ms} ms.`, true);
 } catch (e) {
 	window.gpuTest = { ok: false, error: String(e) };
 	say('Failed: ' + e.message, false);

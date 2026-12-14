@@ -24,3 +24,22 @@ for (const [name, code, stage, expect] of [
 const bad = kyty.compileShader(new Uint32Array([0xffffffff]), 2, false);
 check(!bad.ok && bad.error, 'garbage shader reports an error');
 console.log('shader_test OK');
+
+// Shaders that read a constant buffer: the descriptor (V#) comes from user data directly, or from
+// a table in memory that the browser SRT walker has to read.
+const cbBase = 0x200000000, tableBase = 0x300000000;
+const vsharp = [cbBase >>> 0, Math.floor(cbBase / 2 ** 32) & 0xffff, 16, 0x00027fac]; // 16 records, stride 0
+kyty.setShaderMemory(tableBase, new Uint32Array(vsharp));
+for (const [name, code, userData] of [
+	['constant buffer', TestShaders.pixelConstant, new Uint32Array(vsharp)],
+	['descriptor table', TestShaders.pixelTable, new Uint32Array([tableBase >>> 0, Math.floor(tableBase / 2 ** 32)])],
+]) {
+	const r = kyty.compileShader(code, 2, false, userData);
+	check(r.ok, `${name}: recompiler: ${r.error}`);
+	check(r.buffers === 1, `${name}: expected one buffer, got ${r.buffers}`);
+	check(r.bufferDescriptors[0][0] === vsharp[0] && r.bufferDescriptors[0][2] === vsharp[2], `${name}: buffer descriptor ${r.bufferDescriptors[0]}`);
+	const w = toWgsl(r.spirv);
+	check(w.ok, `${name}: naga: ${w.error}`);
+	console.log(`${name}: 1 buffer [${r.bufferDescriptors[0].map((x) => x.toString(16)).join(' ')}], SRT words [${r.srtWords}] -> ${w.wgsl.length} bytes WGSL`);
+}
+console.log('resource shaders OK');
