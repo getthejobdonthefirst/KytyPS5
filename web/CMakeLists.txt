@@ -92,8 +92,20 @@ target_link_options(kyty_web PRIVATE
 
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/index.html ${CMAKE_CURRENT_BINARY_DIR}/index.html COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/run.html ${CMAKE_CURRENT_BINARY_DIR}/run.html COPYONLY)
-foreach(guest demo.elf sse_demo.elf)
+foreach(guest demo.elf sse_demo.elf import_test.elf)
 	if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/guest/${guest})
 		configure_file(${CMAKE_CURRENT_SOURCE_DIR}/guest/${guest} ${CMAKE_CURRENT_BINARY_DIR}/${guest} COPYONLY)
 	endif()
 endforeach()
+
+# Table of the PS5 functions KytyPS5 implements (NID -> library, module, function), used by
+# run.html to report which of a game's imports the emulator covers.
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+file(GLOB_RECURSE KYTY_LIB_SOURCES CONFIGURE_DEPENDS ${KYTY_ROOT}/src/libs/*.cpp)
+add_custom_command(
+	OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/kyty_nids.json
+	COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_nid_table.py
+	        ${KYTY_ROOT}/src/libs ${CMAKE_CURRENT_BINARY_DIR}/kyty_nids.json
+	DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_nid_table.py ${KYTY_LIB_SOURCES}
+	COMMENT "Listing the PS5 functions KytyPS5 implements")
+add_custom_target(kyty_nids ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/kyty_nids.json)

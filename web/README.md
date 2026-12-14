@@ -15,8 +15,8 @@ run PS5 games.** It has two pages:
   Private File System), so they are still there next visit. It shows the title and what the
   loader sees in each executable, and "Run eboot.bin" mounts the files at `/app0` and starts the
   game's `eboot.bin`. No firmware is needed, because KytyPS5 implements the system libraries
-  itself. Nothing is uploaded to a server. A real game won't get far yet: SELF containers aren't
-  supported in the web loader, and its imports aren't linked (see below).
+  itself. Nothing is uploaded to a server. A real game won't get far yet: it stops at its first
+  call into a system library (see below).
 - **`index.html` is an ELF inspector and PM4 decoder.** It uses `src/loader/elf.cpp` to show the
   entry point, segments and needed modules of an `eboot.bin`, `.elf` or `.prx`, and
   `src/graphics/guest_gpu/pm4.cpp` to decode a GPU command buffer.
@@ -159,6 +159,32 @@ Firefox 100, Safari 15.2).
 
 No files outside `web/` were changed, apart from `.gitmodules`.
 
+## Loading PS5 executables
+
+`src/guest_loader.cpp` loads plain ELF files and decrypted, uncompressed SELF files through
+KytyPS5's own `Elf64::LoadSegment`. It does not decrypt anything. Position-independent programs
+linked at 0, which is what PS5 executables are, are loaded at `0x800000000`.
+
+It then reads the SCE dynamic info the same way `src/loader/runtimeLinker.cpp` does: the string
+and symbol tables, the library and module ids (`DT_OS_IMPORT_LIB`, `DT_OS_NEEDED_MODULE`), and the
+`DT_OS_RELA` and `DT_OS_JMPREL` relocation tables. It applies `R_X86_64_RELATIVE`, `_64`,
+`_GLOB_DAT`, `_JUMP_SLOT` and `_DTPMOD64` relocations. Each imported symbol (`NID#library#module`)
+gets its own `hlt` trap stub after the five web HLE stubs, so a call to an import stops the run
+loop with the import's index.
+
+At build time `tools/gen_nid_table.py` scans KytyPS5's `src/libs` for `LIB_NAME`/`LIB_FUNC` and
+writes `kyty_nids.json`, which maps the 1,765 NIDs KytyPS5 implements to their library and C++
+function. When a program loads, `run.html` lists its imports per library with how many KytyPS5
+implements. When the program calls an import, the page names the function and stops.
+
+`guest/make_import_test.py` writes `import_test.elf`, a small hand-assembled program laid out like a
+PS5 executable, with a RELATIVE relocation and two imports. `tests/import_test.mjs` checks that the
+loader applies the relocations and stops at each import with the right NID, library and module:
+
+```bash
+node web/tests/import_test.mjs
+```
+
 ## Why games don't run in the browser
 
 KytyPS5 is a translation layer. It loads the game's x86-64 code into memory and jumps straight into
@@ -176,12 +202,14 @@ it on the host CPU. Running that in a browser needs:
 4. **Threads, audio, video and input** on top of Web Workers, Web Audio, WebCodecs and the Gamepad
    API, in place of host threads, OpenAL, FFmpeg and SDL3.
 
-5. **The real runtime linker and system libraries.** Real PS5 executables are SELF files that
-   import hundreds of functions from system modules by NID. The HLE table here covers five
-   functions for the demo.
+5. **The system libraries.** The loader resolves a game's imports to traps, but KytyPS5's library
+   code can't run behind them yet. It dereferences guest pointers directly, because on the desktop
+   guest and host addresses are the same, and here guest memory lives in Blink's page table. Each
+   library function would need to copy its arguments in and out of guest memory. Games also need
+   `libc.prx` and other modules from `sce_module` linked in, thread-local storage through `fs`,
+   and several threads.
 
 Possible next steps, in rough order of effort: chain translated blocks directly instead of
 returning to the run loop, keep hot registers in WebAssembly locals within a block, translate AVX,
-port `src/loader/runtimeLinker.cpp` so it resolves a
-module's imports to trap stubs by NID, then hook a few HLE libraries such as `libKernel` and
-`libVideoOut`, then decode PS5 shaders with the shader recompiler and translate them to WGSL.
+load and link the game's `sce_module` libraries, set up TLS, then port a few HLE
+libraries such as `libKernel` and `libVideoOut` to copy through guest memory, then decode PS5 shaders with the shader recompiler and translate them to WGSL.

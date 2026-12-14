@@ -38,6 +38,7 @@
 	<select id="program">
 		<option value="demo.elf">Integer demo</option>
 		<option value="sse_demo.elf">SSE float demo (Julia set)</option>
+		<option value="import_test.elf">PS5-style import test</option>
 	</select>
 	Run your own: <input type="file" id="elf-file">
 </p>
@@ -64,7 +65,7 @@
 import createKyty from './kyty_web.js';
 
 const $ = (id) => document.getElementById(id);
-const HLE = { PRINT: 0, PRESENT: 1, GET_TIME_US: 2, GET_BUTTONS: 3, EXIT: 4 };
+const HLE = { PRINT: 0, PRESENT: 1, GET_TIME_US: 2, GET_BUTTONS: 3, EXIT: 4, FIRST_IMPORT: 5 };
 const STATUS = { BUDGET_USED: 0, HLE_CALL: 1, FAULT: 2 };
 const BUTTON = { UP: 1, DOWN: 2, LEFT: 4, RIGHT: 8, CROSS: 16 };
 // The guest runs in slices of this many instructions until it presents a frame or this tick has
@@ -148,7 +149,14 @@ function tick(gen) {
 					log(`\nGuest exited with code ${kyty.hleArg(0) | 0}\n`);
 					running = false;
 					return;
-				default: throw new Error(`unknown HLE call ${kyty.hleIndex()}`);
+				default:
+					if (kyty.hleIndex() >= HLE.FIRST_IMPORT) {
+						reportImportCall(kyty.hleIndex() - HLE.FIRST_IMPORT);
+						running = false;
+						updateStats(true);
+						return;
+					}
+					throw new Error(`unknown HLE call ${kyty.hleIndex()}`);
 			}
 			kyty.hleReturn(result);
 			if (yieldFrame) break;
@@ -162,11 +170,57 @@ function tick(gen) {
 	requestAnimationFrame(() => tick(gen));
 }
 
-function updateStats() {
+// NID -> [library, module, KytyPS5 function], generated at build time from KytyPS5's src/libs.
+let nidTable = null;
+async function loadNidTable() {
+	if (nidTable) return nidTable;
+	try {
+		nidTable = await (await fetch('kyty_nids.json')).json();
+	} catch {
+		nidTable = {};
+	}
+	return nidTable;
+}
+
+function describeImport(i) {
+	const [nid, library, module] = kyty.importInfo(i);
+	const known = nidTable?.[nid];
+	return { nid, library, module, known, name: known ? known[2] : nid };
+}
+
+// Lists a program's imports per library, with how many of them KytyPS5 implements.
+function reportImports(count) {
+	if (count === 0) return;
+	const libs = new Map();
+	for (let i = 0; i < count; i++) {
+		const d = describeImport(i);
+		const e = libs.get(d.library) ?? { total: 0, known: 0 };
+		e.total++;
+		if (d.known) e.known++;
+		libs.set(d.library, e);
+	}
+	let known = 0;
+	for (const e of libs.values()) known += e.known;
+	log(`${count} imported functions from ${libs.size} libraries; KytyPS5 implements ${known} of them:\n`);
+	for (const [lib, e] of [...libs].sort((a, b) => b[1].total - a[1].total)) {
+		log(`  ${lib.padEnd(28)} ${String(e.known).padStart(4)} / ${e.total}\n`);
+	}
+}
+
+function reportImportCall(i) {
+	const d = describeImport(i);
+	const args = [0, 1, 2, 3].map((k) => '0x' + BigInt.asUintN(64, BigInt(kyty.hleArg(k))).toString(16));
+	log(`\nThe program called ${d.name} (${d.nid}) from ${d.library}, args ${args.join(', ')}.\n`);
+	log(d.known
+		? `KytyPS5 implements this function, but the web build can't run KytyPS5's system libraries yet, so it stops here.\n`
+		: `KytyPS5 doesn't implement this function either, so it stops here.\n`);
+}
+
+function updateStats(force = false) {
 	const now = performance.now();
-	if (now - lastStats.time < 500) return;
+	if (!force && now - lastStats.time < 500) return;
 	const insns = kyty.guestInstructions();
-	const dt = (now - lastStats.time) / 1000;
+	const dt = Math.max(now - lastStats.time, 1) / 1000;
 	const fps = (frames - lastStats.frames) / dt;
 	const mips = (insns - lastStats.insns) / dt / 1e6;
 	$('stats').textContent = `${fps.toFixed(1)} fps · ${mips.toFixed(1)} million x86 instructions/s · ` +
@@ -186,7 +240,12 @@ async function start(bytes, name, keepModule = false) {
 		$('stats').textContent = 'Not running.';
 		return;
 	}
-	log(`Loaded ${name}, entry ${result.entry}\n`);
+	log(`Loaded ${name}${result.self ? ' (SELF)' : ''} at ${result.base}, entry ${result.entry}\n`);
+	if (result.unsupportedRelocations) log(`${result.unsupportedRelocations} relocations of unsupported types were skipped\n`);
+	if (result.imports) {
+		await loadNidTable();
+		reportImports(result.imports);
+	}
 	frames = 0;
 	startTime = performance.now();
 	lastStats = { time: startTime, frames: 0, insns: 0 };

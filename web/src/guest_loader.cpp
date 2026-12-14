@@ -59,54 +59,195 @@ void Check(bool ok, const char* what) {
 	}
 }
 
+// One imported symbol, resolved to a trap stub.
+struct Import {
+	std::string nid;
+	std::string library;
+	std::string module;
+};
+
+std::vector<Import> g_imports;
+
+// Encodes a library/module id the way PS5 symbol names do (see EncodeId64 in runtimeLinker.cpp).
+std::string EncodeId(uint16_t id) {
+	static const char* kChars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-";
+	std::string out;
+	if (id < 0x40u) {
+		out += kChars[id];
+	} else if (id < 0x1000u) {
+		out += kChars[(id >> 6u) & 0x3fu];
+		out += kChars[id & 0x3fu];
+	} else {
+		out += kChars[(id >> 12u) & 0x3fu];
+		out += kChars[(id >> 6u) & 0x3fu];
+		out += kChars[id & 0x3fu];
+	}
+	return out;
+}
+
+struct Relocator {
+	Loader::Elf64&                     elf;
+	uint64_t                           base;
+	const char*                        strtab   = nullptr;
+	const Loader::Elf64_Sym*           symtab   = nullptr;
+	uint64_t                           symcount = 0;
+	std::vector<std::pair<std::string, std::string>> libs;    // id -> name
+	std::vector<std::pair<std::string, std::string>> modules; // id -> name
+	std::vector<std::string>           import_keys;           // full "nid#lib#module" names
+	uint32_t                           unsupported = 0;
+
+	template <class T>
+	T Data(Loader::Elf64_Sxword tag) {
+		const auto* d = elf.GetDynValue(tag);
+		return d == nullptr ? nullptr : elf.GetDynamicData<T>(d->d_un.d_ptr);
+	}
+	uint64_t Value(Loader::Elf64_Sxword tag) {
+		const auto* d = elf.GetDynValue(tag);
+		return d == nullptr ? 0 : d->d_un.d_val;
+	}
+	void Ids(Loader::Elf64_Sxword tag, std::vector<std::pair<std::string, std::string>>* out) {
+		for (const auto* d: elf.GetDynList(tag)) {
+			const uint64_t v = d->d_un.d_val;
+			out->emplace_back(EncodeId(static_cast<uint16_t>(v >> 48u)), strtab + (v & 0xffffffffu));
+		}
+	}
+	static std::string Lookup(const std::vector<std::pair<std::string, std::string>>& v,
+	                          const std::string& id) {
+		for (const auto& [k, name]: v) {
+			if (k == id) {
+				return name;
+			}
+		}
+		return id;
+	}
+
+	// Returns the stub address for an imported symbol name, adding it if new.
+	uint64_t ImportStub(const std::string& name) {
+		for (size_t i = 0; i < import_keys.size(); i++) {
+			if (import_keys[i] == name) {
+				return KYTY_WEB_STUB_BASE + (KYTY_WEB_HLE_COUNT + i) * KYTY_WEB_STUB_STRIDE;
+			}
+		}
+		import_keys.push_back(name);
+		Import imp;
+		const auto a = name.find('#');
+		const auto b = name.find('#', a == std::string::npos ? a : a + 1);
+		imp.nid      = name.substr(0, a);
+		if (a != std::string::npos && b != std::string::npos) {
+			imp.library = Lookup(libs, name.substr(a + 1, b - a - 1));
+			imp.module  = Lookup(modules, name.substr(b + 1));
+		}
+		g_imports.push_back(imp);
+		return KYTY_WEB_STUB_BASE + (KYTY_WEB_HLE_COUNT + import_keys.size() - 1) * KYTY_WEB_STUB_STRIDE;
+	}
+
+	void Apply(const Loader::Elf64_Rela* table, uint64_t bytes) {
+		for (uint64_t i = 0; table != nullptr && i < bytes / sizeof(Loader::Elf64_Rela); i++) {
+			const auto& r     = table[i];
+			const auto  type  = r.GetType();
+			const auto  where = base + r.r_offset;
+			uint64_t    value = 0;
+			if (type == Loader::R_X86_64_RELATIVE) {
+				value = base + static_cast<uint64_t>(r.r_addend);
+			} else if (type == Loader::R_X86_64_DTPMOD64) {
+				value = 1; // the main program's TLS module id
+			} else if (type == Loader::R_X86_64_64 || type == Loader::R_X86_64_GLOB_DAT ||
+			           type == Loader::R_X86_64_JUMP_SLOT) {
+				if (symtab == nullptr || r.GetSymbol() >= symcount) {
+					unsupported++;
+					continue;
+				}
+				const auto&   sym    = symtab[r.GetSymbol()];
+				const int64_t addend = type == Loader::R_X86_64_64 ? r.r_addend : 0;
+				if ((sym.st_info >> 4u) == 0 /* STB_LOCAL */ || sym.st_shndx != 0) {
+					value = base + sym.st_value + static_cast<uint64_t>(addend);
+				} else {
+					value = ImportStub(strtab + sym.st_name) + static_cast<uint64_t>(addend);
+				}
+			} else {
+				unsupported++;
+				continue;
+			}
+			Check(kyty_cpu_write(where, &value, sizeof(value)) == 0, "relocation target not mapped");
+		}
+	}
+};
+
 std::string LoadGuestImpl(const std::string& path) {
 	Check(kyty_cpu_init() == 0, "failed to create the guest CPU");
 
 	Loader::Elf64 elf;
 	elf.Open(path);
 	Check(elf.IsValid(), "not a loadable PS5-style ELF");
-	Check(!elf.IsSelf(), "SELF containers are not supported in the web build yet; use a plain ELF");
 
-	const auto  file = ReadFile(path);
 	const auto* ehdr = elf.GetEhdr();
 	const auto* phdr = elf.GetPhdr();
 
-	// Map and fill every PT_LOAD segment.
+	// PS5 executables are position independent and usually linked at 0; load them high so the
+	// low addresses stay free for the HLE stubs and import table. Fixed-address programs (like
+	// the bundled demos) load where they were linked.
+	uint64_t lowest = ~0ull;
+	for (int i = 0; i < ehdr->e_phnum; i++) {
+		if (phdr[i].p_type == kElfPtLoad && phdr[i].p_memsz != 0 && phdr[i].p_vaddr < lowest) {
+			lowest = phdr[i].p_vaddr;
+		}
+	}
+	const uint64_t base = lowest < 0x100000 ? 0x0000000800000000ull : 0;
+
+	// Map and fill every PT_LOAD segment. Elf64::LoadSegment reads plain ELF and (unencrypted)
+	// SELF files, so both work.
 	for (int i = 0; i < ehdr->e_phnum; i++) {
 		const auto& p = phdr[i];
 		if (p.p_type != kElfPtLoad || p.p_memsz == 0) {
 			continue;
 		}
-		const uint64_t start = AlignDown(p.p_vaddr);
-		const uint64_t end   = AlignUp(p.p_vaddr + p.p_memsz);
+		const uint64_t start = AlignDown(base + p.p_vaddr);
+		const uint64_t end   = AlignUp(base + p.p_vaddr + p.p_memsz);
 		int prot = KYTY_CPU_PROT_READ;
 		prot |= (p.p_flags & kElfFlagW) != 0 ? KYTY_CPU_PROT_WRITE : 0;
 		prot |= (p.p_flags & kElfFlagX) != 0 ? KYTY_CPU_PROT_EXEC : 0;
-		// Map writable first so the segment can be filled; Blink checks guest permissions only for
-		// guest accesses, and CopyToUser writes through the host view.
 		Check(kyty_cpu_map(start, end - start, prot) == 0, "failed to map a segment");
-		Check(p.p_offset + p.p_filesz <= file.size(), "segment extends past the end of the file");
 		if (p.p_filesz != 0) {
-			Check(kyty_cpu_write(p.p_vaddr, file.data() + p.p_offset, p.p_filesz) == 0,
+			std::vector<uint8_t> data(p.p_filesz);
+			elf.LoadSegment(reinterpret_cast<uint64_t>(data.data()), p.p_offset, p.p_filesz);
+			Check(kyty_cpu_write(base + p.p_vaddr, data.data(), data.size()) == 0,
 			      "failed to copy a segment");
 		}
 	}
 
+	// Relocations and imports (PS5 dynamic info lives in the SCE dynlib data).
+	g_imports.clear();
+	Relocator rel{elf, base};
+	rel.strtab = rel.Data<const char*>(Loader::DT_OS_STRTAB);
+	if (rel.strtab != nullptr) {
+		rel.symtab   = rel.Data<const Loader::Elf64_Sym*>(Loader::DT_OS_SYMTAB);
+		rel.symcount = rel.Value(Loader::DT_OS_SYMTABSZ) / sizeof(Loader::Elf64_Sym);
+		rel.Ids(Loader::DT_OS_IMPORT_LIB, &rel.libs);
+		rel.Ids(Loader::DT_OS_IMPORT_LIB_1, &rel.libs);
+		rel.Ids(Loader::DT_OS_NEEDED_MODULE, &rel.modules);
+		rel.Ids(Loader::DT_OS_NEEDED_MODULE_1, &rel.modules);
+		rel.Apply(rel.Data<const Loader::Elf64_Rela*>(Loader::DT_OS_RELA),
+		          rel.Value(Loader::DT_OS_RELASZ));
+		rel.Apply(rel.Data<const Loader::Elf64_Rela*>(Loader::DT_OS_JMPREL),
+		          rel.Value(Loader::DT_OS_PLTRELSZ));
+	}
+
 	// Trap stubs: each slot starts with `hlt`, which faults in user mode and is caught by the run
-	// loop (see guest_cpu.c).
-	const uint64_t stubs_size = AlignUp(uint64_t{KYTY_WEB_HLE_COUNT} * KYTY_WEB_STUB_STRIDE);
+	// loop (see guest_cpu.c). The first KYTY_WEB_HLE_COUNT slots are the web HLE calls, then one
+	// per import.
+	const uint32_t stub_count = KYTY_WEB_HLE_COUNT + static_cast<uint32_t>(g_imports.size());
+	const uint64_t stubs_size = AlignUp(uint64_t{stub_count} * KYTY_WEB_STUB_STRIDE);
 	Check(kyty_cpu_map(KYTY_WEB_STUB_BASE, stubs_size, KYTY_CPU_PROT_READ | KYTY_CPU_PROT_EXEC) == 0,
 	      "failed to map HLE stubs");
-	std::vector<uint8_t> stubs(stubs_size, 0xf4);
+	std::vector<uint8_t>  stubs(stubs_size, 0xf4);
 	std::vector<uint64_t> table(KYTY_WEB_HLE_COUNT);
 	for (uint32_t i = 0; i < KYTY_WEB_HLE_COUNT; i++) {
-		stubs[i * KYTY_WEB_STUB_STRIDE] = 0xf4;
 		table[i] = KYTY_WEB_STUB_BASE + uint64_t{i} * KYTY_WEB_STUB_STRIDE;
 	}
 	Check(kyty_cpu_write(KYTY_WEB_STUB_BASE, stubs.data(), stubs.size()) == 0, "stub write");
-	kyty_cpu_set_stubs(KYTY_WEB_STUB_BASE, KYTY_WEB_STUB_STRIDE, KYTY_WEB_HLE_COUNT);
+	kyty_cpu_set_stubs(KYTY_WEB_STUB_BASE, KYTY_WEB_STUB_STRIDE, stub_count);
 
-	// Import table.
+	// Import table for the bundled test programs.
 	Check(kyty_cpu_map(KYTY_WEB_IMPORT_TABLE_ADDR, kPageSize, KYTY_CPU_PROT_READ) == 0,
 	      "failed to map the import table");
 	Check(kyty_cpu_write(KYTY_WEB_IMPORT_TABLE_ADDR, table.data(), table.size() * 8) == 0,
@@ -123,10 +264,13 @@ std::string LoadGuestImpl(const std::string& path) {
 	Check(kyty_cpu_write(sp, &ret_addr, sizeof(ret_addr)) == 0, "stack write");
 
 	kyty_cpu_set_sp(sp);
-	kyty_cpu_set_ip(elf.GetEntry());
+	kyty_cpu_set_ip(base + elf.GetEntry());
 	g_total_instructions = 0;
 
-	return std::string("{\"ok\":true,\"entry\":\"") + Hex(elf.GetEntry()) + "\"}";
+	return std::string("{\"ok\":true,\"entry\":\"") + Hex(base + elf.GetEntry()) +
+	       "\",\"base\":\"" + Hex(base) + "\",\"self\":" + (elf.IsSelf() ? "true" : "false") +
+	       ",\"imports\":" + std::to_string(g_imports.size()) +
+	       ",\"unsupportedRelocations\":" + std::to_string(rel.unsupported) + "}";
 }
 
 std::string JsonEscape(const std::string& s) {
@@ -185,6 +329,21 @@ std::string FaultInfo() {
 
 // Copies guest memory into a scratch buffer and returns a view of it. The view is only valid
 // until the next call.
+// Import `i` (HLE index - KYTY_WEB_HLE_COUNT) as [nid, library, module].
+emscripten::val ImportInfo(int i) {
+	auto arr = emscripten::val::array();
+	if (i >= 0 && static_cast<size_t>(i) < g_imports.size()) {
+		arr.call<void>("push", g_imports[i].nid);
+		arr.call<void>("push", g_imports[i].library);
+		arr.call<void>("push", g_imports[i].module);
+	}
+	return arr;
+}
+
+int ImportCount() {
+	return static_cast<int>(g_imports.size());
+}
+
 emscripten::val ReadGuest(double addr, double size) {
 	const auto n = static_cast<uint64_t>(size);
 	g_scratch.resize(n);
@@ -225,6 +384,8 @@ emscripten::val GuestState() {
 
 EMSCRIPTEN_BINDINGS(kyty_web_guest) {
 	emscripten::function("setJit", &SetJit);
+	emscripten::function("importInfo", &ImportInfo);
+	emscripten::function("importCount", &ImportCount);
 	emscripten::function("setJitMaxBlock", &kyty_jit_set_max_block);
 	emscripten::function("jitBlocks", &JitBlocks);
 	emscripten::function("guestState", &GuestState);
