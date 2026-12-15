@@ -799,6 +799,20 @@ primitive (NGG) vertex shader test" (`guest/make_ngg_test.py`) draws auto-indexe
 (from mid-dword) and instanced primitives, and an ordinary vertex shader into the same flat pixel
 shader; the browser test checks every cell, also with each workgroup in a dispatch of its own.
 
+WebGPU draws points, lines, line strips, triangles and triangle strips with 16 or 32-bit indices.
+Rectangle lists, which games use for full-screen passes and clears, KytyPS5 expands with
+tessellation stages it generates (`rectListShader.cpp`); WebGPU has no tessellation, so
+`rectListVertexShader` wraps the vertex shader in one that draws two triangles per rectangle and,
+for each of their six vertices, runs it for the rectangle's three vertices and works out its
+corner the way KytyPS5's stages do (the right-angle vertex, the two after it, and a fourth that is
+those two minus it, for the position and every smooth input; flat inputs take the first vertex).
+Indexed rectangle lists read their indices from a storage buffer, they are drawn without culling,
+and those whose pixel shader reads parameters the vertex shader never exports are skipped, as in
+KytyPS5. Triangle fans and polygons (which KytyPS5 draws as Vulkan fans), quads (a fan of four
+each) and line loops become lists of indices (`expandPrimitives`), and 8-bit indices are widened to
+16 bits. The "GPU rectangle lists, fans, quads and 8-bit indices test" (`guest/make_prim_test.py`)
+draws each with smoothly shaded corners, and the browser test checks their colours.
+
 Not done yet: colour targets of different sizes, separate back-face stencil masks, dual-source
 blending, colour targets with unusual channel orders, shaders that write integer targets,
 depth buffer arrays, and copying render targets back to guest memory for games that read them

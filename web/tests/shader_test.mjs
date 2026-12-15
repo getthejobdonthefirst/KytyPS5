@@ -2,7 +2,8 @@
 // WGSL (naga). Run from the build directory: node ../../web/tests/shader_test.mjs
 import createModule from '../../_Build/web/kyty_web.js';
 import { loadSpirvToWgsl } from '../src/spirv_to_wgsl.mjs';
-import { TestShaders, fragmentInputs, vertexInterface, needsLinking, linkVertexShader, meshVertexShader, interfaceKey } from '../src/gpu_web.mjs';
+import { TestShaders, fragmentInputs, vertexInterface, needsLinking, linkVertexShader, meshVertexShader, interfaceKey,
+	rectListVertexShader, expandPrimitives, RECT_INDICES_SLOT } from '../src/gpu_web.mjs';
 import fs from 'fs';
 import { execFileSync } from 'child_process';
 
@@ -115,4 +116,35 @@ console.log('resource shaders OK');
 		linked.includes('@location(0) @interpolate(flat) l0: vec4<f32>'), `linked vertex shader: ${linked}`);
 	check(!needsLinking(vertexInterface(linked), inputs), 'the linked shader matches');
 	console.log(`primitive shaders OK: ${ngg.length} RDNA dwords -> compute shader (${m.recordDwords}-dword records), its draw shader, and a linked vertex shader`);
+}
+
+// Primitive types WebGPU lacks: rectangle lists drawn by a vertex shader that runs the game's three
+// times per vertex (make_prim_test.py's shader, read smooth), and fans, polygons, quads and line
+// loops as lists of indices. tests/browser_draw_test.mjs draws them.
+{
+	const guest = new URL('../guest/', import.meta.url).pathname;
+	const [vertex, pixel] = JSON.parse(execFileSync('python3', ['-c',
+		`import sys, json; sys.path.insert(0, ${JSON.stringify(guest)}); import make_prim_test as m; print(json.dumps([m.VERTEX, m.PIXEL]))`]));
+	const v = kyty.compileShader(new Uint32Array(vertex), 1, false, { userData: [0, 0, 0, 0, 0] });
+	check(v.ok, `rectangle vertex shader: recompiler: ${v.error}`);
+	const vs = toWgsl(v.spirv, 0, '', { singleLaneWaves: true });
+	const p = toWgsl(kyty.compileShader(new Uint32Array(pixel), 2, false, { pixel: { inputNum: 1, settings: [0], inputAddr: 2 } }).spirv, 500);
+	const inputs = fragmentInputs(p.wgsl);
+	check(interfaceKey(inputs) === '0:vec4<f32>', `smooth pixel input: ${interfaceKey(inputs)}`);
+	const iface = vertexInterface(vs.wgsl);
+	for (const indexed of [false, true]) {
+		const rect = rectListVertexShader(vs.wgsl, iface, inputs, { indexed });
+		const index = indexed ? 'kyty_rect_indices[k_rect * 3u + 2u]' : 'k_rect * 3u + 2u';
+		check(rect.match(/@vertex/g).length === 1 && rect.includes('fn kyty_vertex_main(param: u32, param_1: u32)') &&
+			rect.includes(`let k_i2 = ${index};`) && rect.includes('let k_o2 = kyty_vertex_main(k_i2, k_instance);') &&
+			rect.includes('k_w.x * k_p0 + k_w.y * k_p1 + k_w.z * k_p2, k_fourth)') && /k_out\.l0 = select\(.*k_o0\./.test(rect) &&
+			rect.includes(`@binding(${RECT_INDICES_SLOT})`) === indexed, `rectangle list vertex shader (indexed ${indexed}): ${rect}`);
+	}
+	const flat = rectListVertexShader(vs.wgsl, iface, [{ ...inputs[0], interpolate: '@interpolate(flat)' }]);
+	check(/k_out\.l0 = k_o0\.\w+;/.test(flat), `a flat input takes the first vertex: ${flat}`);
+	const list = (t, i) => { const e = expandPrimitives(t, i); return e && `${e.topology}:${[...e.indices]}`; };
+	check(list(5, [7, 8, 9, 10]) === 'triangle-list:8,9,7,9,10,7' && list(21, [0, 1, 2]) === 'triangle-list:1,2,0' &&
+		list(19, [0, 1, 2, 3, 4, 5, 6]) === 'triangle-list:1,2,0,2,3,0' && list(18, [4, 5, 6]) === 'line-strip:4,5,6,4' &&
+		list(5, [1, 2]) === 'triangle-list:' && list(9, [0, 1, 2]) === null, 'fans, polygons, quads and line loops as index lists');
+	console.log('rectangle lists, fans, polygons, quads and line loops OK');
 }

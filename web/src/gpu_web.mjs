@@ -831,9 +831,20 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 			}
 			if (primitiveShader) throw new Error('indirect primitive shader draws with arguments on the GPU not supported yet');
 		}
-		let topology = primitiveShader ? null : { 4: 'triangle-list', 6: 'triangle-strip', 1: 'point-list', 2: 'line-list', 3: 'line-strip' }[d.primType];
-		if (!primitiveShader && !topology) throw new Error(`primitive type ${d.primType} not supported yet`);
-		const cull = ((d.modeCntl & 1) ? 1 : 0) | ((d.modeCntl & 2) ? 2 : 0);
+		// Rectangle lists run the vertex shader three times per vertex (rectVertexModule); triangle
+		// fans, polygons, quads and line loops become lists of indices (expandPrimitives).
+		const rect = !primitiveShader && isRectList(d.primType);
+		let expanded = null;
+		if (!primitiveShader && !rect && !TOPOLOGIES[d.primType]) {
+			if (d.indirectArgs) throw new Error(`indirect draws of primitive type ${d.primType} with arguments on the GPU not supported yet`);
+			expanded = expandPrimitives(d.primType, d.indexAddr ? this.guestIndices(d) : Uint32Array.from({ length: d.vertexCount }, (_, i) => i));
+			if (!expanded) throw new Error(`primitive type ${d.primType} not supported yet`);
+			this.stats.expandedDraws = (this.stats.expandedDraws || 0) + 1;
+		}
+		if (rect && d.indirectArgs) throw new Error('indirect rectangle list draws with arguments on the GPU not supported yet');
+		let topology = primitiveShader ? null : rect ? 'triangle-list' : expanded ? expanded.topology : TOPOLOGIES[d.primType];
+		// Rectangles are drawn without culling, as KytyPS5 draws them.
+		const cull = rect ? 0 : ((d.modeCntl & 1) ? 1 : 0) | ((d.modeCntl & 2) ? 2 : 0);
 		if (cull === 3) return; // both faces culled: nothing to draw
 
 		// Colour targets: export e goes to the e-th target CB_SHADER_MASK enables
@@ -861,6 +872,13 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 			pixel: { inputNum: d.psInControl & 0x3f, settings: d.psInputCntl, inputAddr: d.psInputAddr,
 				shaderMask: d.shaderMask >>> 0, colFormat: d.colFormat >>> 0, uintMask, sintMask } });
 		ps.outputs ??= fragmentOutputLocations(ps.wgsl);
+		// KytyPS5 skips rectangle lists whose vertex shader exports no parameters for a pixel shader
+		// that reads some (RenderExecutor's DrawIndexAuto).
+		if (rect && (ps.inputs ?? fragmentInputs(ps.wgsl)).length &&
+			!(vs.vertexInterface ?? vertexInterface(vs.wgsl))?.outputs.some((o) => o.location >= 0)) {
+			this.stats.rectListsSkipped = (this.stats.rectListsSkipped || 0) + 1;
+			return;
+		}
 		// format: what the draw renders as (an sRGB view of a UNorm texture for sRGB targets).
 		const colors = slots.filter((c) => ps.outputs.has(c.slot))
 			.map((c) => ({ ...c, format: colorTargetFormat(c.info, this.device.features), target: this.colorTarget(c) }));
@@ -881,7 +899,9 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 		const sw = Math.min(Math.max(r, 0), width) - sx, sh = Math.min(Math.max(b, 0), height) - sy;
 		if (sw <= 0 || sh <= 0) return; // scissored away
 
-		const strip = topology.endsWith('strip') && d.indexAddr && !primitiveShader ? { stripIndexFormat: d.indexType ? 'uint32' : 'uint16' } : {};
+		// VGT_INDEX_TYPE 0: 16-bit, 1: 32-bit, 2: 8-bit (widened to 16 bits: WebGPU has no 8-bit indices).
+		const indexFormat = expanded || (d.indexType & 3) === 1 ? 'uint32' : 'uint16';
+		const strip = topology.endsWith('strip') && (d.indexAddr || expanded) && !primitiveShader ? { stripIndexFormat: indexFormat } : {};
 		const primitive = { topology, ...strip, frontFace: (d.modeCntl & 4) ? 'cw' : 'ccw',
 			cullMode: cull === 1 ? 'front' : cull === 2 ? 'back' : 'none' };
 		const fragmentTargets = [];
@@ -903,11 +923,13 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 		};
 		// PA_SU_SC_MODE_CNTL.PROVOKING_VTX_LAST: which vertex flat inputs take (WebGPU's is the first).
 		const provokingLast = primitiveShader && !!d.ngg.provokingLast;
-		const pipeKey = [vs.id, ps.id, primitiveShader ? `mesh${provokingLast ? 1 : 0}` : '', topology, strip.stripIndexFormat || '',
+		const pipeKey = [vs.id, ps.id, primitiveShader ? `mesh${provokingLast ? 1 : 0}` : rect ? `rect${d.indexAddr ? 1 : 0}` : '',
+			topology, strip.stripIndexFormat || '',
 			primitive.frontFace, primitive.cullMode, JSON.stringify(fragmentTargets), JSON.stringify(depthStencil)].join('|');
 		let pipeline = this.pipelines.get(pipeKey);
 		if (!pipeline) {
-			const vertexModule = primitiveShader ? this.meshVertexModule(vs, ps, provokingLast) : this.linkedVertexModule(vs, ps);
+			const vertexModule = primitiveShader ? this.meshVertexModule(vs, ps, provokingLast)
+				: rect ? this.rectVertexModule(vs, ps, !!d.indexAddr) : this.linkedVertexModule(vs, ps);
 			pipeline = this.device.createRenderPipeline({
 				layout: 'auto',
 				vertex: { module: vertexModule, entryPoint: 'main' },
@@ -920,6 +942,8 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 		this.prepareStorage([vs, ps]);
 		const work = primitiveShader ? this.meshWork(d, vs) : null;
 		const entries = primitiveShader ? this.bindingEntries(ps) : [...this.bindingEntries(vs), ...this.bindingEntries(ps)];
+		if (rect && d.indexAddr)
+			entries.push({ binding: RECT_INDICES_SLOT, resource: { buffer: this.upload(new Uint8Array(Uint32Array.from(this.guestIndices(d)).buffer)) } });
 		const indirect = d.indirectArgs && !primitiveShader ? this.prepareIndirect(encoder, d, vs, ps, entries) : null;
 		if ((indirect && !indirect.count) || (primitiveShader && !work)) {
 			this.finishStorage();
@@ -983,19 +1007,33 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 		} else {
 			const pass = begin(true);
 			if (entries.length) pass.setBindGroup(0, this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries }));
-			if (d.indexAddr) {
-				const format = d.indexType ? 'uint32' : 'uint16';
-				const bytes = d.vertexCount * (d.indexType ? 4 : 2);
+			const indexBuffer = (data) => {
+				const buffer = this.device.createBuffer({ size: Math.max(4, (data.byteLength + 3) & ~3), usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST, mappedAtCreation: true });
+				new Uint8Array(buffer.getMappedRange()).set(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+				buffer.unmap();
+				return buffer;
+			};
+			if (rect) {
+				// Six vertices (two triangles) per rectangle of three.
+				pass.draw(Math.floor(d.vertexCount / 3) * 6, d.instanceCount);
+				this.stats.rectListDraws = (this.stats.rectListDraws || 0) + 1;
+			} else if (expanded) {
+				if (expanded.indices.length) {
+					pass.setIndexBuffer(indexBuffer(expanded.indices), 'uint32');
+					pass.drawIndexed(expanded.indices.length, d.instanceCount);
+				}
+			} else if (d.indexAddr) {
+				const bytes = d.vertexCount * ((d.indexType & 3) === 1 ? 4 : 2);
 				// Indices a shader of this batch wrote are read where they are, on the GPU.
-				const onGpu = bytes && this.residentRange(d.indexAddr, bytes);
+				const onGpu = bytes && (d.indexType & 3) !== 2 && this.residentRange(d.indexAddr, bytes);
 				if (onGpu && onGpu.size >= bytes) {
-					pass.setIndexBuffer(onGpu.buffer, format, onGpu.offset, bytes);
+					pass.setIndexBuffer(onGpu.buffer, indexFormat, onGpu.offset, bytes);
+				} else if ((d.indexType & 3) === 2) {
+					// 8-bit indices as 16-bit ones; 0xff restarts a strip as 0xffff does.
+					const restart = !!strip.stripIndexFormat;
+					pass.setIndexBuffer(indexBuffer(Uint16Array.from(this.guestIndices(d), (v) => (restart && v === 0xff ? 0xffff : v))), 'uint16');
 				} else {
-					const data = this.kyty.readShaderMemory(d.indexAddr, bytes);
-					const buffer = this.device.createBuffer({ size: Math.max(4, (bytes + 3) & ~3), usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST, mappedAtCreation: true });
-					new Uint8Array(buffer.getMappedRange()).set(data);
-					buffer.unmap();
-					pass.setIndexBuffer(buffer, format);
+					pass.setIndexBuffer(indexBuffer(this.kyty.readShaderMemory(d.indexAddr, bytes)), indexFormat);
 				}
 				if (indirect) indirect.issue(pass, pipeline.getBindGroupLayout(0));
 				else pass.drawIndexed(d.vertexCount, d.instanceCount);
@@ -1106,6 +1144,29 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 		if (!module) {
 			const code = meshVertexShader(vs.mesh, inputs, { provokingLast, clipDistances: this.clipDistances });
 			module = this.device.createShaderModule({ code });
+			this.vertexModules.set(key, module);
+		}
+		return module;
+	}
+
+	// A draw's indices from guest memory (VGT_INDEX_TYPE 0: 16-bit, 1: 32-bit, 2: 8-bit).
+	guestIndices(d) {
+		const size = [2, 4, 1, 2][d.indexType & 3], bytes = d.vertexCount * size;
+		if (bytes && this.residentRange(d.indexAddr, bytes))
+			throw new Error(`indices a shader wrote, for primitive type ${d.primType} or 8-bit, not supported yet`);
+		const data = this.kyty.readShaderMemory(d.indexAddr, bytes).slice();
+		return size === 4 ? new Uint32Array(data.buffer, 0, d.vertexCount) : size === 2 ? new Uint16Array(data.buffer, 0, d.vertexCount) : data;
+	}
+
+	// The vertex shader that draws `vs` as a rectangle list for `ps` (rectListVertexShader).
+	rectVertexModule(vs, ps, indexed) {
+		const inputs = ps.inputs ?? fragmentInputs(ps.wgsl);
+		const iface = vs.vertexInterface ?? vertexInterface(vs.wgsl);
+		if (!iface) throw new Error('a rectangle list vertex shader whose outputs the page can\'t read');
+		const key = `rect|${vs.id}|${interfaceKey(inputs)}|${indexed ? 1 : 0}`;
+		let module = this.vertexModules.get(key);
+		if (!module) {
+			module = this.device.createShaderModule({ code: rectListVertexShader(vs.wgsl, iface, inputs, { indexed }) });
 			this.vertexModules.set(key, module);
 		}
 		return module;
@@ -1532,6 +1593,111 @@ ${fields.map((f) => `\t${f},`).join('\n')}
 fn main(${iface.params.map((p) => [...p.attrs, `${p.name}: ${p.type}`].join(' ')).join(', ')}) -> KytyLinkedOutput {
 	let o = kyty_vertex_main(${iface.params.map((p) => p.name).join(', ')});
 	return KytyLinkedOutput(${values.join(', ')});
+}
+`;
+}
+
+// VGT_PRIMITIVE_TYPE values WebGPU draws as they are.
+const TOPOLOGIES = { 1: 'point-list', 2: 'line-list', 3: 'line-strip', 4: 'triangle-list', 6: 'triangle-strip' };
+
+// Rectangle lists: RECTLIST (7) and its older number (17).
+export const isRectList = (primType) => primType === 7 || primType === 17;
+
+// Primitive types WebGPU lacks as lists of indices, from the draw's indices (or 0 .. n - 1):
+// triangle fans and polygons as Vulkan draws fans (triangle i is vertices i + 1, i + 2 and 0, so
+// the provoking vertex comes first and the winding stays), quads as a fan of four each (as
+// KytyPS5 draws them), line loops as a strip back to the first vertex. Null for other types.
+export function expandPrimitives(primType, indices) {
+	const n = indices.length, out = [];
+	if (primType === 5 || primType === 21) {
+		for (let i = 1; i + 1 < n; i++) out.push(indices[i], indices[i + 1], indices[0]);
+	} else if (primType === 19) {
+		for (let q = 0; q + 3 < n; q += 4) out.push(indices[q + 1], indices[q + 2], indices[q], indices[q + 2], indices[q + 3], indices[q]);
+	} else if (primType === 18) {
+		if (n >= 2) out.push(...indices, indices[0]);
+		return { topology: 'line-strip', indices: Uint32Array.from(out) };
+	} else {
+		return null;
+	}
+	return { topology: 'triangle-list', indices: Uint32Array.from(out) };
+}
+
+// The binding of a rectangle list's indices: between the vertex shader's bindings (from 0) and
+// the pixel shader's (from 500).
+export const RECT_INDICES_SLOT = 499;
+
+// A vertex shader that draws a rectangle list as two triangles per rectangle. KytyPS5 expands
+// rectangles with generated tessellation stages (rectListShader.cpp), which WebGPU lacks: here
+// each of a rectangle's six vertices runs the game's vertex shader for the rectangle's three
+// vertices and takes one corner of the quad they span. As in KytyPS5, the first corner is the
+// vertex whose neighbours share its x and its y (the right angle), the next two follow it, and
+// the fourth is those two minus it, for the position and every smooth input; flat inputs take
+// the first vertex's value. Vertices 6r .. 6r + 5 draw rectangle r; with `indexed`, rectangle
+// vertex v's index is kyty_rect_indices[v].
+export function rectListVertexShader(wgsl, iface, inputs, { indexed = false } = {}) {
+	const builtin = (o, name) => o.builtin === `@builtin(${name})`;
+	const position = iface.outputs.find((o) => builtin(o, 'position'));
+	if (!position) throw new Error('a rectangle list vertex shader without a position');
+	const clip = iface.outputs.find((o) => builtin(o, 'clip_distances'));
+	const value = (k, o) => (iface.struct ? `k_o${k}.${o.name}` : `k_o${k}`);
+	const args = (k) => iface.params.map((p) => {
+		if (builtin(p, 'vertex_index')) return `k_i${k}`;
+		if (builtin(p, 'instance_index')) return 'k_instance';
+		throw new Error(`a rectangle list vertex shader with input ${p.attrs.join(' ')} not supported yet`);
+	}).join(', ');
+	// A value at this vertex's corner, from the three vertices' values (of a float type).
+	const corner = (e) => `select(select(select(${e[2]}, ${e[1]}, k_source == 1u), ${e[0]}, k_source == 0u), ` +
+		`k_w.x * ${e[0]} + k_w.y * ${e[1]} + k_w.z * ${e[2]}, k_fourth)`;
+	const three = (f) => [0, 1, 2].map(f);
+	const fields = ['@builtin(position) position: vec4<f32>'];
+	const body = [`k_out.position = ${corner(three((k) => `k_p${k}`))};`];
+	if (clip) {
+		fields.push(`@builtin(clip_distances) clip: ${clip.type}`);
+		const n = Number(/,(\d+)u?>$/.exec(clip.type)?.[1] ?? 0);
+		for (let c = 0; c < n; c++) body.push(`k_out.clip[${c}] = ${corner(three((k) => `${value(k, clip)}[${c}]`))};`);
+	}
+	for (const input of inputs) {
+		fields.push(`@location(${input.location}) ${input.interpolate} l${input.location}: ${input.type}`);
+		const from = iface.outputs.find((o) => o.location === input.location);
+		if (!from) continue; // zero
+		const at = (k) => convertValue(value(k, from), from.type, input.type);
+		body.push(`k_out.l${input.location} = ${input.interpolate.includes('flat') ? at(0) : corner(three(at))};`);
+	}
+	const index = (k) => (indexed ? `kyty_rect_indices[k_rect * 3u + ${k}u]` : `k_rect * 3u + ${k}u`);
+	const inner = `fn kyty_vertex_main(${iface.params.map((p) => `${p.name}: ${p.type}`).join(', ')}) -> ${iface.returnType} `;
+	return `${wgsl.slice(0, iface.start)}${inner}${wgsl.slice(iface.bodyStart)}
+${indexed ? `@group(0) @binding(${RECT_INDICES_SLOT}) var<storage, read> kyty_rect_indices: array<u32>;\n` : ''}
+struct KytyRectOutput {
+${fields.map((f) => `\t${f},`).join('\n')}
+}
+
+@vertex
+fn main(@builtin(vertex_index) k_index: u32, @builtin(instance_index) k_instance: u32) -> KytyRectOutput {
+	var k_corners = array<u32, 6>(0u, 1u, 3u, 0u, 3u, 2u);
+	let k_rect = k_index / 6u;
+	let k_corner = k_corners[k_index % 6u];
+${three((k) => `\tlet k_i${k} = ${index(k)};`).join('\n')}
+${three((k) => `\tlet k_o${k} = kyty_vertex_main(${args(k)});`).join('\n')}
+${three((k) => `\tlet k_p${k} = ${value(k, position)};`).join('\n')}
+	let k_e0 = k_p0.xy == k_p1.xy;
+	let k_e1 = k_p1.xy == k_p2.xy;
+	let k_e2 = k_p2.xy == k_p0.xy;
+	let k_r0 = (k_e0.x && k_e2.y) || (k_e0.y && k_e2.x);
+	let k_r1 = (k_e1.x && k_e0.y) || (k_e1.y && k_e0.x);
+	let k_r2 = (k_e2.x && k_e1.y) || (k_e2.y && k_e1.x);
+	let k_w = vec3<f32>(select(1.0, -1.0, k_r0), select(1.0, -1.0, k_r1), select(1.0, -1.0, k_r2));
+	var k_first = 0u;
+	if (k_r2) {
+		k_first = 2u;
+	}
+	if (k_r1) {
+		k_first = 1u;
+	}
+	let k_fourth = k_corner == 3u;
+	let k_source = (k_first + k_corner) % 3u;
+	var k_out: KytyRectOutput;
+${body.map((l) => `\t${l}`).join('\n')}
+	return k_out;
 }
 `;
 }

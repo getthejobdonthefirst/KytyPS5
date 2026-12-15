@@ -5,7 +5,8 @@
 // buffer read as a texture, compressed (BC) textures kept as blocks and decoded on the CPU,
 // compute shaders that write textures (storage images), indirect draws
 // and dispatches, shaders that use whole-wave operations (with and without subgroups), primitive
-// (NGG) vertex shaders run as compute work, the sound test program, and a program that calls a
+// (NGG) vertex shaders run as compute work, the primitive types WebGPU lacks (rectangle lists,
+// fans, quads, polygons, 8-bit indices), the sound test program, and a program that calls a
 // function the browser build doesn't have, with and without skipping it.
 //
 // Usage (after building _Build/web): node web/tests/browser_draw_test.mjs
@@ -462,6 +463,43 @@ try {
 	assert.strictEqual(split.stats.meshDispatches, 5, 'A in two dispatches, B in one, C in one per instance');
 	console.log('OK: primitive (NGG) vertex shaders as compute work and a draw (auto-indexed, 16-bit indices from mid-dword, instanced), ' +
 		'whole and split into a dispatch per workgroup, and an ordinary vertex shader linked to a flat pixel input');
+
+	// Primitive types WebGPU lacks (make_prim_test.py): rectangle lists (the vertex shader runs
+	// three times per vertex), a triangle fan, quads, a polygon, and 8-bit indices. Each quad's
+	// colour is (u, v) of its corners, interpolated, so a quad drawn from the wrong corners shows.
+	await page.evaluate(() => { document.getElementById('log').textContent = ''; });
+	await page.selectOption('#program', 'prim_test.elf');
+	await page.waitForFunction(() => /Loaded prim_test[\s\S]*(exited|Error|crashed)/.test(document.getElementById('log').textContent), null, { timeout: 30000 });
+	await page.waitForTimeout(300);
+	const prim = await page.evaluate(async () => {
+		const g = window.kytyGpu, t = g.targets.get(0x800000000 + 0x3000);
+		return { errors: [...g.drawErrors], stats: g.stats, log: document.getElementById('log').textContent,
+			target: t ? { format: t.format, width: t.width, height: t.height, data: [...(await g.readTarget(t)).data] } : null };
+	});
+	{
+		assert.deepStrictEqual(prim.errors, [], 'no draw was skipped');
+		assert.match(prim.log, /exited with code 77\b/, prim.log);
+		assert.deepStrictEqual([prim.stats.rectListDraws, prim.stats.expandedDraws, prim.stats.drawn], [2, 3, 6]);
+		const drawn = new Set([0, 3, 4, 5, 6, 7, 8, 10, 12, 14]);
+		const px = (x, y) => prim.target.data.slice((y * 128 + x) * 4, (y * 128 + x) * 4 + 4);
+		for (let cell = 0; cell < 16; cell++) {
+			const cx = 16 + 32 * (cell & 3), cy = 112 - 32 * (cell >> 2);
+			let covered = 0;
+			for (let y = cy - 16; y < cy + 16; y++) for (let x = cx - 16; x < cx + 16; x++) if (px(x, y)[3] && px(x, y).slice(0, 3).some((c) => c)) covered++;
+			if (!drawn.has(cell)) {
+				assert.strictEqual(covered, 0, `cell ${cell} stays empty`);
+				continue;
+			}
+			// The quad spans 25.6 pixels each way (0.4 of clip space) around the cell's centre.
+			assert.ok(covered > 600 && covered < 720, `cell ${cell}: ${covered} pixels`);
+			for (const [x, y] of [[cx - 7, cy + 6], [cx + 6, cy - 7], [cx - 9, cy - 9], [cx + 9, cy + 9]]) {
+				const u = (x + 0.5 - (cx - 12.8)) / 25.6, v = (cy + 12.8 - (y + 0.5)) / 25.6;
+				const seen = px(x, y), want = [u * 255, v * 255, 0, 255];
+				assert.ok(seen.every((c, i) => Math.abs(c - want[i]) <= 4), `cell ${cell} at (${x}, ${y}): ${seen} for ${want.map(Math.round)}`);
+			}
+		}
+	}
+	console.log('OK: rectangle lists (auto-indexed and indexed, instanced, any right-angle corner), a triangle fan, quads, a polygon and 8-bit indices');
 
 	// Sound: the one-second tone the program outputs through sceAudioOut (188 outputs of 256
 	// frames) is scheduled on the page's AudioContext, and an analyser behind the volume control
