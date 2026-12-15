@@ -43,3 +43,35 @@ for (const [name, code, userData] of [
 	console.log(`${name}: 1 buffer [${r.bufferDescriptors[0].map((x) => x.toString(16)).join(' ')}], SRT words [${r.srtWords}] -> ${w.wgsl.length} bytes WGSL`);
 }
 console.log('resource shaders OK');
+
+// Whole-wave operations: a compute shader that counts EXEC (a ballot) and reads the first lane
+// (a ballot and a shuffle), and a pixel shader that reads its quad neighbour with a DPP move (a
+// shuffle whose source lane is checked with OpGroupNonUniformBallotBitExtract, which naga can't
+// read). On subgroups the WGSL enables them; with one lane per wave none are left.
+{
+	const sop1 = (op, sdst, ssrc0) => ((0x17d << 23) | (sdst << 16) | (op << 8) | ssrc0) >>> 0;
+	const vop1 = (op, d, s) => (0x7e000000 | (d << 17) | (op << 9) | s) >>> 0;
+	const vop2 = (op, d, s0, v1) => ((op << 25) | (d << 17) | (v1 << 9) | s0) >>> 0;
+	const store = (vdata, vaddr) => [((0x38 << 26) | (0x1c << 18) | (1 << 12)) >>> 0, (vaddr | (vdata << 8) | (0x80 << 24)) >>> 0];
+	const exp = (t, a, b, c, d) => [((0x3e << 26) | (t << 4) | 0xf | (1 << 11)) >>> 0, (a | (b << 8) | (c << 16) | (d << 24)) >>> 0];
+	const END = 0xbf810000;
+	const raw = [cbBase >>> 0, Math.floor(cbBase / 2 ** 32) & 0xffff, 0x100, 0x30027fac];
+	const compute = new Uint32Array([vop2(0x1a, 1, 0x82, 0), sop1(0x10, 12, 126), vop1(1, 2, 12), ...store(2, 1),
+		vop1(2, 13, 256), vop1(1, 3, 13), ...store(3, 1), END]);
+	const pixel = new Uint32Array([vop1(1, 3, 0xfa), (2 | (0xb1 << 8) | (0xf << 24) | (0xf << 28)) >>> 0,
+		vop2(4, 3, 256 + 3, 2), ...exp(0, 3, 3, 3, 3), END]);
+	for (const [name, r] of [
+		['compute', kyty.compileShader(compute, 3, false, { userData: raw, compute: { threads: [64, 1, 1], rsrc2: 4 << 1, waveSize: 64 } })],
+		['pixel', kyty.compileShader(pixel, 2, false, { pixel: { inputNum: 1, settings: [0], inputAddr: 0x102, shaderMask: 0xf, colFormat: 9 } })],
+	]) {
+		check(r.ok, `${name} wave shader: recompiler: ${r.error}`);
+		const sub = toWgsl(r.spirv, 0, '', { singleLaneWaves: false });
+		check(sub.ok, `${name} wave shader on subgroups: naga: ${sub.error}`);
+		check(sub.wgsl.includes('enable subgroups;') && /subgroup(Ballot\(|Shuffle)/.test(sub.wgsl) && !sub.wgsl.includes('subgroupBallot()'),
+			`${name} wave shader on subgroups: ${sub.wgsl}`);
+		const one = toWgsl(r.spirv, 0, '', { singleLaneWaves: true });
+		check(one.ok, `${name} wave shader, one lane: naga: ${one.error}`);
+		check(!/subgroup|Barrier/.test(one.wgsl), `${name} wave shader, one lane: ${one.wgsl}`);
+	}
+	console.log('wave shaders OK: on subgroups, and one lane per wave');
+}

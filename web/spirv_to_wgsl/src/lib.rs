@@ -6,7 +6,7 @@
 //!
 //!   ptr = alloc(len); write SPIR-V bytes at ptr; ok = translate_at(ptr, len, binding_base)
 //!   (or translate_with(ptr, len, binding_base, formats_ptr, formats_len) with storage image
-//!   formats as text "binding element format;...")
+//!   formats as text "binding element format;...", or translate_opts(..., flags) with flags too)
 //!   result_ptr(), result_len() -> UTF-8 WGSL (ok = 1) or error text (ok = 0)
 //!   dealloc(ptr, len)
 
@@ -27,7 +27,7 @@ pub extern "C" fn dealloc(ptr: *mut u8, len: usize) {
 /// KytyPS5 emits Vulkan SPIR-V. WebGPU has no float-controls, so the guest's denormal and
 /// rounding modes are dropped (WGSL leaves them to the implementation) along with any extension
 /// naga cannot read; whatever still uses one then fails in the parser with a precise error.
-fn legalize(spirv: &[u8]) -> Result<Vec<u8>, String> {
+fn legalize(spirv: &[u8], single_lane: bool) -> Result<Vec<u8>, String> {
     if spirv.len() % 4 != 0 || spirv.len() < 20 {
         return Err("SPIR-V: bad length".into());
     }
@@ -82,7 +82,138 @@ fn legalize(spirv: &[u8]) -> Result<Vec<u8>, String> {
         }
         i += count;
     }
-    Ok(split_spirv_resource_arrays(out).iter().flat_map(|w| w.to_le_bytes()).collect())
+    Ok(lower_subgroups(split_spirv_resource_arrays(out), single_lane).iter().flat_map(|w| w.to_le_bytes()).collect())
+}
+
+/// KytyPS5 runs a guest wave as a host subgroup (OpGroupNonUniform*). naga reads most of those
+/// instructions but not OpGroupNonUniformBallotBitExtract, which becomes plain bit arithmetic here.
+/// WebGPU has subgroups only in compute and fragment shaders, only with the "subgroups" feature,
+/// and at the GPU's own size. Where the page can't use them (vertex shaders, devices without the
+/// feature, compute shaders whose wave doesn't match the device's subgroups), single_lane makes
+/// each invocation a wave of one lane: a ballot holds lane 0 alone, votes, broadcasts, shuffles
+/// and reductions give the lane's own value, the lane id is 0 and the subgroup size 1, and
+/// subgroup-scope barriers go away (naga would turn them into workgroup barriers).
+fn lower_subgroups(words: Vec<u32>, single_lane: bool) -> Vec<u32> {
+    use std::collections::{HashMap, HashSet};
+    let mut list: Vec<(usize, usize)> = Vec::new();
+    let mut i = 5;
+    while i < words.len() {
+        let count = ((words[i] >> 16) as usize).max(1);
+        if i + count > words.len() {
+            return words;
+        }
+        list.push((i, count));
+        i += count;
+    }
+    let mut uint_ty = 0u32;
+    let mut int32: HashSet<u32> = HashSet::new();
+    let mut values: HashMap<u32, u32> = HashMap::new(); // 32-bit integer constant -> value
+    let mut uints: HashMap<u32, u32> = HashMap::new(); // value -> an unsigned constant holding it
+    let mut builtins: HashMap<u32, u32> = HashMap::new(); // subgroup built-in variable -> built-in
+    let mut found = false;
+    for &(at, count) in &list {
+        let inst = &words[at..at + count];
+        match inst[0] & 0xffff {
+            21 if count >= 4 && inst[2] == 32 => {
+                int32.insert(inst[1]);
+                if inst[3] == 0 && uint_ty == 0 {
+                    uint_ty = inst[1];
+                }
+            }
+            43 if count == 4 && int32.contains(&inst[1]) => {
+                values.insert(inst[2], inst[3]);
+                if inst[1] == uint_ty {
+                    uints.entry(inst[3]).or_insert(inst[2]);
+                }
+            }
+            // OpDecorate BuiltIn SubgroupSize (36) or SubgroupLocalInvocationId (41)
+            71 if count >= 4 && inst[2] == 11 && (inst[3] == 36 || inst[3] == 41) => {
+                builtins.insert(inst[1], inst[3]);
+            }
+            333..=366 | 224 => found = true,
+            _ => {}
+        }
+    }
+    if uint_ty == 0 || (!found && builtins.is_empty()) {
+        return words;
+    }
+    let mut bound = words[3];
+    let mut added: Vec<(u32, u32)> = Vec::new();
+    let mut constant = |value: u32, bound: &mut u32| -> u32 {
+        *uints.entry(value).or_insert_with(|| {
+            added.push((*bound, value));
+            *bound += 1;
+            *bound - 1
+        })
+    };
+    let (c0, c1, c5, c31) = (constant(0, &mut bound), constant(1, &mut bound), constant(5, &mut bound), constant(31, &mut bound));
+    let removed: HashSet<u32> = if single_lane { builtins.keys().copied().collect() } else { HashSet::new() };
+    let mut out: Vec<u32> = words[..5].to_vec();
+    let mut declared = false;
+    for &(at, count) in &list {
+        let inst = &words[at..at + count];
+        let op = inst[0] & 0xffff;
+        if op == 54 && !declared {
+            declared = true;
+            for &(id, value) in &added {
+                out.extend_from_slice(&[(4 << 16) | 43, uint_ty, id, value]);
+            }
+        }
+        let mut fresh = || {
+            bound += 1;
+            bound - 1
+        };
+        match op {
+            // OpCapability GroupNonUniform .. GroupNonUniformQuad
+            17 if single_lane && count == 2 && (61..=68).contains(&inst[1]) => {}
+            // OpEntryPoint: the removed built-ins leave the interface (after the name's words).
+            15 if !removed.is_empty() && count > 3 => {
+                let name_end = (3..count).find(|&k| inst[k].to_le_bytes().contains(&0)).unwrap_or(count - 1);
+                let mut entry: Vec<u32> = inst[..=name_end].to_vec();
+                entry.extend(inst[name_end + 1..].iter().filter(|id| !removed.contains(id)));
+                entry[0] = ((entry.len() as u32) << 16) | 15;
+                out.extend_from_slice(&entry);
+            }
+            // OpName, OpDecorate and OpVariable of a removed built-in
+            5 | 71 if count >= 2 && removed.contains(&inst[1]) => {}
+            59 if count >= 3 && removed.contains(&inst[2]) => {}
+            // OpLoad of a removed built-in: the lane id is 0, the subgroup size 1.
+            61 if count >= 4 && removed.contains(&inst[3]) => {
+                let value = if builtins[&inst[3]] == 36 { c1 } else { c0 };
+                out.extend_from_slice(&[(4 << 16) | 83, inst[1], inst[2], value]);
+            }
+            // OpControlBarrier with subgroup execution scope (3)
+            224 if count == 4 && values.get(&inst[1]) == Some(&3) => {}
+            // OpGroupNonUniformBallotBitExtract: (ballot[index >> 5] >> (index & 31)) & 1 != 0
+            341 if count == 6 => {
+                let (word_index, word, bit, shifted, masked) = (fresh(), fresh(), fresh(), fresh(), fresh());
+                out.extend_from_slice(&[(5 << 16) | 194, uint_ty, word_index, inst[5], c5]);
+                out.extend_from_slice(&[(5 << 16) | 77, uint_ty, word, inst[4], word_index]);
+                out.extend_from_slice(&[(5 << 16) | 199, uint_ty, bit, inst[5], c31]);
+                out.extend_from_slice(&[(5 << 16) | 194, uint_ty, shifted, word, bit]);
+                out.extend_from_slice(&[(5 << 16) | 199, uint_ty, masked, shifted, c1]);
+                out.extend_from_slice(&[(5 << 16) | 171, inst[1], inst[2], masked, c0]);
+            }
+            // OpGroupNonUniformBallot: (predicate ? 1 : 0, 0, 0, 0)
+            339 if single_lane && count == 5 => {
+                let lane = fresh();
+                out.extend_from_slice(&[(6 << 16) | 169, uint_ty, lane, inst[4], c1, c0]);
+                out.extend_from_slice(&[(7 << 16) | 80, inst[1], inst[2], lane, c0, c0, c0]);
+            }
+            // All, Any, Broadcast, BroadcastFirst, Shuffle(Xor, Up, Down), QuadBroadcast, QuadSwap:
+            // the lane's own value.
+            334 | 335 | 337 | 338 | 345..=348 | 365 | 366 if single_lane && count >= 5 => {
+                out.extend_from_slice(&[(4 << 16) | 83, inst[1], inst[2], inst[4]]);
+            }
+            // Arithmetic, bitwise and logical reductions and inclusive scans of one lane
+            349..=364 if single_lane && count >= 6 && inst[4] <= 1 => {
+                out.extend_from_slice(&[(4 << 16) | 83, inst[1], inst[2], inst[5]]);
+            }
+            _ => out.extend_from_slice(inst),
+        }
+    }
+    out[3] = bound;
+    out
 }
 
 /// Bindings of the variables split_spirv_resource_arrays makes: SYNTHETIC | binding << 16 | element.
@@ -626,9 +757,10 @@ fn filter_emits(block: &mut naga::Block, expressions: &naga::Arena<naga::Express
     }
 }
 
-fn run(spirv: &[u8], binding_base: u32, formats: &str) -> Result<String, String> {
+/// flags: bit 0, single-lane waves (see lower_subgroups).
+fn run(spirv: &[u8], binding_base: u32, formats: &str, flags: u32) -> Result<String, String> {
     let formats = parse_formats(formats)?;
-    let spirv = legalize(spirv)?;
+    let spirv = legalize(spirv, flags & 1 != 0)?;
     let spirv = spirv.as_slice();
     let options = naga::front::spv::Options {
         adjust_coordinate_space: false,
@@ -643,8 +775,16 @@ fn run(spirv: &[u8], binding_base: u32, formats: &str) -> Result<String, String>
         .map_err(|e| format!("validation: {e:?}"))?;
     let wgsl = naga::back::wgsl::write_string(&module, &info, naga::back::wgsl::WriterFlags::empty())
         .map_err(|e| format!("WGSL: {e:?}"))?;
+    // naga writes a ballot of every lane without its predicate, which WGSL requires, and leaves
+    // out the directive that subgroup functions and built-ins need.
+    let wgsl = wgsl.replace("subgroupBallot()", "subgroupBallot(true)");
+    let enable = if wgsl.contains("subgroup") || wgsl.contains("quadSwap") || wgsl.contains("quadBroadcast") {
+        "enable subgroups;\n"
+    } else {
+        ""
+    };
     // The binding map leads the text as one comment line: "group binding element new;..."
-    Ok(format!("// kyty-bindings: {}\n{wgsl}", bindings.join(";")))
+    Ok(format!("// kyty-bindings: {}\n{enable}{wgsl}", bindings.join(";")))
 }
 
 #[no_mangle]
@@ -661,13 +801,20 @@ pub extern "C" fn translate_at(ptr: *const u8, len: usize, binding_base: u32) ->
 /// "binding element format;..." (original SPIR-V bindings, WebGPU format names).
 #[no_mangle]
 pub extern "C" fn translate_with(ptr: *const u8, len: usize, binding_base: u32, formats_ptr: *const u8, formats_len: usize) -> u32 {
+    translate_opts(ptr, len, binding_base, formats_ptr, formats_len, 0)
+}
+
+/// As translate_with, with flags: bit 0 makes each invocation a wave of one lane, for shaders
+/// that can't use WebGPU subgroups (see lower_subgroups).
+#[no_mangle]
+pub extern "C" fn translate_opts(ptr: *const u8, len: usize, binding_base: u32, formats_ptr: *const u8, formats_len: usize, flags: u32) -> u32 {
     let spirv = unsafe { std::slice::from_raw_parts(ptr, len) };
     let formats = if formats_len == 0 {
         String::new()
     } else {
         String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(formats_ptr, formats_len) }).into_owned()
     };
-    let (ok, text) = match run(spirv, binding_base, &formats) {
+    let (ok, text) = match run(spirv, binding_base, &formats, flags) {
         Ok(w) => (1, w),
         Err(e) => (0, e),
     };

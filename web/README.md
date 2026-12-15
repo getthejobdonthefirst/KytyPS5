@@ -606,7 +606,10 @@ store. KytyPS5 declares storage images without a format, which WGSL needs, so
 `translate_with` takes a list of `binding element format` entries that the page fills in from
 each image's T#, and sets read, write or read-write access from what the shader does with it.
 Storage buffers a shader never writes are made read-only, since WebGPU vertex shaders can't have
-writable ones. `src/gpu_web.mjs` ties the two together for WebGPU, caches the results and drops clip distances on
+writable ones. KytyPS5 runs a guest wave on a host subgroup; naga can't read
+`OpGroupNonUniformBallotBitExtract`, which becomes plain bit arithmetic, WGSL that uses subgroups
+gets `enable subgroups;`, and `translate_opts` can lower every subgroup operation to a wave of one
+lane (below). `src/gpu_web.mjs` ties the two together for WebGPU, caches the results and drops clip distances on
 devices without the `clip-distances` feature.
 
 `gpu.html` is the self test. Hand-assembled RDNA2 shaders go through the whole path: a vertex
@@ -744,6 +747,26 @@ masking. Vertex shaders take their user data from s8, as KytyPS5's pipeline cach
 dispatch arguments into place, dispatches through them, draws from them and from arguments in
 memory (with a count, an index buffer and instances), and dispatches 10 threads in groups of 8;
 the browser test checks each cell it draws and the values it writes.
+
+Most game shaders use whole-wave operations: reading EXEC as a mask (`s_bcnt1`, `s_and_saveexec`
+used as data), `v_readfirstlane`, `v_mbcnt`, DPP and `ds_swizzle` lane moves (which is how RDNA
+code takes derivatives), and wave reductions. KytyPS5 runs a 32- or 64-lane wave on a Vulkan
+subgroup of that size. WebGPU has subgroups only with the `subgroups` feature (Chrome 134 and
+later), only in compute and pixel shaders, and at the GPU's own size, which a compute shader can
+only ask for with the newer `subgroup-size-control` feature. So `gpu_web.mjs` (`waveMode`) runs pixel shaders on
+subgroups of any size when the device has them (their lane moves stay within quads), and compute
+shaders on subgroups only where each one is exactly a guest wave or half of a 64-lane one
+(KytyPS5 then runs two lanes per invocation): asked for with `@subgroup_size` where the device
+allows that size, or on devices with one fixed subgroup size. Everything else, and every vertex
+shader, runs each invocation as a wave of one lane (`spirv_to_wgsl` rewrites the subgroup
+operations): a ballot holds only lane 0, reads of another lane give the lane's own value, and the
+lane number is 0. That is right for shaders that use waves for scalar values, masks and
+compaction, but not for ones that pass data between lanes. The page's log names the GPU and its
+subgroup sizes. The "GPU whole-wave shader operations test" (`guest/make_wave_test.py`) counts EXEC,
+numbers lanes and reads the first lane in a compute shader, takes its vertex index through
+`v_readfirstlane` in the vertex shader, and reads the next pixel's x position in its quad with a
+DPP move in the pixel shader; the browser test checks it on SwiftShader's 4-lane subgroups and
+again with one lane per wave everywhere.
 
 Not done yet: colour targets of different sizes, separate back-face stencil masks, dual-source
 blending, colour targets with unusual channel orders, shaders that write integer targets,

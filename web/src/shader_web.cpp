@@ -352,6 +352,9 @@ emscripten::val CompileShader(const emscripten::val& code_js, int stage, bool wa
 			compute.workgroup_register = static_cast<int>((rsrc2 >> 1u) & 0x1fu);
 			compute.lds_storage        = compute.lds_size_dwords != 0;
 			if (!compute_js["waveSize"].isUndefined()) compute.wave_size = compute_js["waveSize"].as<uint32_t>();
+			// The GPU's subgroup size, when the page runs waves on subgroups: 32 for a 64-lane wave
+			// runs two lanes per invocation, as KytyPS5 does on such GPUs.
+			if (!compute_js["hostSubgroupSize"].isUndefined()) compute.host_subgroup_size = compute_js["hostSubgroupSize"].as<uint32_t>();
 			// dispatchThreads: [x, y, z] threads for a dispatch counted in threads, whose shader
 			// masks off the threads of the last groups that lie past them.
 			if (const auto dims = compute_js["dispatchThreads"]; !dims.isUndefined() && !dims.isNull()) {
@@ -361,6 +364,7 @@ emscripten::val CompileShader(const emscripten::val& code_js, int stage, bool wa
 			}
 			compute_key = std::to_string(compute.threads_num[0]) + "," + std::to_string(compute.threads_num[1]) + "," +
 			              std::to_string(compute.threads_num[2]) + "," + std::to_string(rsrc2) + "," + std::to_string(compute.wave_size) +
+			              "," + std::to_string(compute.host_subgroup_size) +
 			              (compute.dispatch_thread_dimensions ? ",threads" : "");
 		}
 		CompileOptions options;

@@ -12,7 +12,7 @@ export class GpuWeb {
 		const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'low-power' });
 		if (!adapter) throw new Error('WebGPU found no usable GPU adapter.');
 		const wanted = ['clip-distances', 'rg11b10ufloat-renderable', 'depth32float-stencil8', 'float32-filterable',
-			'texture-formats-tier1', 'texture-formats-tier2', 'bgra8unorm-storage']
+			'texture-formats-tier1', 'texture-formats-tier2', 'bgra8unorm-storage', 'subgroups', 'subgroup-size-control']
 			.filter((f) => adapter.features.has(f));
 		const device = await adapter.requestDevice({ requiredFeatures: wanted });
 		const spirvToWgsl = await loadSpirvToWgsl(wasmUrl);
@@ -54,6 +54,13 @@ export class GpuWeb {
 		this.device = device;
 		this.spirvToWgsl = spirvToWgsl;
 		this.clipDistances = device.features.has('clip-distances');
+		// KytyPS5 runs a guest wave (32 or 64 lanes) as a host subgroup. WebGPU has subgroups only
+		// with the "subgroups" feature, only in compute and fragment shaders, and at the GPU's size.
+		const info = adapter.info || {};
+		this.subgroups = device.features.has('subgroups')
+			? { min: info.subgroupMinSize || 0, max: info.subgroupMaxSize || 0 } : null;
+		// With subgroup-size-control (newer browsers), a compute shader can ask for a size in that range.
+		this.subgroupSizeControl = !!this.subgroups && device.features.has('subgroup-size-control');
 		this.reset(kyty);
 	}
 
@@ -94,7 +101,10 @@ export class GpuWeb {
 	// that failed. Pixel shaders take WebGPU bindings from 500 up so they don't meet the vertex
 	// shader's in the pipeline's bind group 0.
 	translate(code, stage, userData) {
-		const o = userData && userData.length === undefined ? userData : { userData };
+		let o = userData && userData.length === undefined ? userData : { userData };
+		const threads = o.compute ? o.compute.threads.reduce((a, n) => a * Math.max(1, n), 1) : 0;
+		const waves = this.waveMode(stage, o.compute?.waveSize ?? 64, threads);
+		if (o.compute) o = { ...o, compute: { ...o.compute, hostSubgroupSize: waves.hostSubgroupSize } };
 		// kyty_web.wasm keeps each shader's resource plan and compiled variants, so this call is
 		// cheap when only constants changed: it returns fresh bindings and the variant id, and
 		// SPIR-V only for a variant it has just compiled.
@@ -110,9 +120,14 @@ export class GpuWeb {
 				if (!compiled.ok) { this.stats.failed++; throw new Error('recompiler: ' + compiled.error); }
 				this.planStorage(compiled.bindings);
 			}
-			const out = this.spirvToWgsl(compiled.spirv, stage === ShaderStage.Pixel ? 500 : 0, storage);
+			const out = this.spirvToWgsl(compiled.spirv, stage === ShaderStage.Pixel ? 500 : 0, storage,
+				{ singleLaneWaves: waves.singleLane });
 			if (!out.ok) { this.stats.failed++; throw new Error('SPIR-V to WGSL: ' + out.error); }
 			let wgsl = out.wgsl;
+			if (waves.subgroupSize && wgsl.includes('enable subgroups;')) {
+				wgsl = wgsl.replace('enable subgroups;', 'enable subgroups;\nenable subgroup_size_control;')
+					.replace('@compute', `@compute @subgroup_size(${waves.subgroupSize})`);
+			}
 			if (!this.clipDistances) wgsl = dropClipDistances(wgsl);
 			const module = this.device.createShaderModule({ code: wgsl });
 			shader = { id: key, wgsl, module, spirvWords: compiled.spirv.length, bindings: out.bindings,
@@ -123,6 +138,33 @@ export class GpuWeb {
 			this.stats.reused = (this.stats.reused || 0) + 1;
 		}
 		return { ...shader, resources: compiled.bindings };
+	}
+
+	// How a shader's waves run here. Pixel shaders use the GPU's subgroups when the device has
+	// them, whatever their size: their cross-lane work stays within quads (derivatives) or holds
+	// for any number of lanes (EXEC masks, scalar values). Compute shaders also share data between
+	// the waves of a workgroup by wave index, so they use subgroups only when every subgroup is
+	// exactly one guest wave, or half of a 64-lane one (KytyPS5 then runs two lanes per
+	// invocation): asked for with @subgroup_size where the device allows it (its range, and a
+	// workgroup that is a whole number of subgroups), else only on devices with one fixed size.
+	// Everything else, and every vertex shader (WebGPU has no subgroups there), runs each
+	// invocation as a wave of one lane, which suits shaders that use waves for scalar values and
+	// masks but not ones that pass data between lanes.
+	waveMode(stage, waveSize, threads = 0) {
+		const sub = this.subgroups;
+		if (stage === ShaderStage.Pixel) return { singleLane: !sub };
+		const single = { singleLane: true, hostSubgroupSize: waveSize };
+		if (stage !== ShaderStage.Compute || !sub) return single;
+		if (this.subgroupSizeControl) {
+			const fits = (n) => n >= sub.min && n <= sub.max;
+			if (fits(waveSize) && threads % waveSize === 0) return { singleLane: false, hostSubgroupSize: waveSize, subgroupSize: waveSize };
+			// Two lanes per invocation: KytyPS5 rounds the workgroup up to whole 32-lane halves.
+			if (waveSize === 64 && fits(32)) return { singleLane: false, hostSubgroupSize: 32, subgroupSize: 32 };
+		}
+		if (sub.min === sub.max && (sub.min === waveSize || (waveSize === 64 && sub.min === 32))) {
+			return { singleLane: false, hostSubgroupSize: sub.min };
+		}
+		return single;
 	}
 
 	// How each storage image (a texture a shader writes) is bound, as KytyPS5's StorageViewFormat

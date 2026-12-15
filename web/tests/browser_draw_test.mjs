@@ -2,9 +2,10 @@
 // SwiftShader) and checks what reached the screen: draws 1-3 leave full red only if depth testing
 // and blending work, and draw 4 copies that target into a second one by sampling it as a texture,
 // which is the buffer the program flips to. Then the compute and raster test programs, a depth
-// buffer read as a texture, compute shaders that write textures (storage images), the sound test
-// program, and a program that calls a function the browser build doesn't have, with and without
-// skipping it.
+// buffer read as a texture, compute shaders that write textures (storage images), indirect draws
+// and dispatches, shaders that use whole-wave operations (with and without subgroups), the sound
+// test program, and a program that calls a function the browser build doesn't have, with and
+// without skipping it.
 //
 // Usage (after building _Build/web): node web/tests/browser_draw_test.mjs
 // Needs Playwright and Chromium; set PLAYWRIGHT_CHROMIUM to use another browser binary.
@@ -267,6 +268,68 @@ try {
 	}
 	assert.deepStrictEqual(indirect.screen, [128, 128, 255, 0, 0, 255], 'the flipped target is on screen');
 	console.log('OK: indirect draws and dispatches, from GPU-written arguments and from guest memory, and a dispatch counted in threads');
+
+	// Whole-wave operations (make_wave_test.py): EXEC counts, lane numbers and first-lane reads in
+	// a compute shader, a vertex shader that reads its vertex index through v_readfirstlane, and a
+	// pixel shader that reads its quad neighbour's x position with a DPP move. Vertex shaders run
+	// each lane as its own wave; compute and pixel shaders use subgroups where the page found
+	// them usable (SwiftShader: 4-lane subgroups, so quads work in pixel shaders but compute runs
+	// one lane per wave). Then all of it again with one lane per wave everywhere, as on GPUs
+	// without subgroups.
+	const waveRun = async () => {
+		await page.waitForFunction(() => /Loaded wave_test[\s\S]*(exited|Error|crashed)/.test(document.getElementById('log').textContent), null, { timeout: 30000 });
+		await page.waitForTimeout(300);
+		return page.evaluate(async () => {
+			const g = window.kytyGpu, at = 0x800000000 + 0x2000;
+			const words = (offset, n) => [...new Uint32Array(window.kyty.readShaderMemory(at + offset, n * 4).slice().buffer)];
+			const t = g.targets.get(at + 0x1000);
+			return { errors: [...g.drawErrors], log: document.getElementById('log').textContent,
+				compute: g.waveMode(3, 64, 64), pixel: g.waveMode(2, 64), subgroups: g.subgroups,
+				target: t ? { format: t.format, width: t.width, height: t.height, data: [...(await g.readTarget(t)).data] } : null,
+				count: words(0x900, 64), lane: words(0xA00, 64), first: words(0xB00, 64) };
+		});
+	};
+	const ids = [...Array(64).keys()];
+	const checkWave = (wave, label) => {
+		assert.deepStrictEqual(wave.errors, [], `${label}: no draw or dispatch was skipped`);
+		if (wave.compute.singleLane) {
+			assert.deepStrictEqual([wave.count, wave.lane, wave.first], [ids.map(() => 1), ids.map(() => 0), ids], `${label}: waves of one lane`);
+			assert.match(wave.log, /exited with code 64\b/, wave.log);
+		} else {
+			assert.deepStrictEqual([wave.count, wave.lane, wave.first], [ids.map(() => 64), ids, ids.map(() => 0)], `${label}: 64-lane waves`);
+			assert.match(wave.log, /exited with code 127\b/, wave.log);
+		}
+		assert.deepStrictEqual([wave.target?.format, wave.target?.width, wave.target?.height], ['rgba8unorm', 64, 64], label);
+		// Every pixel is drawn. Where the lanes of a quad see each other, the neighbour's x is one
+		// pixel away: white. On waves of one lane there is no neighbour, so the DPP move leaves v3
+		// at 0 and the colour is x squared: 0.25 (64) in the first column, white after it.
+		for (let y = 0; y < 64; y++) {
+			for (let x = 0; x < 64; x++) {
+				const i = (y * 64 + x) * 4, grey = wave.pixel.singleLane && x === 0 ? 64 : 255;
+				assert.deepStrictEqual(wave.target.data.slice(i, i + 4), [grey, grey, grey, 255], `${label}: pixel ${x},${y}`);
+			}
+		}
+	};
+	await page.evaluate(() => { document.getElementById('log').textContent = ''; });
+	await page.selectOption('#program', 'wave_test.elf');
+	const wave = await waveRun();
+	checkWave(wave, 'this GPU');
+	// Again as on a GPU without subgroups: every stage runs each lane as its own wave.
+	const saved = await page.evaluate(() => {
+		const g = window.kytyGpu, was = [g.subgroups, g.subgroupSizeControl];
+		g.subgroups = null;
+		g.subgroupSizeControl = false;
+		document.getElementById('log').textContent = '';
+		return was;
+	});
+	await page.click('#restart');
+	const lanes = await waveRun();
+	assert.ok(lanes.compute.singleLane && lanes.pixel.singleLane, 'one lane per wave everywhere');
+	checkWave(lanes, 'without subgroups');
+	await page.evaluate(([sub, control]) => { Object.assign(window.kytyGpu, { subgroups: sub, subgroupSizeControl: control }); }, saved);
+	console.log(`OK: whole-wave operations (compute ${wave.compute.singleLane ? 'one lane per wave' : 'on subgroups'}, ` +
+		`pixel ${wave.pixel.singleLane ? 'one lane per wave' : 'on subgroups'}, vertex one lane per wave; ` +
+		`subgroups ${wave.subgroups ? `${wave.subgroups.min}-${wave.subgroups.max}` : 'none'}), and again with one lane per wave everywhere`);
 
 	// Sound: the one-second tone the program outputs through sceAudioOut (188 outputs of 256
 	// frames) is scheduled on the page's AudioContext, and an analyser behind the volume control
