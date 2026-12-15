@@ -1523,6 +1523,7 @@ emscripten::val TakeDraws() {
 			o.set("threads", u32s(d.threads, 3));
 			o.set("csRsrc2", d.cs_rsrc2);
 			o.set("initiator", d.initiator);
+			o.set("indirectArgs", static_cast<double>(d.indirect_args));
 			out.call<void>("push", o);
 			continue;
 		}
@@ -1580,6 +1581,13 @@ emscripten::val TakeDraws() {
 		o.set("stencilClear", d.stencil_clear);
 		o.set("stencilWriteBase", static_cast<double>(d.stencil_write_base));
 		o.set("scissor", emscripten::val(emscripten::typed_memory_view(4, d.scissor)).call<emscripten::val>("slice"));
+		o.set("indirectArgs", static_cast<double>(d.indirect_args));
+		if (d.indirect_args != 0) {
+			o.set("indirectCount", d.indirect_count);
+			o.set("indirectCountAddr", static_cast<double>(d.indirect_count_addr));
+			o.set("indirectStride", d.indirect_stride);
+			o.set("indirectRegs", u32s(d.indirect_regs, 4));
+		}
 		out.call<void>("push", o);
 	}
 	return out;

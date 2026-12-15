@@ -87,14 +87,25 @@ std::string HashGuestMemory(double address, double size) {
 // shader_data words (user-data registers, then per-buffer byte offsets and sizes) and, per
 // buffer descriptor, the guest range to upload. A buffer is uploaded from its address rounded
 // down to 256 bytes; the remainder is the offset the shader adds.
-emscripten::val PrepareBindings(const IR::Program& program, const IR::ResourceSnapshot& resources) {
+emscripten::val PrepareBindings(const IR::Program& program, const IR::ResourceSnapshot& resources,
+                                const uint32_t* dispatch_threads = nullptr) {
 	using Kind = IR::DescriptorBindingKind;
 	const auto& layout = program.bindings;
 	const auto  stage  = program.stage;
 	std::vector<uint32_t> shader_data(layout.ShaderDataDwords(), 0u);
+	// userDataRegisters[i]: the user-data register (counted from the stage's first one) that
+	// shader_data[i] holds, so the page can patch one per draw (indirect draws' offsets).
+	auto user_registers = emscripten::val::array();
 	for (size_t i = 0; i < program.info.user_data_registers.size() && i < shader_data.size(); ++i) {
 		const auto reg = program.info.user_data_registers[i] - program.user_data_base;
 		shader_data[i] = reg < resources.user_data.size() ? resources.user_data[reg] : 0u;
+		user_registers.call<void>("push", reg);
+	}
+	// A dispatch counted in threads (DISPATCH_INITIATOR USE_THREAD_DIMENSIONS): the shader turns
+	// off threads past these extents (renderCompute.cpp fills the same words).
+	if (dispatch_threads != nullptr && layout.dispatch_thread_dword != IR::PushData::NoStart &&
+	    layout.dispatch_thread_dword + 3u <= shader_data.size()) {
+		std::copy_n(dispatch_threads, 3, shader_data.begin() + layout.dispatch_thread_dword);
 	}
 	auto buffers = emscripten::val::array();
 	for (uint32_t resource = 0; resource < program.info.buffers.size(); ++resource) {
@@ -178,6 +189,7 @@ emscripten::val PrepareBindings(const IR::Program& program, const IR::ResourceSn
 	                                                                       resources.flattened_srt.data()))
 	                            .call<emscripten::val>("slice"));
 	out.set("buffers", buffers);
+	out.set("userDataRegisters", user_registers);
 	return out;
 }
 
@@ -340,8 +352,16 @@ emscripten::val CompileShader(const emscripten::val& code_js, int stage, bool wa
 			compute.workgroup_register = static_cast<int>((rsrc2 >> 1u) & 0x1fu);
 			compute.lds_storage        = compute.lds_size_dwords != 0;
 			if (!compute_js["waveSize"].isUndefined()) compute.wave_size = compute_js["waveSize"].as<uint32_t>();
+			// dispatchThreads: [x, y, z] threads for a dispatch counted in threads, whose shader
+			// masks off the threads of the last groups that lie past them.
+			if (const auto dims = compute_js["dispatchThreads"]; !dims.isUndefined() && !dims.isNull()) {
+				const auto counts = emscripten::convertJSArrayToNumberVector<uint32_t>(dims);
+				compute.dispatch_thread_dimensions = true;
+				for (size_t i = 0; i < 3 && i < counts.size(); ++i) compute.dispatch_threads_num[i] = counts[i];
+			}
 			compute_key = std::to_string(compute.threads_num[0]) + "," + std::to_string(compute.threads_num[1]) + "," +
-			              std::to_string(compute.threads_num[2]) + "," + std::to_string(rsrc2) + "," + std::to_string(compute.wave_size);
+			              std::to_string(compute.threads_num[2]) + "," + std::to_string(rsrc2) + "," + std::to_string(compute.wave_size) +
+			              (compute.dispatch_thread_dimensions ? ",threads" : "");
 		}
 		CompileOptions options;
 		options.stage     = static_cast<ShaderType>(stage);
@@ -349,7 +369,10 @@ emscripten::val CompileShader(const emscripten::val& code_js, int stage, bool wa
 		options.user_data = user_data;
 		ShaderVertexInputInfo vertex {};
 		if (options.stage == ShaderType::Pixel) options.input_info.pixel = &pixel;
-		if (options.stage == ShaderType::Vertex) options.input_info.vertex = &vertex;
+		if (options.stage == ShaderType::Vertex) {
+			options.input_info.vertex = &vertex;
+			options.user_data_base    = 8; // PS5 vertex (NGG) shaders get their user data in s8 up (pipelineCache.cpp)
+		}
 		if (options.stage == ShaderType::Compute) {
 			options.input_info.compute = &compute;
 			options.wave_size          = compute.wave_size;
@@ -407,7 +430,8 @@ emscripten::val CompileShader(const emscripten::val& code_js, int stage, bool wa
 		result.set("images", static_cast<int>(compiled.program.info.images.size()));
 		result.set("samplers", static_cast<int>(compiled.program.info.samplers.size()));
 		result.set("srtWords", emscripten::val::array(resources.flattened_srt.begin(), resources.flattened_srt.end()));
-		result.set("bindings", PrepareBindings(compiled.program, resources));
+		result.set("bindings", PrepareBindings(compiled.program, resources,
+		                                       compute.dispatch_thread_dimensions ? compute.dispatch_threads_num : nullptr));
 		auto buffers = emscripten::val::array();
 		for (const auto& buffer: resources.buffers)
 			buffers.call<void>("push", emscripten::val::array(buffer.dwords.begin(), buffer.dwords.begin() + buffer.dword_count));

@@ -2132,6 +2132,12 @@ struct GpuRegisters {
 	std::array<uint32_t, 0x1000> uc {};
 	uint64_t index_base = 0;
 	uint32_t index_type = 0, instances = 1;
+	uint32_t index_size = 0; // INDEX_BUFFER_SIZE, in indices
+	// SET_BASE: where DRAW_INDIRECT and DISPATCH_INDIRECT offsets count from.
+	uint64_t draw_base = 0, dispatch_base = 0;
+	// After an indirect draw, NUM_INSTANCES is the last record's instance count, read when the
+	// next draw needs it (CommandProcessor::NumInstances).
+	uint64_t instances_addr = 0;
 };
 // One register file per queue, as KytyPS5 has a CommandProcessor per queue (GetProcessor).
 std::map<uint32_t, GpuRegisters> g_queue_regs;
@@ -2216,9 +2222,18 @@ std::array<int32_t, 4> GpuFinalScissor() {
 	return rect;
 }
 
-void GpuRecordDraw(uint32_t vertex_count, uint64_t index_addr) {
+uint32_t GpuNumInstances() {
+	if (g_regs->instances_addr != 0) {
+		uint32_t n = 1;
+		if (kyty_cpu_read(g_regs->instances_addr, &n, 4) == 0) g_regs->instances = n;
+		g_regs->instances_addr = 0;
+	}
+	return std::max<uint32_t>(g_regs->instances, 1);
+}
+
+DrawRecord* GpuRecordDraw(uint32_t vertex_count, uint64_t index_addr, uint32_t instance_count = 0) {
 	namespace P = Libs::Graphics::Pm4;
-	if (g_draws.size() >= 4096) return;
+	if (g_draws.size() >= 4096) return nullptr;
 	const auto& sh = g_regs->sh;
 	const auto& cx = g_regs->cx;
 	DrawRecord d;
@@ -2232,7 +2247,7 @@ void GpuRecordDraw(uint32_t vertex_count, uint64_t index_addr) {
 	std::copy_n(&sh[P::SPI_SHADER_USER_DATA_GS_0], 32, d.vs_user_data);
 	std::copy_n(&sh[P::SPI_SHADER_USER_DATA_PS_0], 32, d.ps_user_data);
 	d.vertex_count   = vertex_count;
-	d.instance_count = std::max<uint32_t>(g_regs->instances, 1);
+	d.instance_count = instance_count != 0 ? instance_count : GpuNumInstances();
 	d.index_addr     = index_addr;
 	d.index_type     = g_regs->index_type & 3u;
 	d.prim_type      = g_regs->uc[P::VGT_PRIMITIVE_TYPE] & 0x3fu;
@@ -2286,9 +2301,36 @@ void GpuRecordDraw(uint32_t vertex_count, uint64_t index_addr) {
 	const auto scissor = GpuFinalScissor();
 	std::copy(scissor.begin(), scissor.end(), d.scissor);
 	g_draws.push_back(d);
+	return &g_draws.back();
 }
 
-void GpuRecordDispatch(const uint32_t* b) {
+// DRAW_INDIRECT / DRAW_INDEX_INDIRECT and their _MULTI forms (CommandProcessor::DrawIndirectMulti):
+// the page reads the records (Vulkan's DrawIndirectCommand / DrawIndexedIndirectCommand layout)
+// when it draws, from guest memory or from the GPU buffer a shader wrote them into. regs are the
+// SH registers each record's vertex offset, first instance, first index and draw number go to.
+void GpuRecordIndirectDraw(uint32_t data_offset, uint32_t count, uint64_t count_addr, uint32_t stride,
+                           const std::array<uint32_t, 4>& regs, bool indexed) {
+	g_gpu_draws++;
+	const uint32_t record = indexed ? 20u : 16u;
+	if (g_regs->draw_base == 0 || count == 0 || (stride & 3u) != 0 || stride < record) return;
+	const uint64_t args = g_regs->draw_base + data_offset;
+	DrawRecord*    d    = GpuRecordDraw(indexed ? g_regs->index_size : 0, indexed ? g_regs->index_base : 0, 1);
+	if (d == nullptr) return;
+	d->indirect_args       = args;
+	d->indirect_count      = count;
+	d->indirect_count_addr = count_addr;
+	d->indirect_stride     = stride;
+	std::copy(regs.begin(), regs.end(), d->indirect_regs);
+	// NUM_INSTANCES keeps the last record's instance count (as far as the CPU can see it now).
+	uint32_t n = count;
+	if (count_addr != 0) {
+		uint32_t value = 0;
+		if (kyty_cpu_read(count_addr, &value, 4) == 0) n = std::min(n, value);
+	}
+	if (n != 0) g_regs->instances_addr = args + static_cast<uint64_t>(n - 1) * stride + 4;
+}
+
+void GpuRecordDispatch(const uint32_t* b, uint64_t indirect_args = 0) {
 	namespace P = Libs::Graphics::Pm4;
 	if (g_draws.size() >= 4096) return;
 	const auto& sh = g_regs->sh;
@@ -2302,6 +2344,7 @@ void GpuRecordDispatch(const uint32_t* b) {
 	}
 	d.cs_rsrc2  = sh[P::COMPUTE_PGM_RSRC2];
 	d.initiator = b[3];
+	d.indirect_args = indirect_args; // DISPATCH_INDIRECT: groups come from there (x, y, z)
 	g_draws.push_back(d);
 }
 
@@ -2642,8 +2685,17 @@ bool GpuExecute(GpuExecution& ex) {
 				case 0x63: if (avail >= 4) GpuSetRegsIndirect(g_regs->sh.data(), 0x400, b); break; // SET_SH_REG_INDIRECT
 				case 0x9F: if (avail >= 4) GpuSetRegsIndirect(g_regs->cx.data(), 0x400, b, g_regs->cx_set.data()); break; // SET_CONTEXT_REG_INDIRECT
 				case 0x26: if (avail >= 2) g_regs->index_base = b[0] | (static_cast<uint64_t>(b[1]) << 32u); break; // INDEX_BASE
+				case 0x13: if (avail >= 1) g_regs->index_size = b[0]; break; // INDEX_BUFFER_SIZE
+				case 0x12: GpuContextState(0); break; // CLEAR_STATE
+				case 0x11: // SET_BASE: index 1 is the indirect arguments base, for draws (shader type 0) or dispatches
+					if (avail >= 3 && (b[0] & 0xfu) == 1u) {
+						const uint64_t base = (b[1] & ~7u) | (static_cast<uint64_t>(b[2] & 0xffffu) << 32u);
+						if (((header >> 1u) & 3u) == 0u) g_regs->draw_base = base;
+						else g_regs->dispatch_base = base;
+					}
+					break;
 				case 0x2A: if (avail >= 1) g_regs->index_type = b[0]; break; // INDEX_TYPE
-				case 0x2F: if (avail >= 1) g_regs->instances = b[0]; break; // NUM_INSTANCES
+				case 0x2F: if (avail >= 1) g_regs->instances = b[0], g_regs->instances_addr = 0; break; // NUM_INSTANCES
 				case 0x2D: // DRAW_INDEX_AUTO: count, initiator
 					g_gpu_draws++;
 					if (avail >= 1) GpuRecordDraw(b[0], 0);
@@ -2652,14 +2704,50 @@ bool GpuExecute(GpuExecution& ex) {
 					g_gpu_draws++;
 					if (avail >= 4) GpuRecordDraw(b[3], b[1] | (static_cast<uint64_t>(b[2]) << 32u));
 					break;
-				case 0x24: case 0x25: case 0x2C: case 0x35: case 0x38: case 0x3A:
+				case 0x35: // DRAW_INDEX_OFFSET_2: max size, index offset, count, initiator
 					g_gpu_draws++;
+					if (avail >= 3) {
+						const uint64_t size = (g_regs->index_type & 3u) == 1u ? 4u : (g_regs->index_type & 3u) == 2u ? 1u : 2u;
+						GpuRecordDraw(b[2], g_regs->index_base + b[1] * size);
+					}
+					break;
+				case 0x3A: // DRAW_INDEX_MULTI_INST: instances, -, -, max, addr lo, addr hi, count, initiator
+					g_gpu_draws++;
+					if (avail >= 7 && b[0] != 0) GpuRecordDraw(b[6], b[4] | (static_cast<uint64_t>(b[5]) << 32u), b[0]);
+					break;
+				case 0x24: case 0x25: // DRAW_(INDEX_)INDIRECT: offset, vertex|first index reg, instance reg (bit 28: first index), initiator
+					if (avail >= 4) {
+						const bool indexed = op == 0x25;
+						GpuRecordIndirectDraw(b[0], 1, 0, indexed ? 20u : 16u,
+						                      {b[1] & 0xffffu, b[2] & 0xffffu, indexed && (b[2] & (1u << 28u)) != 0 ? b[1] >> 16u : 0u, 0u},
+						                      indexed);
+					}
+					break;
+				case 0x2C: case 0x38: // DRAW_(INDEX_)INDIRECT_MULTI: offset, regs, regs, flags|draw reg, count, count addr, stride, initiator
+					if (avail >= 9) {
+						const bool     indexed    = op == 0x38;
+						const uint64_t count_addr = ((b[3] >> 30u) & 1u) != 0 ? b[5] | (static_cast<uint64_t>(b[6]) << 32u) : 0;
+						GpuRecordIndirectDraw(b[0], b[4], count_addr, b[7],
+						                      {b[1] & 0xffffu, b[2] & 0xffffu, indexed && (b[3] & (1u << 28u)) != 0 ? b[1] >> 16u : 0u,
+						                       (b[3] >> 31u) != 0 ? b[3] & 0xffffu : 0u},
+						                      indexed);
+					}
 					break;
 				case 0x15: // DISPATCH_DIRECT: x, y, z, initiator
 					g_gpu_dispatches++;
 					if (avail >= 4) GpuRecordDispatch(b);
 					break;
-				case 0x16: case 0x8D: g_gpu_dispatches++; break;
+				case 0x16: // DISPATCH_INDIRECT: address lo, hi, initiator; or an offset from SET_BASE and the initiator
+					g_gpu_dispatches++;
+					if (size == 4 && avail >= 3) {
+						const uint32_t groups[4] {0, 0, 0, b[2]};
+						GpuRecordDispatch(groups, b[0] | (static_cast<uint64_t>(b[1]) << 32u));
+					} else if (size == 3 && avail >= 2 && g_regs->dispatch_base != 0) {
+						const uint32_t groups[4] {0, 0, 0, b[1]};
+						GpuRecordDispatch(groups, g_regs->dispatch_base + b[0]);
+					}
+					break;
+				case 0x8D: g_gpu_dispatches++; break;
 				default: break;
 			}
 		} else if (type == 2) {

@@ -217,12 +217,13 @@ endforeach()
 
 # Small programs whose command buffers draw and dispatch, for run.html's GPU path.
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
-foreach(test draw compute raster audio storage)
+foreach(test draw compute raster audio storage indirect)
 	add_custom_command(
 		OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${test}_test.elf
 		COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/guest/make_${test}_test.py ${CMAKE_CURRENT_BINARY_DIR}/${test}_test
 		COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_CURRENT_BINARY_DIR}/${test}_test/eboot.bin ${CMAKE_CURRENT_BINARY_DIR}/${test}_test.elf
 		DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/guest/make_${test}_test.py ${CMAKE_CURRENT_SOURCE_DIR}/guest/make_draw_test.py
+		        ${CMAKE_CURRENT_SOURCE_DIR}/guest/make_compute_test.py
 		COMMENT "Building ${test}_test.elf")
 	add_custom_target(${test}_test_elf ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${test}_test.elf)
 endforeach()

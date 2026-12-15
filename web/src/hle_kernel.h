@@ -148,6 +148,14 @@ struct DrawRecord {
 	int32_t  scissor[4] {}; // final scissor rectangle: left, top, right, bottom
 	// Compute: workgroups, COMPUTE_NUM_THREAD_X/Y/Z, COMPUTE_PGM_RSRC2, DISPATCH_INITIATOR.
 	uint32_t groups[3] {}, threads[3] {}, cs_rsrc2 = 0, initiator = 0;
+	// Indirect draws and dispatches: the records' address (draws: indirect_count of them,
+	// indirect_stride bytes apart, at most the count at indirect_count_addr if that is set), and
+	// the SH registers a draw writes each record's vertex offset, first instance, first index and
+	// draw number into (0 or SH_NOP: not written). An indexed one draws from index_addr, whose
+	// INDEX_BUFFER_SIZE is in vertex_count.
+	uint64_t indirect_args = 0, indirect_count_addr = 0;
+	uint32_t indirect_count = 0, indirect_stride = 0;
+	uint32_t indirect_regs[4] {};
 };
 // Draws recorded since the last call (at most 4096 are kept).
 void TakeDraws(std::vector<DrawRecord>* out);

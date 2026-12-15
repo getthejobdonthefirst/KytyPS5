@@ -197,7 +197,8 @@ export class GpuWeb {
 				}
 				bytes = b && b.size ? this.kyty.readShaderMemory(b.address, b.size) : new Uint8Array(4);
 				if (b && b.size && b.written) {
-					const buffer = this.upload(bytes, GPUBufferUsage.COPY_SRC);
+					// Shaders also write indirect draw and dispatch arguments and index buffers.
+					const buffer = this.upload(bytes, GPUBufferUsage.COPY_SRC | GPUBufferUsage.INDIRECT | GPUBufferUsage.INDEX);
 					this.gpuBuffers.set(key, buffer);
 					this.pendingWrites.push({ key, buffer, address: b.address, size: b.size, kyty: this.kyty });
 					entries.push({ binding: slot, resource: { buffer } });
@@ -533,12 +534,27 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 		return drawn;
 	}
 
-	// Compute dispatch (DISPATCH_DIRECT) with KytyPS5's compute input setup.
+	// Compute dispatch (DISPATCH_DIRECT, DISPATCH_INDIRECT) with KytyPS5's compute input setup.
 	encodeDispatch(encoder, d) {
 		if (!d.csAddr) throw new Error('dispatch without a compute shader');
+		// DISPATCH_INITIATOR USE_THREAD_DIMENSIONS (bit 5): x, y and z count threads, not groups.
+		const threadDimensions = ((d.initiator >>> 5) & 1) !== 0;
+		let groups = [...d.groups], onGpu = null;
+		if (d.indirectArgs) {
+			// Arguments a shader of this batch wrote are still on the GPU, and WebGPU reads them
+			// there. Thread counts need dividing, which KytyPS5 also does from guest memory.
+			onGpu = threadDimensions ? null : this.residentRange(d.indirectArgs, 12);
+			if (!onGpu) groups = [...this.readWords(d.indirectArgs, 3)];
+			const key = onGpu ? 'indirectDispatchesOnGpu' : 'indirectDispatches';
+			this.stats[key] = (this.stats[key] || 0) + 1;
+		}
+		if (!onGpu && groups.some((n) => n === 0)) return; // nothing to run
+		const dispatchThreads = threadDimensions ? groups : null;
+		if (threadDimensions) groups = groups.map((n, i) => Math.ceil(n / Math.max(1, d.threads[i])));
 		const code = this.kyty.readShaderCode(d.csAddr);
 		const cs = this.translate(code, ShaderStage.Compute, { userData: d.csUserData, shaderBase: d.csAddr,
-			compute: { threads: [...d.threads], rsrc2: d.csRsrc2, waveSize: (d.initiator >>> 15) & 1 ? 32 : 64 } });
+			compute: { threads: [...d.threads], rsrc2: d.csRsrc2, waveSize: (d.initiator >>> 15) & 1 ? 32 : 64,
+				...(dispatchThreads ? { dispatchThreads } : {}) } });
 		const key = `compute|${cs.id}`;
 		let pipeline = this.pipelines.get(key);
 		if (!pipeline) {
@@ -550,9 +566,152 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 		const pass = encoder.beginComputePass();
 		pass.setPipeline(pipeline);
 		if (entries.length) pass.setBindGroup(0, this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries }));
-		pass.dispatchWorkgroups(Math.max(1, d.groups[0]), Math.max(1, d.groups[1]), Math.max(1, d.groups[2]));
+		if (onGpu) pass.dispatchWorkgroupsIndirect(onGpu.buffer, onGpu.offset);
+		else pass.dispatchWorkgroups(groups[0], groups[1], groups[2]);
 		pass.end();
 		this.finishStorage();
+	}
+
+	// The GPU buffer a shader wrote that holds guest address `address` (and the size bytes after
+	// it, as far as the buffer goes), while it hasn't been copied back to guest memory:
+	// { buffer, offset, size } with size the bytes from offset to the buffer's end, or null.
+	residentRange(address, size) {
+		for (const [key, buffer] of this.gpuBuffers) {
+			const [start, length] = key.split(':').map(Number);
+			if (address >= start && address < start + length && address + Math.min(size, 4) <= start + length)
+				return { buffer, offset: address - start, size: start + length - address };
+		}
+		return null;
+	}
+
+	// count little-endian dwords of guest memory.
+	readWords(address, count) {
+		const bytes = this.kyty.readShaderMemory(address, count * 4).slice();
+		return new Uint32Array(bytes.buffer, 0, count);
+	}
+
+	// An indirect draw's records read from guest memory now, as the draws KytyPS5 makes of them
+	// one by one (DrawIndirectMulti): each record's vertex offset, first instance, first index
+	// and number go to the user-data registers the packet names, and the draw itself starts at
+	// vertex 0 and instance 0 (the hardware passes those offsets only through the registers).
+	// null when the records or their count are still on the GPU, where a shader of this batch
+	// wrote them (see prepareIndirect).
+	indirectRecords(d) {
+		const indexed = d.indexAddr !== 0, words = indexed ? 5 : 4, stride = d.indirectStride;
+		if (d.indirectCountAddr && this.residentRange(d.indirectCountAddr, 4)) return null;
+		if (this.residentRange(d.indirectArgs, words * 4)) return null;
+		let count = d.indirectCount;
+		if (d.indirectCountAddr) count = Math.min(count, this.readWords(d.indirectCountAddr, 1)[0]);
+		if (count > MAX_INDIRECT_DRAWS) {
+			this.drawErrors.set(`indirect draw of ${count} records: only the first ${MAX_INDIRECT_DRAWS} are drawn`, 1);
+			count = MAX_INDIRECT_DRAWS;
+		}
+		const draws = [];
+		for (let i = 0; i < count; i++) {
+			const r = this.readWords(d.indirectArgs + i * stride, words);
+			if (!r[0] || !r[1]) continue;
+			const vsUserData = d.vsUserData.slice(), psUserData = d.psUserData.slice();
+			for (const [reg, value] of indirectPatches(d.indirectRegs, indexed, (w) => (w < 0 ? i : r[w]))) {
+				const at = userDataSlot(reg);
+				if (at) (at.stage === 'vs' ? vsUserData : psUserData)[at.slot] = value;
+			}
+			const draw = { ...d, indirectArgs: 0, vsUserData, psUserData, vertexCount: r[0], instanceCount: r[1] };
+			if (indexed) {
+				// INDEX_BUFFER_SIZE bounds each record's count, as KytyPS5 clamps it.
+				if (d.vertexCount) draw.vertexCount = Math.min(r[0], d.vertexCount);
+				draw.indexAddr = d.indexAddr + r[2] * (d.indexType ? 4 : 2);
+			}
+			draws.push(draw);
+		}
+		return draws;
+	}
+
+	// The GPU side of an indirect draw whose records (or count) a shader of this batch wrote: a
+	// small compute pass copies them into WebGPU's draw arguments with the vertex offset and
+	// first instance zeroed, and writes those offsets and the draw number into each draw's copy
+	// of shader_data where the shaders read the named user-data registers. Records past the
+	// count draw nothing. Returns { count, issue(pass, layout, entries) } for the render pass.
+	prepareIndirect(encoder, d, vs, ps, entries) {
+		const indexed = d.indexAddr !== 0, words = indexed ? 5 : 4;
+		const args = this.residentRange(d.indirectArgs, words * 4);
+		let src = args, count = d.indirectCount, countSrc = null;
+		if (d.indirectCountAddr) {
+			countSrc = this.residentRange(d.indirectCountAddr, 4);
+			if (!countSrc) count = Math.min(count, this.readWords(d.indirectCountAddr, 1)[0]);
+		}
+		if (src) count = Math.min(count, Math.floor((src.size - words * 4) / d.indirectStride) + 1);
+		if (count > MAX_INDIRECT_DRAWS) {
+			this.drawErrors.set(`indirect draw of ${count} records: only the first ${MAX_INDIRECT_DRAWS} are drawn`, 1);
+			count = MAX_INDIRECT_DRAWS;
+		}
+		if (count <= 0) return { count: 0 };
+		if (!src) {
+			const bytes = this.kyty.readShaderMemory(d.indirectArgs, (count - 1) * d.indirectStride + words * 4);
+			src = { buffer: this.upload(bytes), offset: 0 };
+		}
+		// Each patched register the shaders read: its stage's shader_data dword and the record word.
+		const stages = [];
+		const patches = [];
+		for (const [reg, word] of indirectPatches(d.indirectRegs, indexed, (w) => w)) {
+			const at = userDataSlot(reg);
+			const stage = at && (at.stage === 'vs' ? vs : ps);
+			const dword = stage ? [...(stage.resources.userDataRegisters ?? [])].indexOf(at.slot) : -1;
+			if (dword < 0) continue;
+			let s = stages.find((x) => x.stage === stage);
+			if (!s) {
+				const entry = stage.bindings.find((b) => b.binding === stage.resources.shaderDataBinding);
+				if (!entry) continue;
+				s = { stage, slot: entry.slot, words: stage.resources.shaderData.length, base: 0 };
+				stages.push(s);
+			}
+			patches.push({ word: word < 0 ? 0xffffffff : word, dword: s, at: dword });
+		}
+		let slotWords = 0;
+		for (const s of stages) {
+			s.base = slotWords;
+			slotWords += Math.ceil(s.words * 4 / 256) * 64; // bind offsets are 256-byte aligned
+		}
+		const data = slotWords ? new Uint32Array(slotWords * count) : new Uint32Array(4);
+		for (let i = 0; i < count && slotWords; i++)
+			for (const s of stages) data.set(s.stage.resources.shaderData, i * slotWords + s.base);
+		const dataBuffer = this.upload(new Uint8Array(data.buffer));
+		const dst = this.device.createBuffer({ size: count * words * 4, usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.STORAGE });
+		const params = new Uint32Array(40);
+		params.set([count, d.indirectStride / 4, src.offset / 4, words, countSrc ? countSrc.offset / 4 : 0xffffffff,
+			slotWords, patches.length, indexed ? 1 : 0]);
+		patches.slice(0, 8).forEach((p, k) => params.set([p.word, p.dword.base + p.at], 8 + 4 * k));
+		const uniform = this.device.createBuffer({ size: params.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+		this.device.queue.writeBuffer(uniform, 0, params);
+		const pipeline = this.indirectPipeline ??= this.device.createComputePipeline({ layout: 'auto',
+			compute: { module: this.device.createShaderModule({ code: INDIRECT_WGSL }), entryPoint: 'main' } });
+		const pass = encoder.beginComputePass();
+		pass.setPipeline(pipeline);
+		pass.setBindGroup(0, this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
+			{ binding: 0, resource: { buffer: uniform } },
+			{ binding: 1, resource: { buffer: src.buffer } },
+			{ binding: 2, resource: { buffer: countSrc ? countSrc.buffer : (this.zeroWords ??= this.upload(new Uint8Array(16))) } },
+			{ binding: 3, resource: { buffer: dst } },
+			{ binding: 4, resource: { buffer: dataBuffer } }] }));
+		pass.dispatchWorkgroups(Math.ceil(count / 64));
+		pass.end();
+		this.stats.indirectDrawsOnGpu = (this.stats.indirectDrawsOnGpu || 0) + 1;
+		return {
+			count,
+			issue: (render, layout) => {
+				for (let i = 0; i < count; i++) {
+					if (stages.length) {
+						const mine = entries.map((e) => {
+							const s = stages.find((x) => x.slot === e.binding);
+							return s ? { binding: e.binding, resource: { buffer: dataBuffer,
+								offset: (i * slotWords + s.base) * 4, size: s.words * 4 } } : e;
+						});
+						render.setBindGroup(0, this.device.createBindGroup({ layout, entries: mine }));
+					}
+					if (indexed) render.drawIndexedIndirect(dst, i * 20);
+					else render.drawIndirect(dst, i * 16);
+				}
+			},
+		};
 	}
 
 	// Buffers shaders wrote stay on the GPU for later draws in the batch and are copied back to
@@ -585,6 +744,14 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 
 	encodeDraw(encoder, d) {
 		if (!d.vsAddr || !d.psAddr) throw new Error('draw without vertex or pixel shader');
+		if (d.indirectArgs) {
+			const draws = this.indirectRecords(d);
+			if (draws) {
+				this.stats.indirectDraws = (this.stats.indirectDraws || 0) + 1;
+				for (const draw of draws) this.encodeDraw(encoder, draw);
+				return;
+			}
+		}
 		const topology = { 4: 'triangle-list', 6: 'triangle-strip', 1: 'point-list', 2: 'line-list', 3: 'line-strip' }[d.primType];
 		if (!topology) throw new Error(`primitive type ${d.primType} not supported yet`);
 		const cull = ((d.modeCntl & 1) ? 1 : 0) | ((d.modeCntl & 2) ? 2 : 0);
@@ -667,6 +834,13 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 		}
 		this.prepareStorage([vs, ps]);
 		const entries = [...this.bindingEntries(vs), ...this.bindingEntries(ps)];
+		const indirect = d.indirectArgs ? this.prepareIndirect(encoder, d, vs, ps, entries) : null;
+		if (indirect && !indirect.count) {
+			this.finishStorage();
+			this.currentTargets = null;
+			this.currentDepth = null;
+			return;
+		}
 		const colorAttachments = [];
 		for (const c of colors) {
 			const view = c.target.texture.createView({ dimension: '2d', format: c.format, baseMipLevel: 0, mipLevelCount: 1,
@@ -702,13 +876,23 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 		}
 		pass.setScissorRect(sx, sy, sw, sh);
 		if (d.indexAddr) {
+			const format = d.indexType ? 'uint32' : 'uint16';
 			const bytes = d.vertexCount * (d.indexType ? 4 : 2);
-			const data = this.kyty.readShaderMemory(d.indexAddr, bytes);
-			const buffer = this.device.createBuffer({ size: Math.max(4, (bytes + 3) & ~3), usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST, mappedAtCreation: true });
-			new Uint8Array(buffer.getMappedRange()).set(data);
-			buffer.unmap();
-			pass.setIndexBuffer(buffer, d.indexType ? 'uint32' : 'uint16');
-			pass.drawIndexed(d.vertexCount, d.instanceCount);
+			// Indices a shader of this batch wrote are read where they are, on the GPU.
+			const onGpu = bytes && this.residentRange(d.indexAddr, bytes);
+			if (onGpu && onGpu.size >= bytes) {
+				pass.setIndexBuffer(onGpu.buffer, format, onGpu.offset, bytes);
+			} else {
+				const data = this.kyty.readShaderMemory(d.indexAddr, bytes);
+				const buffer = this.device.createBuffer({ size: Math.max(4, (bytes + 3) & ~3), usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST, mappedAtCreation: true });
+				new Uint8Array(buffer.getMappedRange()).set(data);
+				buffer.unmap();
+				pass.setIndexBuffer(buffer, format);
+			}
+			if (indirect) indirect.issue(pass, pipeline.getBindGroupLayout(0));
+			else pass.drawIndexed(d.vertexCount, d.instanceCount);
+		} else if (indirect) {
+			indirect.issue(pass, pipeline.getBindGroupLayout(0));
 		} else {
 			pass.draw(d.vertexCount, d.instanceCount);
 		}
@@ -961,6 +1145,70 @@ struct Out { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 }
 
 const COMPARE = ['never', 'less', 'equal', 'less-equal', 'greater', 'not-equal', 'greater-equal', 'always'];
+
+// Indirect draws a frame may make before the rest are dropped (each record is a WebGPU draw).
+const MAX_INDIRECT_DRAWS = 4096;
+
+// The user-data registers an indirect draw writes (DRAW_INDIRECT's vertex offset, first instance,
+// first index and draw number destinations) and the record word each gets: [register, word]
+// with word -1 for the draw number. Records are Vulkan's indirect commands: vertex count,
+// instance count, first vertex, first instance; or index count, instance count, first index,
+// vertex offset, first instance.
+export function indirectPatches(regs, indexed, value) {
+	const [vertex, instance, index, draw] = regs ?? [];
+	const out = [];
+	if (vertex) out.push([vertex, value(indexed ? 3 : 2)]);
+	if (instance) out.push([instance, value(indexed ? 4 : 3)]);
+	if (indexed && index) out.push([index, value(2)]);
+	if (draw) out.push([draw, value(-1)]);
+	return out;
+}
+
+// SH register offset (pm4.h) -> the user-data slot it is: SPI_SHADER_USER_DATA_GS_0.. (the
+// vertex shader's, s8 up) or SPI_SHADER_USER_DATA_PS_0... null for any other register
+// (SH_NOP 0x280 means none).
+export function userDataSlot(reg) {
+	if (reg >= 0x8C && reg < 0x8C + 32) return { stage: 'vs', slot: reg - 0x8C };
+	if (reg >= 0xC && reg < 0xC + 32) return { stage: 'ps', slot: reg - 0xC };
+	return null;
+}
+
+// GPU-written indirect draw records to WebGPU draw arguments (see GpuWeb.prepareIndirect).
+const INDIRECT_WGSL = `
+struct Params {
+	count: u32, stride: u32, src: u32, words: u32,
+	countAt: u32, slotWords: u32, edits: u32, indexed: u32,
+	edit: array<vec4<u32>, 8>, // x: record word (0xffffffff: the draw number), y: dword of the draw's data
+}
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read> src: array<u32>;
+@group(0) @binding(2) var<storage, read> counts: array<u32>;
+@group(0) @binding(3) var<storage, read_write> dst: array<u32>;
+@group(0) @binding(4) var<storage, read_write> data: array<u32>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+	let i = id.x;
+	if (i >= p.count) { return; }
+	var n = p.count;
+	if (p.countAt != 0xffffffffu) { n = min(n, counts[p.countAt]); }
+	let r = p.src + i * p.stride;
+	let o = i * p.words;
+	let live = i < n;
+	dst[o] = select(0u, src[r], live);
+	dst[o + 1u] = select(0u, src[r + 1u], live);
+	if (p.indexed != 0u) {
+		dst[o + 2u] = src[r + 2u];
+		dst[o + 3u] = 0u;
+		dst[o + 4u] = 0u;
+	} else {
+		dst[o + 2u] = 0u;
+		dst[o + 3u] = 0u;
+	}
+	for (var k = 0u; k < p.edits; k++) {
+		let q = p.edit[k];
+		data[i * p.slotWords + q.y] = select(src[r + q.x], i, q.x == 0xffffffffu);
+	}
+}`;
 
 // The colour formats probeFormats asks about: every one a T# or colour target maps to.
 const PROBED_FORMATS = ['r8unorm', 'r8snorm', 'r8uint', 'r8sint', 'rg8unorm', 'rg8snorm', 'rg8uint', 'rg8sint',

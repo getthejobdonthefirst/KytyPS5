@@ -213,6 +213,61 @@ try {
 		`rg16float ${direct.tier1 ? 'stored directly' : 'needs a stand-in'} on this GPU), bound directly and through stand-ins, ` +
 		'and the flipped one is on screen');
 
+	// Indirect draws and dispatches (make_indirect_test.py): arguments a compute shader wrote are
+	// used on the GPU (a dispatch, and a draw whose offsets reach the vertex shader through its
+	// user data while WebGPU starts at vertex 0), records in guest memory are read by the page,
+	// and a dispatch counted in threads stops at its last thread. Cells of the 4x4 grid hold one
+	// triangle each, coloured by the draw that put it there.
+	await page.evaluate(() => { document.getElementById('log').textContent = ''; });
+	await page.selectOption('#program', 'indirect_test.elf');
+	await page.waitForFunction(() => /Loaded indirect_test[\s\S]*(exited|Error|crashed)/.test(document.getElementById('log').textContent), null, { timeout: 30000 });
+	await page.waitForTimeout(300);
+	const indirect = await page.evaluate(async () => {
+		const g = window.kytyGpu, at = 0x800000000 + 0x2000;
+		const words = (offset, n) => [...new Uint32Array(window.kyty.readShaderMemory(at + offset, n * 4).slice().buffer)];
+		const t = g.targets.get(at + 0x1000);
+		const c = document.getElementById('screen');
+		return { errors: [...g.drawErrors], stats: g.stats, log: document.getElementById('log').textContent,
+			target: t ? { format: t.format, width: t.width, height: t.height, data: [...(await g.readTarget(t)).data] } : null,
+			out: words(0xD00, 8), out2: words(0xE00, 16),
+			screen: [c.width, c.height, ...c.getContext('2d').getImageData(48, 114, 1, 1).data] };
+	});
+	assert.deepStrictEqual(indirect.errors, [], 'no draw or dispatch was skipped');
+	assert.match(indirect.log, /exited with code 263/, indirect.log);
+	assert.deepStrictEqual(indirect.out, [0x100, 0x101, 0x102, 0x103, 0x104, 0x105, 0x106, 0x107], 'two groups from the GPU-written arguments');
+	assert.deepStrictEqual(indirect.out2, [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0], 'ten threads');
+	assert.deepStrictEqual([indirect.stats.indirectDispatchesOnGpu, indirect.stats.indirectDrawsOnGpu, indirect.stats.indirectDraws],
+		[1, 1, 1], 'A and the dispatch on the GPU, B read by the page');
+	assert.deepStrictEqual([indirect.target?.format, indirect.target?.width, indirect.target?.height], ['rgba8unorm', 128, 128]);
+	const COLOURS = { '255,0,0': 'red', '0,255,0': 'green', '0,0,255': 'blue' };
+	const wanted = { 1: 'red', 2: 'red', 4: 'green', 7: 'green', 8: 'green', 9: 'blue', 10: 'blue', 12: 'blue', 13: 'blue' };
+	for (let cell = 0; cell < 16; cell++) {
+		const cx = 16 + 32 * (cell & 3), cy = 112 - 32 * (cell >> 2);
+		const seen = new Map();
+		let minX = 999, maxX = -1, minY = 999, maxY = -1;
+		for (let y = cy - 16; y < cy + 16; y++) {
+			for (let x = cx - 16; x < cx + 16; x++) {
+				const i = (y * 128 + x) * 4, rgb = indirect.target.data.slice(i, i + 3);
+				if (!rgb[0] && !rgb[1] && !rgb[2]) continue;
+				const name = COLOURS[rgb.join(',')] ?? rgb.join(',');
+				seen.set(name, (seen.get(name) ?? 0) + 1);
+				minX = Math.min(minX, x), maxX = Math.max(maxX, x), minY = Math.min(minY, y), maxY = Math.max(maxY, y);
+			}
+		}
+		if (!wanted[cell]) {
+			assert.strictEqual(seen.size, 0, `cell ${cell} stays empty: ${JSON.stringify([...seen])}`);
+			continue;
+		}
+		assert.deepStrictEqual([...seen.keys()], [wanted[cell]], `cell ${cell}`);
+		const count = seen.get(wanted[cell]);
+		assert.ok(count > 100 && count < 160, `cell ${cell}: ${count} pixels`);
+		assert.ok(minX >= cx - 9 && maxX <= cx + 8 && minY >= cy - 9 && maxY <= cy + 8, `cell ${cell}: the triangle from vertices 0-2 (${minX}-${maxX}, ${minY}-${maxY})`);
+		const i = ((cy + 2) * 128 + cx) * 4;
+		assert.strictEqual(COLOURS[indirect.target.data.slice(i, i + 3).join(',')], wanted[cell], `cell ${cell}: centre`);
+	}
+	assert.deepStrictEqual(indirect.screen, [128, 128, 255, 0, 0, 255], 'the flipped target is on screen');
+	console.log('OK: indirect draws and dispatches, from GPU-written arguments and from guest memory, and a dispatch counted in threads');
+
 	// Sound: the one-second tone the program outputs through sceAudioOut (188 outputs of 256
 	// frames) is scheduled on the page's AudioContext, and an analyser behind the volume control
 	// hears it: the left channel peaks at a quarter of full scale.

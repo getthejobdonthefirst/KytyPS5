@@ -605,7 +605,8 @@ variable per element used, since naga can only sample through an array element, 
 store. KytyPS5 declares storage images without a format, which WGSL needs, so
 `translate_with` takes a list of `binding element format` entries that the page fills in from
 each image's T#, and sets read, write or read-write access from what the shader does with it.
-`src/gpu_web.mjs` ties the two together for WebGPU, caches the results and drops clip distances on
+Storage buffers a shader never writes are made read-only, since WebGPU vertex shaders can't have
+writable ones. `src/gpu_web.mjs` ties the two together for WebGPU, caches the results and drops clip distances on
 devices without the `clip-distances` feature.
 
 `gpu.html` is the self test. Hand-assembled RDNA2 shaders go through the whole path: a vertex
@@ -644,8 +645,9 @@ textures, resource arrays indexed at run time, and WebGPU's limit of 8 storage b
 
 The PM4 front end in `hle_kernel.cpp` keeps the SH, context and uconfig registers that
 `SET_SH_REG`, `SET_CONTEXT_REG` and `SET_UCONFIG_REG` write (and their indirect forms), plus
-`INDEX_BASE`, `INDEX_TYPE` and `NUM_INSTANCES`. Each `DRAW_INDEX_AUTO` or `DRAW_INDEX_2`
-snapshots what a draw needs: the NGG vertex shader (`SPI_SHADER_PGM_*_ES`) and pixel shader
+`INDEX_BASE`, `INDEX_TYPE`, `INDEX_BUFFER_SIZE`, `NUM_INSTANCES`, `SET_BASE` and `CLEAR_STATE`.
+Each `DRAW_INDEX_AUTO`, `DRAW_INDEX_2`, `DRAW_INDEX_OFFSET_2`, `DRAW_INDEX_MULTI_INST` or
+indirect draw (below) snapshots what a draw needs: the NGG vertex shader (`SPI_SHADER_PGM_*_ES`) and pixel shader
 addresses and user data, the pixel shader input setup, all eight colour targets (`CB_COLORn_*`)
 with their blending (`CB_BLENDn_CONTROL`, `CB_BLEND_*`) and write masks (`CB_TARGET_MASK`), the
 colour export setup (`CB_SHADER_MASK`, `SPI_SHADER_COL_FORMAT`), the viewport, the primitive
@@ -725,8 +727,26 @@ The "GPU scissor, stencil and two render targets test" (`guest/make_raster_test.
 `tests/raster_test.mjs`) draws once with a scissor that writes stencil, then once through the
 stencil test into two targets; only the left half of its triangle may end up coloured in either.
 
+Indirect draws and dispatches (`DRAW_INDIRECT`, `DRAW_INDEX_INDIRECT`, their `_MULTI` forms with
+a count in the packet or in memory, and `DISPATCH_INDIRECT`) read their arguments from the
+address `SET_BASE` gave, as KytyPS5's `DrawIndirectMulti` does. The hardware hands the draw's
+bases to the shader only through user SGPRs the packet names (vertex offset, instance offset,
+first index, draw index), so each record is drawn with those words of its user data patched.
+Arguments in guest memory are read when the batch is drawn and become one draw per record
+(at most 4096). Arguments a compute shader of the same batch wrote are still on the GPU, so a
+small compute pass turns each record into WebGPU's indirect layout and writes its patched user
+data, and the draws use `drawIndirect` / `drawIndexedIndirect` (a record past the count draws
+nothing); `DISPATCH_INDIRECT` uses `dispatchWorkgroupsIndirect` the same way. Dispatches whose
+initiator counts threads rather than groups are compiled with KytyPS5's thread-dimension
+masking. Vertex shaders take their user data from s8, as KytyPS5's pipeline cache sets them up
+(s2 and s3 carry NGG system values). The "GPU indirect draws and dispatches test"
+(`guest/make_indirect_test.py`, `tests/indirect_test.mjs`) has a compute shader copy draw and
+dispatch arguments into place, dispatches through them, draws from them and from arguments in
+memory (with a count, an index buffer and instances), and dispatches 10 threads in groups of 8;
+the browser test checks each cell it draws and the values it writes.
+
 Not done yet: colour targets of different sizes, separate back-face stencil masks, dual-source
-blending, colour targets with unusual channel orders, shaders that write integer targets, indirect dispatches,
+blending, colour targets with unusual channel orders, shaders that write integer targets,
 depth buffer arrays, and copying render targets back to guest memory for games that read them
 on the CPU.
 

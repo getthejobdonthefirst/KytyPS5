@@ -438,6 +438,81 @@ fn type_storage_images(
     Ok(())
 }
 
+/// Marks storage buffers no statement writes as read-only. KytyPS5's SPIR-V leaves them
+/// writable, which WebGPU refuses in vertex shaders (and a read-only buffer counts against no
+/// writable-storage limit elsewhere). A store through a function argument, whose buffer this
+/// walk can't see, leaves every buffer as it was.
+fn read_only_buffers(module: &mut naga::Module) {
+    use naga::{AddressSpace, Expression, Handle, StorageAccess, Statement};
+    use std::collections::HashSet;
+    // The variable a pointer expression points into: Ok(Some(global)), Ok(None) for a local
+    // one, Err(()) when it can't tell.
+    fn root(exprs: &naga::Arena<Expression>, mut e: Handle<Expression>) -> Result<Option<Handle<naga::GlobalVariable>>, ()> {
+        loop {
+            match exprs[e] {
+                Expression::Access { base, .. } | Expression::AccessIndex { base, .. } => e = base,
+                Expression::GlobalVariable(g) => return Ok(Some(g)),
+                Expression::LocalVariable(_) => return Ok(None),
+                _ => return Err(()),
+            }
+        }
+    }
+    fn walk(block: &naga::Block, exprs: &naga::Arena<Expression>, written: &mut HashSet<Handle<naga::GlobalVariable>>) -> Result<(), ()> {
+        for stmt in block.iter() {
+            let pointers: Vec<Handle<Expression>> = match *stmt {
+                Statement::Store { pointer, .. } | Statement::Atomic { pointer, .. } => vec![pointer],
+                Statement::CooperativeStore { target, .. } => vec![target],
+                Statement::Call { ref arguments, .. } => {
+                    // A pointer handed to a function may be written there.
+                    arguments.iter().copied().filter(|&a| matches!(exprs[a], Expression::Access { .. }
+                        | Expression::AccessIndex { .. } | Expression::GlobalVariable(_) | Expression::FunctionArgument(_))).collect()
+                }
+                Statement::Block(ref child) => {
+                    walk(child, exprs, written)?;
+                    continue;
+                }
+                Statement::If { ref accept, ref reject, .. } => {
+                    walk(accept, exprs, written)?;
+                    walk(reject, exprs, written)?;
+                    continue;
+                }
+                Statement::Switch { ref cases, .. } => {
+                    for case in cases {
+                        walk(&case.body, exprs, written)?;
+                    }
+                    continue;
+                }
+                Statement::Loop { ref body, ref continuing, .. } => {
+                    walk(body, exprs, written)?;
+                    walk(continuing, exprs, written)?;
+                    continue;
+                }
+                _ => continue,
+            };
+            for pointer in pointers {
+                if let Some(g) = root(exprs, pointer)? {
+                    written.insert(g);
+                }
+            }
+        }
+        Ok(())
+    }
+    let mut written = HashSet::new();
+    let functions = module.functions.iter().map(|(_, f)| f).chain(module.entry_points.iter().map(|e| &e.function));
+    for fun in functions {
+        if walk(&fun.body, &fun.expressions, &mut written).is_err() {
+            return;
+        }
+    }
+    for (handle, var) in module.global_variables.iter_mut() {
+        if let AddressSpace::Storage { ref mut access } = var.space {
+            if access.contains(StorageAccess::STORE) && !written.contains(&handle) {
+                *access = StorageAccess::LOAD;
+            }
+        }
+    }
+}
+
 /// WebGPU texture format names -> naga storage formats.
 fn storage_format(name: &str) -> Option<naga::StorageFormat> {
     use naga::StorageFormat as F;
@@ -562,6 +637,7 @@ fn run(spirv: &[u8], binding_base: u32, formats: &str) -> Result<String, String>
     };
     let mut module = naga::front::spv::parse_u8_slice(spirv, &options).map_err(|e| format!("SPIR-V: {e:?}"))?;
     let bindings = split_resource_arrays(&mut module, binding_base, &formats)?;
+    read_only_buffers(&mut module);
     let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
         .validate(&module)
         .map_err(|e| format!("validation: {e:?}"))?;
