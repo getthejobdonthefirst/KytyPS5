@@ -625,8 +625,13 @@ detiled on the CPU with KytyPS5's own tiling tables (`graphics/guest_gpu/tile.cp
 way KytyPS5's `gpu_tiler_*.comp` shaders do, then uploaded with WebGPU. The formats follow
 KytyPS5's Vulkan format table wherever WebGPU has the same one: 8, 16 and 32-bit channels as
 UNorm, SNorm, UInt, SInt or float (one, two or four of them), 11:11:10 and 9:9:9:5 float,
-10:10:10:2, sRGB, and BC1 to BC7, with DST_SEL swizzles applied to RGBA8. 16-bit UNorm and SNorm
-channels become half floats, since WebGPU needs an optional feature for them. Whole mip chains are read,
+10:10:10:2, sRGB, and BC1 to BC7. 16-bit UNorm and SNorm channels become half floats, since
+WebGPU needs an optional feature for them. BC textures stay compressed where the device has
+`texture-compression-bc` (and `-sliced-3d` for 3D ones); elsewhere, as on many ARM Chromebooks,
+they are decoded on the CPU with [bcdec](third_party/bcdec/README.md) into RGBA8 (BC1, BC2, BC3,
+BC7), R8 or RG8 (BC4, BC5) or RGBA16F (BC6H). DST_SEL is applied to RGBA8 texels as they are
+read; other formats get it as a view swizzle (`texture-component-swizzle`, Chrome 143 and
+later), and are read unswizzled on browsers without it. Whole mip chains are read,
 laid out as KytyPS5's `TileGetTiledTextureLayout` and `TileGetTextureSize` describe them (each
 layer or slice holds the tail block first, then the levels from the smallest to level 0, linear
 rows padded to 256 bytes), and the view follows the T#'s `BASE_LEVEL`, `LAST_LEVEL`,
@@ -640,7 +645,8 @@ anisotropy, and `DEPTH_COMPARE_FUNC` for shaders that compare depth. WebGPU has 
 colours, LOD bias or unnormalized coordinates. `tests/texture_test.mjs` checks linear and tiled
 reads against the tiler's swizzle, a 256x256 Standard4KB chain of 9 levels and 3 layers against
 offsets captured from KytyPS5's tiler, a cube, a linear mip chain, a linear 3D texture, 16-bit
-normalized channels and 32-bit integers.
+normalized channels, 32-bit integers, and BC1, BC4 and BC6H kept as blocks or decoded; the browser
+test reads BC1 and BC4 textures back from the GPU both ways.
 
 Not done yet: image atomics (WebGPU has none), 1D storage images, 1D arrays, multisampled
 textures, resource arrays indexed at run time, and WebGPU's limit of 8 storage buffers per stage.

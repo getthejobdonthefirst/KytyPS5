@@ -236,6 +236,8 @@ emscripten::val ReadTextureJs(const emscripten::val& words_js, const emscripten:
 		levels.call<void>("push", l);
 	}
 	out.set("levels", levels);
+	out.set("swizzle", texture.swizzle);
+	out.set("decoded", texture.decoded);
 	return out;
 }
 
@@ -604,4 +606,5 @@ EMSCRIPTEN_BINDINGS(kyty_shader) {
 	emscripten::function("readTexture", &ReadTextureJs);
 	emscripten::function("readTexture", +[](const emscripten::val& words) { return ReadTextureJs(words, emscripten::val::undefined()); });
 	emscripten::function("hashGuestMemory", &HashGuestMemory);
+	emscripten::function("setTextureCompression", &KytyWeb::SetTextureCompression);
 }

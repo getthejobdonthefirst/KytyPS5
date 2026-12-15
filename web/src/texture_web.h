@@ -25,12 +25,21 @@ struct TextureData {
 	std::string               view      = "2d";    // view dimension: 1d, 2d, 2d-array or 3d
 	std::vector<uint8_t>      data;                // the first level's first slice
 	std::vector<TextureLevel> levels;              // the T#'s view levels, BASE_LEVEL first
+	// What the T#'s DST_SEL still asks of a view of the texture, as WebGPU's swizzle (r, g, b, a,
+	// 0, 1 for red, green, blue, alpha and the constants): "rgba" when nothing does, or when the
+	// texels were reordered while read.
+	std::string               swizzle = "rgba";
+	bool                      decoded = false;     // BC blocks decoded here (SetTextureCompression)
 	uint64_t                  source_address = 0, source_size = 0; // the guest bytes it was read from
 	uint64_t                  source_hash = 0;                     // XXH3 of those bytes
 	std::string               error;
 };
 
 void SetTextureGuestRead(GuestRead read);
+// Whether the page's WebGPU device takes BC textures (texture-compression-bc) and 3D ones
+// (texture-compression-bc-sliced-3d). ReadTexture decodes the ones it can't take: BC1-3 and BC7
+// to RGBA8, BC4 and BC5 to R8 and RG8, BC6H to RGBA16F. Both are true until set.
+void SetTextureCompression(bool bc, bool bc_3d);
 // words: the eight DWORDs of a T#. shader_dimension: how the shader declares the image, as
 // ShaderRecompiler::Decoder::ImageDimension (0 = unknown: from the T#'s type).
 bool ReadTexture(const uint32_t* words, TextureData& out, int shader_dimension = 0);

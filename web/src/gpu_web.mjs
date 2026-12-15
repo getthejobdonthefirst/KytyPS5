@@ -14,7 +14,8 @@ export class GpuWeb {
 		const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'low-power' });
 		if (!adapter) throw new Error('WebGPU found no usable GPU adapter.');
 		const wanted = ['clip-distances', 'rg11b10ufloat-renderable', 'depth32float-stencil8', 'float32-filterable',
-			'texture-formats-tier1', 'texture-formats-tier2', 'bgra8unorm-storage', 'subgroups', 'subgroup-size-control']
+			'texture-formats-tier1', 'texture-formats-tier2', 'bgra8unorm-storage', 'subgroups', 'subgroup-size-control',
+			'texture-compression-bc', 'texture-compression-bc-sliced-3d', 'texture-component-swizzle']
 			.filter((f) => adapter.features.has(f));
 		// The adapter's own limits where they pass WebGPU's defaults: primitive shaders use up to
 		// 64 KB of workgroup memory (their LDS), and big draws want big storage buffers.
@@ -72,6 +73,8 @@ export class GpuWeb {
 			? { min: info.subgroupMinSize || 0, max: info.subgroupMaxSize || 0 } : null;
 		// With subgroup-size-control (newer browsers), a compute shader can ask for a size in that range.
 		this.subgroupSizeControl = !!this.subgroups && device.features.has('subgroup-size-control');
+		// Texture views can apply a T#'s DST_SEL (texture-component-swizzle, Chrome 143 and later).
+		this.componentSwizzle = device.features.has('texture-component-swizzle');
 		// The most a primitive shader draw's records take before it is split into several dispatches.
 		this.meshRecordsBudget = MESH_RECORDS_BYTES;
 		this.reset(kyty);
@@ -81,6 +84,9 @@ export class GpuWeb {
 	// targets and counters. The WebGPU device is kept, since browsers limit how many a page makes.
 	reset(kyty) {
 		this.kyty = kyty;
+		// BC textures the device can't take are decoded while they are read (ARM GPUs mostly).
+		kyty?.setTextureCompression?.(this.device.features.has('texture-compression-bc'),
+			this.device.features.has('texture-compression-bc-sliced-3d'));
 		for (const t of this.targets?.values() ?? []) t.texture.destroy();
 		this.cache = new Map();
 		for (const t of this.depthTargets?.values() ?? []) t.texture.destroy();
@@ -1238,7 +1244,14 @@ struct Out { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 			this.device.queue.writeTexture({ texture, mipLevel }, level.data, { bytesPerRow: level.bytesPerRow, rowsPerImage: level.rows },
 				[level.columns * block, level.rows * block, level.slices]);
 		});
-		const view = texture.createView({ dimension: t.view });
+		// DST_SEL that the texels don't already reflect goes to the view where WebGPU can swizzle.
+		const swizzle = t.swizzle && t.swizzle !== 'rgba' ? t.swizzle : null;
+		if (swizzle) {
+			const counter = this.componentSwizzle ? 'swizzledViews' : 'swizzlesIgnored';
+			this.stats[counter] = (this.stats[counter] || 0) + 1;
+		}
+		if (t.decoded) this.stats.decodedTextures = (this.stats.decodedTextures || 0) + 1;
+		const view = texture.createView({ dimension: t.view, ...(swizzle && this.componentSwizzle ? { swizzle } : {}) });
 		this.textures.set(key, { texture, view, address: t.sourceAddress, size: t.sourceSize, hash: t.sourceHash, batch: this.batch });
 		this.stats.textureUploads = (this.stats.textureUploads || 0) + 1;
 		return view;

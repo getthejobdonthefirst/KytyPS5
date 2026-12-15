@@ -2,7 +2,8 @@
 // SwiftShader) and checks what reached the screen: draws 1-3 leave full red only if depth testing
 // and blending work, and draw 4 copies that target into a second one by sampling it as a texture,
 // which is the buffer the program flips to. Then the compute and raster test programs, a depth
-// buffer read as a texture, compute shaders that write textures (storage images), indirect draws
+// buffer read as a texture, compressed (BC) textures kept as blocks and decoded on the CPU,
+// compute shaders that write textures (storage images), indirect draws
 // and dispatches, shaders that use whole-wave operations (with and without subgroups), primitive
 // (NGG) vertex shaders run as compute work, the sound test program, and a program that calls a
 // function the browser build doesn't have, with and without skipping it.
@@ -156,6 +157,80 @@ try {
 	assert.strictEqual(depthRead.values[3], 0.25, 'load');
 	assert.strictEqual(depthRead.copies, 1, 'one float copy');
 	console.log(`OK: a rendered depth buffer read as a texture (compare, filtered through ${depthRead.copyFormat}, load)`);
+
+	// Compressed (BC) textures: a 256x8 BC1 texture (blocks red, green / blue, white) and a BC4
+	// one (all 200), read with textureLoad. As blocks where the device takes BC (SwiftShader
+	// does), decoded on the CPU when the page says it doesn't (as on many ARM Chromebooks), and a
+	// DST_SEL that reorders channels: in the view's swizzle for blocks, in the texels when decoded.
+	const bc = await page.evaluate(async () => {
+		const g = window.kytyGpu, dev = g.device, kyty = g.kyty;
+		const base = 0x500000000, words = new Uint32Array(384), dv = new DataView(words.buffer);
+		for (let by = 0; by < 2; by++) for (let bx = 0; bx < 64; bx++)
+			dv.setUint16((by * 64 + bx) * 8, [[0xf800, 0x07e0], [0x001f, 0xffff]][by][bx < 32 ? 0 : 1], true);
+		for (let b = 0; b < 64; b++) { dv.setUint8(1024 + b * 8, 200); dv.setUint8(1024 + b * 8 + 1, 200); }
+		kyty.setShaderMemory(base, words);
+		const tsharp = (address, height, format, dstSel) => [address / 256 >>> 0, (address / 256 / 2 ** 32) | (format << 20) | (3 << 30),
+			(255 >> 2) | ((height - 1) << 14), (dstSel[0] | (dstSel[1] << 3) | (dstSel[2] << 6) | (dstSel[3] << 9) | (9 << 28)) >>> 0, 0, 0, 0, 0];
+		// Read in a pixel shader, as games do: SwiftShader's compute shaders read BC textures as zeros.
+		const module = dev.createShaderModule({ code: `
+@group(0) @binding(0) var t: texture_2d<f32>;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+	let p = array(vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3));
+	return vec4f(p[i], 0, 1);
+}
+@fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+	let at = array(vec2i(1, 1), vec2i(161, 1), vec2i(1, 5), vec2i(161, 5));
+	return textureLoad(t, at[u32(pos.x)], 0);
+}` });
+		const pipeline = dev.createRenderPipeline({ layout: 'auto', vertex: { module, entryPoint: 'vs' },
+			fragment: { module, entryPoint: 'fs', targets: [{ format: 'rgba8unorm' }] } });
+		const load = async (image) => {
+			dev.pushErrorScope('validation');
+			const target = dev.createTexture({ size: [4, 1], format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+			const staging = dev.createBuffer({ size: 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+			const encoder = dev.createCommandEncoder();
+			const view = g.textureView(image, { kind: 'f32', sampled: false });
+			const pass = encoder.beginRenderPass({ colorAttachments: [{ view: target.createView(), loadOp: 'clear', storeOp: 'store' }] });
+			pass.setPipeline(pipeline);
+			pass.setBindGroup(0, dev.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: view }] }));
+			pass.draw(3);
+			pass.end();
+			encoder.copyTextureToBuffer({ texture: target }, { buffer: staging, bytesPerRow: 256 }, [4, 1, 1]);
+			dev.queue.submit([encoder.finish()]);
+			const error = await dev.popErrorScope();
+			await staging.mapAsync(GPUMapMode.READ);
+			const v = [...new Uint8Array(staging.getMappedRange().slice(0))];
+			target.destroy();
+			return { error: error?.message ?? null, texels: [0, 1, 2, 3].map((i) => v.slice(i * 4, i * 4 + 4).join(',')) };
+		};
+		const stats = () => ({ uploads: g.stats.textureUploads ?? 0, decoded: g.stats.decodedTextures ?? 0,
+			swizzled: g.stats.swizzledViews ?? 0, ignored: g.stats.swizzlesIgnored ?? 0, errors: g.stats.textureErrors ?? 0 });
+		const result = { native: dev.features.has('texture-compression-bc'), swizzle: g.componentSwizzle, before: stats() };
+		result.blocks = await load({ dimension: 3, tsharp: tsharp(base, 8, 169, [4, 5, 6, 7]) });
+		result.blocksBgra = await load({ dimension: 3, tsharp: tsharp(base, 8, 169, [6, 5, 4, 7]) });
+		result.bc4 = await load({ dimension: 3, tsharp: tsharp(base + 1024, 4, 175, [4, 4, 4, 1]) });
+		kyty.setTextureCompression(false, false);
+		result.decodedBgra = await load({ dimension: 3, tsharp: tsharp(base, 8, 170, [6, 5, 4, 7]) }); // kBc1Srgb
+		kyty.setTextureCompression(dev.features.has('texture-compression-bc'), dev.features.has('texture-compression-bc-sliced-3d'));
+		result.after = stats();
+		return result;
+	});
+	{
+		const rgba = ['255,0,0,255', '0,255,0,255', '0,0,255,255', '255,255,255,255'];
+		const bgra = ['0,0,255,255', '0,255,0,255', '255,0,0,255', '255,255,255,255'];
+		for (const k of ['blocks', 'blocksBgra', 'bc4', 'decodedBgra']) assert.strictEqual(bc[k].error, null, `${k}: no WebGPU validation error`);
+		assert.deepStrictEqual(bc.blocks.texels, rgba, 'BC1');
+		// Kept as blocks, BGRA needs the view's swizzle; decoded, the texels are reordered.
+		assert.deepStrictEqual(bc.blocksBgra.texels, bc.swizzle || !bc.native ? bgra : rgba, 'BC1 through a BGRA DST_SEL');
+		assert.deepStrictEqual(bc.bc4.texels, Array(4).fill(bc.swizzle ? '200,200,200,255' : '200,0,0,255'), 'BC4 read as (r, r, r, 1)');
+		assert.deepStrictEqual(bc.decodedBgra.texels, bgra, 'BC1 sRGB decoded with a BGRA DST_SEL (sRGB 255 and 0 stay)');
+		const d = Object.fromEntries(Object.keys(bc.after).map((k) => [k, bc.after[k] - bc.before[k]]));
+		const swizzles = bc.native ? 2 : 1; // BGRA blocks, and BC4's (r, r, r, 1) either way
+		assert.deepStrictEqual(d, { uploads: 4, decoded: bc.native ? 1 : 4, swizzled: bc.swizzle ? swizzles : 0,
+			ignored: bc.swizzle ? 0 : swizzles, errors: 0 });
+		console.log(`OK: compressed (BC1, BC4) textures ${bc.native ? 'as blocks and ' : ''}decoded on the CPU, ` +
+			`DST_SEL ${bc.swizzle ? 'through view swizzles' : 'without view swizzles (not supported here)'}`);
+	}
 
 	// Compute shaders writing textures (make_storage_test.py): A (rgba8unorm, then flipped), B
 	// (rg16float) and C (r32uint read through a sampled binding and written back), first bound as

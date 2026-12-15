@@ -10,6 +10,11 @@
 #define XXH_INLINE_ALL
 #include "xxhash.h"
 
+#define BCDEC_IMPLEMENTATION
+#define BCDEC_STATIC
+#define BCDEC_BC4BC5_PRECISE
+#include "third_party/bcdec/bcdec.h"
+
 #include <emscripten/bind.h>
 #include <emscripten/val.h>
 
@@ -102,6 +107,70 @@ constexpr std::array kFormats {
 };
 
 GuestRead g_read = nullptr;
+bool      g_bc = true, g_bc_3d = true;
+
+// A BC format's decoded form: its WebGPU format, bytes per texel, and the block decoder.
+struct BcDecode {
+	BufferFormat format;
+	const char*  name;
+	uint32_t     texel_bytes;
+	void (*decode)(const uint8_t* block, uint8_t* texels); // 4x4 texels, rows of 4 * texel_bytes
+};
+constexpr uint32_t kHalfOne = 0x3c00u;
+void DecodeBc6(const uint8_t* block, uint8_t* texels, int is_signed) {
+	uint16_t rgb[16 * 3];
+	bcdec_bc6h_half(block, rgb, 4 * 3, is_signed);
+	auto* out = reinterpret_cast<uint16_t*>(texels);
+	for (int i = 0; i < 16; ++i) {
+		out[i * 4 + 0] = rgb[i * 3 + 0];
+		out[i * 4 + 1] = rgb[i * 3 + 1];
+		out[i * 4 + 2] = rgb[i * 3 + 2];
+		out[i * 4 + 3] = kHalfOne;
+	}
+}
+constexpr std::array kBcDecodes {
+    BcDecode {BufferFormat::kBc1UNorm, "rgba8unorm", 4, [](const uint8_t* b, uint8_t* t) { bcdec_bc1(b, t, 16); }},
+    BcDecode {BufferFormat::kBc1Srgb, "rgba8unorm-srgb", 4, [](const uint8_t* b, uint8_t* t) { bcdec_bc1(b, t, 16); }},
+    BcDecode {BufferFormat::kBc2UNorm, "rgba8unorm", 4, [](const uint8_t* b, uint8_t* t) { bcdec_bc2(b, t, 16); }},
+    BcDecode {BufferFormat::kBc2Srgb, "rgba8unorm-srgb", 4, [](const uint8_t* b, uint8_t* t) { bcdec_bc2(b, t, 16); }},
+    BcDecode {BufferFormat::kBc3UNorm, "rgba8unorm", 4, [](const uint8_t* b, uint8_t* t) { bcdec_bc3(b, t, 16); }},
+    BcDecode {BufferFormat::kBc3Srgb, "rgba8unorm-srgb", 4, [](const uint8_t* b, uint8_t* t) { bcdec_bc3(b, t, 16); }},
+    BcDecode {BufferFormat::kBc4UNorm, "r8unorm", 1, [](const uint8_t* b, uint8_t* t) { bcdec_bc4(b, t, 4, 0); }},
+    BcDecode {BufferFormat::kBc4SNorm, "r8snorm", 1, [](const uint8_t* b, uint8_t* t) { bcdec_bc4(b, t, 4, 1); }},
+    BcDecode {BufferFormat::kBc5UNorm, "rg8unorm", 2, [](const uint8_t* b, uint8_t* t) { bcdec_bc5(b, t, 8, 0); }},
+    BcDecode {BufferFormat::kBc5SNorm, "rg8snorm", 2, [](const uint8_t* b, uint8_t* t) { bcdec_bc5(b, t, 8, 1); }},
+    BcDecode {BufferFormat::kBc6UFloat, "rgba16float", 8, [](const uint8_t* b, uint8_t* t) { DecodeBc6(b, t, 0); }},
+    BcDecode {BufferFormat::kBc6SFloat, "rgba16float", 8, [](const uint8_t* b, uint8_t* t) { DecodeBc6(b, t, 1); }},
+    BcDecode {BufferFormat::kBc7UNorm, "rgba8unorm", 4, [](const uint8_t* b, uint8_t* t) { bcdec_bc7(b, t, 16); }},
+    BcDecode {BufferFormat::kBc7Srgb, "rgba8unorm-srgb", 4, [](const uint8_t* b, uint8_t* t) { bcdec_bc7(b, t, 16); }},
+};
+
+// A level of 4x4 blocks as texels: rows of `width` texels, cropped to the level's size.
+void DecodeBcLevel(const BcDecode& bc, TextureLevel& lv) {
+	const uint32_t block_bytes = lv.bytes_per_row / std::max(lv.columns, 1u);
+	const uint32_t row_bytes   = lv.width * bc.texel_bytes;
+	std::vector<uint8_t> out(static_cast<size_t>(row_bytes) * lv.height * lv.slices);
+	std::array<uint8_t, 16 * 8> texels {};
+	const uint32_t pitch = 4 * bc.texel_bytes;
+	for (uint32_t s = 0; s < lv.slices; ++s) {
+		const uint8_t* src = lv.data.data() + static_cast<size_t>(s) * lv.rows * lv.bytes_per_row;
+		uint8_t*       dst = out.data() + static_cast<size_t>(s) * row_bytes * lv.height;
+		for (uint32_t by = 0; by < lv.rows; ++by) {
+			for (uint32_t bx = 0; bx < lv.columns; ++bx) {
+				bc.decode(src + static_cast<size_t>(by) * lv.bytes_per_row + static_cast<size_t>(bx) * block_bytes, texels.data());
+				for (uint32_t y = 0; y < 4 && by * 4 + y < lv.height; ++y) {
+					const uint32_t x0 = bx * 4, count = std::min(4u, lv.width - std::min(lv.width, x0));
+					std::memcpy(dst + static_cast<size_t>(by * 4 + y) * row_bytes + static_cast<size_t>(x0) * bc.texel_bytes,
+					            texels.data() + y * pitch, static_cast<size_t>(count) * bc.texel_bytes);
+				}
+			}
+		}
+	}
+	lv.data          = std::move(out);
+	lv.rows          = lv.height;
+	lv.columns       = lv.width;
+	lv.bytes_per_row = row_bytes;
+}
 
 // The texture's guest bytes, read once in bulk; texels are copied out of it.
 struct Source {
@@ -122,6 +191,11 @@ struct Source {
 } // namespace
 
 void SetTextureGuestRead(GuestRead read) { g_read = read; }
+
+void SetTextureCompression(bool bc, bool bc_3d) {
+	g_bc    = bc;
+	g_bc_3d = bc && bc_3d;
+}
 
 std::string TextureFormatName(const uint32_t* words) {
 	ShaderTextureResource t {};
@@ -364,9 +438,27 @@ bool ReadTexture(const uint32_t* words, TextureData& out, int shader_dimension) 
 		}
 	}
 
-	if (web->swizzle) {
-		// DST_SEL: 0 zero, 1 one, 4..7 = R, G, B, A.
-		const std::array sel {t.DstSelX(), t.DstSelY(), t.DstSelZ(), t.DstSelW()};
+	// BC blocks the device can't take become texels.
+	const char* name = web->name;
+	bool        rgba8 = web->swizzle;
+	if (!g_bc || (volume && !g_bc_3d)) {
+		for (const auto& bc: kBcDecodes) {
+			if (bc.format != format) continue;
+			for (auto& lv: out.levels) DecodeBcLevel(bc, lv);
+			name        = bc.name;
+			rgba8       = bc.texel_bytes == 4;
+			out.decoded = true;
+		}
+	}
+
+	// DST_SEL: 0 zero, 1 one, 4..7 = R, G, B, A. RGBA8 texels are reordered here; other formats
+	// leave it to the view (WebGPU's texture-component-swizzle, where the device has it).
+	const std::array sel {t.DstSelX(), t.DstSelY(), t.DstSelZ(), t.DstSelW()};
+	if (!rgba8) {
+		out.swizzle.clear();
+		for (const auto c: sel) out.swizzle += c >= 4 && c <= 7 ? "rgba"[c - 4] : c == 1 ? '1' : '0';
+	}
+	if (rgba8) {
 		if (sel != std::array<uint8_t, 4> {4, 5, 6, 7}) {
 			for (auto& lv: out.levels) {
 				for (size_t i = 0; i + 4 <= lv.data.size(); i += 4) {
@@ -384,7 +476,7 @@ bool ReadTexture(const uint32_t* words, TextureData& out, int shader_dimension) 
 	out.height        = first.height;
 	out.bytes_per_row = first.bytes_per_row;
 	out.slices        = first.slices;
-	out.format        = web->name;
+	out.format        = name;
 	out.dimension     = volume ? "3d" : dim == kDim1D ? "1d" : "2d";
 	out.view          = volume ? "3d" : dim == kDim1D ? "1d" : dim == kDim2DArray ? "2d-array" : "2d";
 	out.data.assign(first.data.begin(), first.data.begin() + static_cast<ptrdiff_t>(first.rows) * first.bytes_per_row);

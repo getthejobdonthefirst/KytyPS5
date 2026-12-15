@@ -180,4 +180,56 @@ const pixels = (level) => new Uint32Array(level.data.buffer, level.data.byteOffs
 	check(px.every((v, i) => v === ints[i]), '32-bit UInt values');
 	console.log('16-bit UNorm/SNorm as half floats, 32-bit UInt: OK');
 }
+// BC textures: kept as blocks where the device takes them, decoded to texels (bcdec) where it
+// doesn't (setTextureCompression): a linear 256x8 BC1 texture whose block (bx, by) is all colour
+// (bx, by, 0) in RGB565, also read through a BGRA DST_SEL; BC4 UNorm and SNorm; a reserved BC6H
+// mode (black, alpha 1). DST_SEL that the texels don't already reflect comes back as the view's
+// swizzle.
+{
+	const W = 256, blocksX = W / 4;
+	const blocks = (rows, size, fill) => {
+		const mem = new Uint8Array(blocksX * rows * size), dv = new DataView(mem.buffer);
+		for (let by = 0; by < rows; by++) for (let bx = 0; bx < blocksX; bx++) fill(dv, (by * blocksX + bx) * size, bx, by);
+		return new Uint32Array(mem.buffer);
+	};
+	kyty.setShaderMemory(base, blocks(2, 8, (dv, o, bx, by) => dv.setUint16(o, ((bx & 31) << 11) | ((by & 63) << 5), true)));
+	kyty.setTextureCompression(true, true);
+	let t = kyty.readTexture(tsharp(base, W, 8, 0, undefined, 169), 3); // kBc1UNorm
+	check(t.ok && t.format === 'bc1-rgba-unorm' && !t.decoded && t.levels[0].columns === blocksX && t.levels[0].rows === 2,
+		'BC1 kept as blocks: ' + (t.error ?? JSON.stringify([t.format, t.levels[0].columns, t.levels[0].rows])));
+	kyty.setTextureCompression(false, false);
+	// The decoder scales 5 and 6 bit channels exactly (rounded), not by repeating bits.
+	const e5 = (v) => Math.round((v * 255) / 31), e6 = (v) => Math.round((v * 255) / 63);
+	for (const [dstSel, order] of [[[4, 5, 6, 7], [0, 1, 2]], [[6, 5, 4, 7], [2, 1, 0]]]) {
+		t = kyty.readTexture(tsharp(base, W, 8, 0, dstSel, 169), 3);
+		check(t.ok && t.format === 'rgba8unorm' && t.decoded && t.swizzle === 'rgba' && t.levels[0].bytesPerRow === W * 4 &&
+			t.levels[0].rows === 8 && t.levels[0].columns === W, 'BC1 decoded: ' + (t.error ?? JSON.stringify([t.format, t.swizzle])));
+		const d = t.levels[0].data;
+		let bad = 0;
+		for (let y = 0; y < 8; y++) {
+			for (let x = 0; x < W; x++) {
+				const i = (y * W + x) * 4, rgb = [e5((x >> 2) & 31), e6(y >> 2), 0];
+				if (d[i + order[0]] !== rgb[0] || d[i + order[1]] !== rgb[1] || d[i + order[2]] !== rgb[2] || d[i + 3] !== 255) bad++;
+			}
+		}
+		check(bad === 0, `BC1 decoded with DST_SEL ${dstSel}: ${bad} texels wrong`);
+	}
+	kyty.setShaderMemory(base, blocks(1, 8, (dv, o) => { dv.setUint8(o, 200); dv.setUint8(o + 1, 10); }));
+	t = kyty.readTexture(tsharp(base, W, 4, 0, [4, 4, 4, 1], 175), 3); // kBc4UNorm, read as (r, r, r, 1)
+	check(t.ok && t.format === 'r8unorm' && t.swizzle === 'rrr1' && t.levels[0].data.length === W * 4 && t.levels[0].data.every((v) => v === 200),
+		'BC4 UNorm decoded: ' + (t.error ?? JSON.stringify([t.format, t.swizzle, t.levels[0].data[0]])));
+	kyty.setShaderMemory(base, blocks(1, 8, (dv, o) => { dv.setUint8(o, 0x81); dv.setUint8(o + 1, 0x7f); }));
+	t = kyty.readTexture(tsharp(base, W, 4, 0, undefined, 176), 3); // kBc4SNorm: every texel endpoint 0, -127
+	check(t.ok && t.format === 'r8snorm' && t.levels[0].data.every((v) => v === 0x81), 'BC4 SNorm decoded: ' + (t.error ?? t.levels[0].data[0]));
+	kyty.setShaderMemory(base, blocks(1, 16, (dv, o) => dv.setUint8(o, 0x13)));
+	t = kyty.readTexture(tsharp(base, W, 4, 0, undefined, 179), 3); // kBc6UFloat, reserved mode 10011
+	const h = new Uint16Array(t.levels[0].data.buffer, t.levels[0].data.byteOffset, 8);
+	check(t.ok && t.format === 'rgba16float' && t.levels[0].bytesPerRow === W * 8 && [...h].join() === '0,0,0,15360,0,0,0,15360',
+		'BC6H decoded: ' + (t.error ?? JSON.stringify([t.format, ...h])));
+	kyty.setTextureCompression(true, true);
+	kyty.setShaderMemory(base, new Uint32Array(64 * 4));
+	t = kyty.readTexture(tsharp(base, 64, 4, 0, [4, 0, 0, 1], 1), 3); // k8UNorm read as (r, 0, 0, 1)
+	check(t.ok && t.format === 'r8unorm' && t.swizzle === 'r001', 'R8 swizzle: ' + (t.error ?? t.swizzle));
+	console.log('BC1/BC4/BC6H as blocks and decoded, DST_SEL reordered or left to the view: OK');
+}
 console.log('texture_test OK');
