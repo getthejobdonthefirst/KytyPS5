@@ -1256,7 +1256,7 @@ emscripten::val CrashReport() {
 		o.set("disasm", d);
 	}
 
-	uint64_t st[50];
+	uint64_t st[82];
 	kyty_cpu_get_state(st);
 	static const char* kNames[18] = {"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8",
 	                                 "r9",  "r10", "r11", "r12", "r13", "r14", "r15", "rip", "rflags"};
@@ -1500,12 +1500,51 @@ int JitBlocks() {
 	return static_cast<int>(kyty_cpu_jit_blocks());
 }
 
-// rax..r15, rip, flags, then xmm0..15 as low/high halves, as hex strings (for comparing the translator with the interpreter).
+// How much of the guest's code ran translated, and the instructions the translator left to the
+// interpreter that ran most often: {translated, interpreted, top: [{ip, where, count, text}]}.
+emscripten::val JitProfile(int max) {
+	uint64_t translated = 0, interpreted = 0;
+	kyty_cpu_jit_counts(&translated, &interpreted);
+	const auto             n = static_cast<uint32_t>(std::clamp(max, 0, 200));
+	std::vector<uint64_t>  ips(n);
+	std::vector<uint32_t>  counts(n);
+	const uint32_t         found = kyty_cpu_jit_profile(ips.data(), counts.data(), n);
+	auto                   top   = emscripten::val::array();
+	for (uint32_t i = 0; i < found; i++) {
+		char text[128] = {};
+		if (kyty_cpu_disasm(ips[i], text, sizeof(text)) != 0) {
+			snprintf(text, sizeof(text), "?");
+		}
+		if (strncmp(text, "wut", 3) == 0 || strcmp(text, "?") == 0) {
+			// Blink's disassembler doesn't know the instructions kyty_ops.c adds (F16C, SHA,
+			// AES in VEX form...): give the bytes instead, enough to identify it.
+			uint8_t bytes[8] = {};
+			if (kyty_cpu_read(ips[i], bytes, sizeof(bytes)) == 0) {
+				snprintf(text, sizeof(text), "bytes %02x %02x %02x %02x %02x %02x %02x %02x", bytes[0], bytes[1], bytes[2], bytes[3],
+				         bytes[4], bytes[5], bytes[6], bytes[7]);
+			}
+		}
+		auto o = emscripten::val::object();
+		o.set("ip", Hex(ips[i]));
+		o.set("where", Where(ips[i]));
+		o.set("count", counts[i]);
+		o.set("text", std::string(text));
+		top.call<void>("push", o);
+	}
+	auto out = emscripten::val::object();
+	out.set("translated", static_cast<double>(translated));
+	out.set("interpreted", static_cast<double>(interpreted));
+	out.set("top", top);
+	return out;
+}
+
+// rax..r15, rip, flags, xmm0..15 as low/high halves, then the upper halves of ymm0..15 the same
+// way, as hex strings (for comparing the translator with the interpreter).
 emscripten::val GuestState() {
-	uint64_t s[50];
+	uint64_t s[82];
 	kyty_cpu_get_state(s);
 	auto arr = emscripten::val::array();
-	for (int i = 0; i < 50; i++) {
+	for (int i = 0; i < 82; i++) {
 		arr.call<void>("push", Hex(s[i]));
 	}
 	return arr;
@@ -1654,7 +1693,9 @@ EMSCRIPTEN_BINDINGS(kyty_web_guest) {
 	emscripten::function("takeBackgroundRead", &TakeBackgroundRead);
 	emscripten::function("completeBackgroundRead", &CompleteBackgroundRead);
 	emscripten::function("setJitMaxBlock", &kyty_jit_set_max_block);
+	emscripten::function("setJitPreciseFlags", &kyty_jit_set_precise_flags);
 	emscripten::function("jitBlocks", &JitBlocks);
+	emscripten::function("jitProfile", &JitProfile);
 	emscripten::function("guestState", &GuestState);
 	emscripten::function("loadGuest", &LoadGuest);
 	emscripten::function("runGuest", &RunGuest);

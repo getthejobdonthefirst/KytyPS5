@@ -1,18 +1,23 @@
-// x86-64 to WebAssembly block translator for the KytyPS5 web build.
+// x86-64 to WebAssembly translator for the KytyPS5 web build.
 //
 // Like KytyPS5's guest instruction patcher (src/loader/guestInstructionPatcher.cpp), it decodes
 // guest code into straight-line blocks that end at control flow, and analyzes which values are
-// live so work can be skipped. Instead of patching native code in place, each hot block becomes a
-// small WebAssembly function that operates directly on Blink's machine state:
+// live so work can be skipped. Instead of patching native code in place, hot code becomes small
+// WebAssembly functions that operate directly on Blink's machine state:
 //
+// - A function covers a region: the basic blocks reachable from a hot address through direct
+//   jumps, branches and calls (up to a limit), so loops run inside one call. Blocks branch to each
+//   other through a loop around a br_table, and a return goes straight back to the block after
+//   its call when that block is in the region. A region returns to the run loop after about
+//   kRegionBudget instructions, so other threads and timers keep running.
 // - Guest registers stay in Blink's register file in linear memory, so the interpreter and
 //   translated code can hand over at any instruction boundary.
 // - Guest memory goes through a 4096-entry TLB of guest page -> host page, checked inline. A miss
-//   calls kyty_jit_translate(); an access that faults or crosses a page leaves the block at that
+//   calls kyty_jit_translate(); an access that faults or crosses a page leaves the function at that
 //   instruction so the interpreter can execute it precisely.
 // - Flags are only computed for instructions whose flags can be observed later (a backwards
-//   liveness pass over the block), in Blink's layout (lazy parity in bits 24..31).
-// - Anything the decoder doesn't handle ends the block and runs in the interpreter.
+//   liveness pass over each block), in Blink's layout (lazy parity in bits 24..31).
+// - Anything the decoder doesn't handle ends the block, and the interpreter runs it.
 
 #include "guest_cpu.h"
 #include "jit/emitter.h"
@@ -22,15 +27,26 @@
 
 #include <emscripten.h>
 
+#include <algorithm>
 #include <cstring>
+#include <deque>
+#include <map>
 #include <vector>
 
 using namespace Jit;
-using Wasm::Op::Block;
 
 namespace {
 
 uint32_t g_max_block_insns = 64; // lowered by tests to find a bad instruction
+// Set by the lockstep test: compute every flag result, even ones the next instructions overwrite,
+// so the state also matches the interpreter where a block stops early for the interpreter.
+bool g_precise_flags = false;
+
+constexpr uint32_t kMaxBlockInsns   = 64;
+constexpr uint32_t kMaxRegionBlocks = 48;
+constexpr uint32_t kMaxRegionInsns  = 1024;
+// Instructions after which a region returns to the run loop at its next backward branch.
+constexpr uint32_t kRegionBudget = 20000;
 
 int Install(const std::vector<uint8_t>& bytes);
 
@@ -47,352 +63,1023 @@ int Install(const std::vector<uint8_t>& bytes) {
 	                           static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&kyty_jit_translate)));
 }
 
-} // namespace
-
-extern "C" void kyty_jit_set_max_block(uint32_t n) {
-	g_max_block_insns = n < 1 ? 1 : (n > 64 ? 64 : n);
+// Sign-extends the i64 on the stack from `width` bits.
+void SignExtend(Wasm::Code& c, uint8_t width) {
+	switch (width) {
+		case 8: c.Op(Wasm::Op::I64Extend8S); break;
+		case 16: c.Op(Wasm::Op::I64Extend16S); break;
+		case 32: c.Op(Wasm::Op::I64Extend32S); break;
+		default: break;
+	}
 }
 
-extern "C" int kyty_jit_compile(uint64_t start_ip) {
-	Layout l{};
-	kyty_jit_layout(&l.regs, &l.ip, &l.flags, &l.tlb, &l.xmm);
+// Pushes kV on the guest stack.
+void PushValue(Emitter& e, uint64_t at, uint32_t idx) {
+	Wasm::Code&   c = e.Code();
+	const Layout& l = e.GetLayout();
+	e.LoadReg(4), c.I64(8), c.Op(Wasm::Op::I64Sub), c.Set(kEa);
+	e.Translate(8, true, at, idx);
+	e.StoreHost(64, kV);
+	c.Get(kM), c.Get(kEa), c.Mem(Wasm::Op::I64Store, l.regs + 4 * 8);
+}
 
-	// Decode the block.
+// Pops the top of the guest stack into kV.
+void PopValue(Emitter& e, uint64_t at, uint32_t idx) {
+	Wasm::Code&   c = e.Code();
+	const Layout& l = e.GetLayout();
+	e.LoadReg(4), c.Set(kEa);
+	e.Translate(8, false, at, idx);
+	e.LoadHost(64), c.Set(kV);
+	c.Get(kM), c.Get(kEa), c.I64(8), c.Op(Wasm::Op::I64Add);
+	c.Mem(Wasm::Op::I64Store, l.regs + 4 * 8);
+}
+
+// mul/imul/div/idiv with rdx:rax. Division by zero, a quotient that doesn't fit, and a 64-bit
+// dividend wider than 64 bits leave the block before the instruction, for the interpreter.
+void EmitMulDiv(Emitter& e, const X64::Insn& in, uint64_t at, uint32_t idx, bool flags) {
+	namespace O        = Wasm::Op;
+	Wasm::Code&    c   = e.Code();
+	const uint8_t  w   = in.width;
+	const uint64_t nxt = at + in.length;
+	if (in.dst.type == X64::Operand::Type::Mem) {
+		e.EffectiveAddress(in.dst, nxt), e.Translate(w / 8u, false, at, idx);
+	}
+	e.Value(in.dst, w), c.Set(kB);
+	e.LoadReg(0), c.Set(kA);
+	auto stop_if = [&]() { // stops when the i32 on the stack is nonzero
+		c.Op(O::If), c.Byte(Wasm::kBlockVoid);
+		e.StopAt(at, idx);
+		c.Op(O::End);
+	};
+	switch (in.mulop) {
+		case X64::MulOp::Mul:
+		case X64::MulOp::Imul: {
+			const bool sign = in.mulop == X64::MulOp::Imul;
+			if (w == 64) {
+				sign ? e.MulHiS(kA, kB) : e.MulHiU(kA, kB);
+				c.Set(kS);
+				c.Get(kA), c.Get(kB), c.Op(O::I64Mul), c.Set(kR);
+				if (flags) { // CF = OF = the high half isn't just the extension of the low half
+					c.Get(kS);
+					if (sign) {
+						c.Get(kR), c.I64(63), c.Op(O::I64ShrS);
+					} else {
+						c.I64(0);
+					}
+					c.Op(O::I64Ne), c.Tee(kCf), c.Set(kOf);
+					e.StoreCfOf();
+				}
+				e.StoreReg(0, 64, kR);
+				e.StoreReg(2, 64, kS);
+			} else {
+				if (sign) {
+					c.Get(kA), c.Op(O::I64Extend32S), c.Get(kB), c.Op(O::I64Extend32S);
+				} else {
+					c.Get(kA), c.I64(0xffffffff), c.Op(O::I64And), c.Get(kB);
+				}
+				c.Op(O::I64Mul), c.Set(kR);
+				if (flags) {
+					c.Get(kR);
+					if (sign) {
+						c.Get(kR), c.Op(O::I64Extend32S);
+					} else {
+						c.Get(kR), c.I64(0xffffffff), c.Op(O::I64And);
+					}
+					c.Op(O::I64Ne), c.Tee(kCf), c.Set(kOf);
+					e.StoreCfOf();
+				}
+				c.Get(kR), c.I64(32), c.Op(O::I64ShrU), c.Set(kS);
+				e.StoreReg(0, 32, kR);
+				e.StoreReg(2, 32, kS);
+			}
+			break;
+		}
+		case X64::MulOp::Div:
+		case X64::MulOp::Idiv: {
+			const bool sign = in.mulop == X64::MulOp::Idiv;
+			e.LoadReg(2), c.Set(kS);
+			if (w == 64) {
+				// The dividend must fit in 64 bits: rdx is 0 (or rax's sign, for idiv).
+				c.Get(kS);
+				if (sign) {
+					c.Get(kA), c.I64(63), c.Op(O::I64ShrS);
+				} else {
+					c.I64(0);
+				}
+				c.Op(O::I64Ne), c.Get(kB), c.Op(O::I64Eqz), c.Op(O::I32Or);
+				if (sign) { // INT64_MIN / -1 overflows
+					c.Get(kA), c.I64(INT64_MIN), c.Op(O::I64Eq), c.Get(kB), c.I64(-1), c.Op(O::I64Eq);
+					c.Op(O::I32And), c.Op(O::I32Or);
+				}
+				stop_if();
+				c.Get(kA), c.Get(kB), c.Op(sign ? O::I64DivS : O::I64DivU), c.Set(kR);
+				c.Get(kA), c.Get(kB), c.Op(sign ? O::I64RemS : O::I64RemU), c.Set(kV);
+				e.StoreReg(0, 64, kR);
+				e.StoreReg(2, 64, kV);
+			} else {
+				// 64-bit dividend edx:eax; the quotient must fit in 32 bits.
+				c.Get(kS), c.I64(32), c.Op(O::I64Shl), c.Get(kA), c.I64(0xffffffff), c.Op(O::I64And);
+				c.Op(O::I64Or), c.Set(kA);
+				if (sign) {
+					c.Get(kB), c.Op(O::I64Extend32S), c.Set(kB);
+				}
+				c.Get(kB), c.Op(O::I64Eqz);
+				if (sign) {
+					c.Get(kA), c.I64(INT64_MIN), c.Op(O::I64Eq), c.Get(kB), c.I64(-1), c.Op(O::I64Eq);
+					c.Op(O::I32And), c.Op(O::I32Or);
+				}
+				stop_if();
+				c.Get(kA), c.Get(kB), c.Op(sign ? O::I64DivS : O::I64DivU), c.Set(kR);
+				c.Get(kR);
+				if (sign) {
+					c.Get(kR), c.Op(O::I64Extend32S);
+				} else {
+					c.Get(kR), c.I64(0xffffffff), c.Op(O::I64And);
+				}
+				c.Op(O::I64Ne);
+				stop_if();
+				c.Get(kA), c.Get(kB), c.Op(sign ? O::I64RemS : O::I64RemU), c.Set(kV);
+				e.StoreReg(0, 32, kR);
+				e.StoreReg(2, 32, kV);
+			}
+			break;
+		}
+	}
+}
+
+// bsf/bsr/tzcnt/lzcnt/popcnt, with the flags Blink's interpreter gives them.
+void EmitBitScan(Emitter& e, const X64::Insn& in, uint64_t at, uint32_t idx, bool flags) {
+	namespace O        = Wasm::Op;
+	Wasm::Code&    c   = e.Code();
+	const uint8_t  w   = in.width;
+	const uint64_t nxt = at + in.length;
+	if (in.src.type == X64::Operand::Type::Mem) {
+		e.EffectiveAddress(in.src, nxt), e.Translate(w / 8u, false, at, idx);
+	}
+	e.Value(in.src, w), c.Set(kA);
+	switch (in.bitop) {
+		case X64::BitOp::Bsf: // 0 for a zero source, as Blink writes
+			c.I64(0), c.Get(kA), c.Op(O::I64Ctz), c.Get(kA), c.Op(O::I64Eqz), c.Op(O::Select);
+			break;
+		case X64::BitOp::Bsr:
+			c.I64(0), c.I64(63), c.Get(kA), c.Op(O::I64Clz), c.Op(O::I64Sub), c.Get(kA), c.Op(O::I64Eqz);
+			c.Op(O::Select);
+			break;
+		case X64::BitOp::Tzcnt: // the width for a zero source
+			c.Get(kA);
+			if (w != 64) {
+				c.I64(static_cast<int64_t>(1ull << w)), c.Op(O::I64Or);
+			}
+			c.Op(O::I64Ctz);
+			break;
+		case X64::BitOp::Lzcnt:
+			c.Get(kA), c.Op(O::I64Clz), c.I64(64 - w), c.Op(O::I64Sub);
+			break;
+		default: c.Get(kA), c.Op(O::I64Popcnt); break;
+	}
+	c.Set(kR);
+	if (flags) {
+		switch (in.bitop) {
+			case X64::BitOp::Bsf:
+			case X64::BitOp::Bsr: // ZF = the source is zero
+				e.UpdateFlags(kZF, [&]() { c.Get(kA), c.Op(O::I64Eqz), c.I32(6), c.Op(O::I32Shl); });
+				break;
+			case X64::BitOp::Tzcnt:
+			case X64::BitOp::Lzcnt: // CF = the source is zero, ZF = the result is zero
+				e.UpdateFlags(kCF | kZF, [&]() {
+					c.Get(kA), c.Op(O::I64Eqz), c.Get(kR), c.Op(O::I64Eqz), c.I32(6), c.Op(O::I32Shl);
+					c.Op(O::I32Or);
+				});
+				break;
+			default: // popcnt: ZF = the source is zero; CF, SF, OF and PF clear
+				e.UpdateFlags(kCF | kZF | kSF | kOF | kLazyParity, [&]() {
+					c.Get(kA), c.Op(O::I64Eqz), c.I32(6), c.Op(O::I32Shl), c.I32(1 << 24), c.Op(O::I32Or);
+				});
+				break;
+		}
+	}
+	e.StoreReg(in.dst.reg, w, kR);
+}
+
+// Emits an instruction that doesn't transfer control. `idx` is its index in the basic block,
+// `flags` whether its flags can be observed.
+// BMI1/BMI2 (andn, bextr, bzhi, blsr, blsmsk, blsi, shlx, shrx, sarx, rorx, mulx), with the
+// interpreter's flags: CF, ZF, SF and the parity byte from the result, OF = AF = 0 (bextr also
+// clears SF; bzhi sets only ZF, CF, SF and OF; the shifts, rorx and mulx change none).
+void EmitBmi(Emitter& e, const X64::Insn& in, uint64_t at, uint32_t idx, bool flags) {
+	namespace O = Wasm::Op;
+	Wasm::Code&    c    = e.Code();
+	const uint64_t next = at + in.length;
+	const uint8_t  w    = in.width;
+	if (in.src.type == X64::Operand::Type::Mem) {
+		e.EffectiveAddress(in.src, next), e.Translate(w / 8u, false, at, idx);
+	}
+	e.Value(in.src, w), c.Set(kA); // r/m, zero-extended
+	auto bmi_flags = [&](bool zf_never, bool sf_zero) { // CF from kCf
+		e.UpdateFlags(kCF | kZF | kSF | kOF | kAF | kLazyParity, [&]() {
+			c.Get(kCf);
+			if (!zf_never) {
+				c.Get(kR), c.Op(O::I64Eqz), c.I32(6), c.Op(O::I32Shl), c.Op(O::I32Or);
+			}
+			if (!sf_zero) {
+				e.Bit64(kR, w - 1u), c.I32(7), c.Op(O::I32Shl), c.Op(O::I32Or);
+			}
+			c.Get(kR), c.Op(O::I32WrapI64), c.I32(24), c.Op(O::I32Shl), c.Op(O::I32Or);
+		});
+	};
+	switch (in.bmi) {
+		case X64::kAndn: // dst = ~src2 & src
+			e.LoadReg(in.src2.reg), c.I64(-1), c.Op(O::I64Xor), c.Get(kA), c.Op(O::I64And), c.Set(kR);
+			if (flags) {
+				c.I32(0), c.Set(kCf), bmi_flags(false, false);
+			}
+			e.StoreReg(in.dst.reg, w, kR);
+			break;
+
+		case X64::kBlsr:   // dst (vvvv) = src & (src - 1), CF = src == 0
+		case X64::kBlsmsk: // src ^ (src - 1), CF = src == 0, ZF = 0
+		case X64::kBlsi:   // src & -src, CF = src != 0
+			if (in.bmi == X64::kBlsi) {
+				c.I64(0), c.Get(kA), c.Op(O::I64Sub), c.Get(kA), c.Op(O::I64And);
+			} else {
+				c.Get(kA), c.Get(kA), c.I64(1), c.Op(O::I64Sub);
+				c.Op(in.bmi == X64::kBlsr ? O::I64And : O::I64Xor);
+			}
+			c.Set(kR), e.MaskR(w);
+			if (flags) {
+				c.Get(kA), c.Op(O::I64Eqz);
+				if (in.bmi == X64::kBlsi) {
+					c.Op(O::I32Eqz);
+				}
+				c.Set(kCf);
+				bmi_flags(in.bmi == X64::kBlsmsk, false);
+			}
+			e.StoreReg(in.dst.reg, w, kR);
+			break;
+
+		case X64::kBextr: { // start = src2[7:0], length = src2[15:8]
+			e.LoadReg(in.src2.reg), c.Set(kB);
+			c.Get(kA), c.Get(kB), c.I64(0xff), c.Op(O::I64And), c.Op(O::I64ShrU), c.I64(0);
+			c.Get(kB), c.I64(0xff), c.Op(O::I64And), c.I64(w), c.Op(O::I64LtU), c.Op(O::Select);
+			c.Set(kR);
+			c.Get(kR), c.I64(1), c.Get(kB), c.I64(8), c.Op(O::I64ShrU), c.I64(0xff), c.Op(O::I64And);
+			c.Op(O::I64Shl), c.I64(1), c.Op(O::I64Sub), c.Op(O::I64And);
+			c.Get(kR);
+			c.Get(kB), c.I64(8), c.Op(O::I64ShrU), c.I64(0xff), c.Op(O::I64And), c.I64(64), c.Op(O::I64LtU);
+			c.Op(O::Select), c.Set(kR);
+			if (flags) {
+				c.I32(0), c.Set(kCf), bmi_flags(false, true);
+			}
+			e.StoreReg(in.dst.reg, w, kR);
+			break;
+		}
+
+		case X64::kBzhi: { // n = src2[7:0]: n < width ? src with bits n.. cleared : src (CF = 1)
+			e.LoadReg(in.src2.reg), c.I64(0xff), c.Op(O::I64And), c.Set(kB);
+			c.Get(kA), c.I64(1), c.Get(kB), c.Op(O::I64Shl), c.I64(1), c.Op(O::I64Sub), c.Op(O::I64And);
+			c.Get(kA);
+			c.Get(kB), c.I64(w), c.Op(O::I64LtU), c.Op(O::Select), c.Set(kR);
+			if (flags) {
+				e.UpdateFlags(kCF | kZF | kSF | kOF, [&]() {
+					c.Get(kB), c.I64(w), c.Op(O::I64GeU);
+					c.Get(kR), c.Op(O::I64Eqz), c.I32(6), c.Op(O::I32Shl), c.Op(O::I32Or);
+					e.Bit64(kR, w - 1u), c.I32(7), c.Op(O::I32Shl), c.Op(O::I32Or);
+				});
+			}
+			e.StoreReg(in.dst.reg, w, kR);
+			break;
+		}
+
+		case X64::kShlx:
+		case X64::kShrx:
+		case X64::kSarx: // count = src2 & (width - 1)
+			e.LoadReg(in.src2.reg), c.I64(w - 1), c.Op(O::I64And), c.Set(kB);
+			c.Get(kA);
+			if (in.bmi == X64::kSarx) {
+				SignExtend(c, w), c.Get(kB), c.Op(O::I64ShrS);
+			} else {
+				c.Get(kB), c.Op(in.bmi == X64::kShlx ? O::I64Shl : O::I64ShrU);
+			}
+			c.Set(kR);
+			e.StoreReg(in.dst.reg, w, kR);
+			break;
+
+		case X64::kRorx:
+			if (w == 64) {
+				c.Get(kA), c.I64(in.imm8), c.Op(O::I64Rotr);
+			} else {
+				c.Get(kA), c.Op(O::I32WrapI64), c.I32(in.imm8), c.Op(O::I32Rotr), c.Op(O::I64ExtendI32U);
+			}
+			c.Set(kR);
+			e.StoreReg(in.dst.reg, w, kR);
+			break;
+
+		default: // mulx: hi:lo = rdx * src (unsigned); src2 (vvvv) = lo, then dst = hi
+			if (w == 64) {
+				e.LoadReg(2), c.Set(kB);
+				c.Get(kA), c.Get(kB), c.Op(O::I64Mul), c.Set(kR);
+				e.MulHiU(kA, kB), c.Set(kV);
+			} else {
+				e.LoadReg(2), c.I64(0xffffffff), c.Op(O::I64And), c.Get(kA), c.Op(O::I64Mul), c.Set(kB);
+				c.Get(kB), c.I64(0xffffffff), c.Op(O::I64And), c.Set(kR);
+				c.Get(kB), c.I64(32), c.Op(O::I64ShrU), c.Set(kV);
+			}
+			e.StoreReg(in.src2.reg, 64, kR);
+			e.StoreReg(in.dst.reg, 64, kV);
+			break;
+	}
+}
+
+void EmitBody(Emitter& e, const X64::Insn& in, uint64_t at, uint32_t idx, bool flags) {
+	Wasm::Code&    c       = e.Code();
+	const uint64_t next    = at + in.length;
+	const uint8_t  w       = in.width;
+	const bool     dst_mem = in.dst.type == X64::Operand::Type::Mem;
+	const bool     src_mem = in.src.type == X64::Operand::Type::Mem;
+
+	switch (in.kind) {
+		case X64::Kind::Nop: break;
+
+		case X64::Kind::Mov:
+			if (src_mem) {
+				e.EffectiveAddress(in.src, next), e.Translate(w / 8u, false, at, idx);
+			}
+			e.Value(in.src, w), c.Set(kV);
+			if (dst_mem) {
+				e.EffectiveAddress(in.dst, next), e.Translate(w / 8u, true, at, idx);
+				e.StoreHost(w, kV);
+			} else {
+				e.StoreReg(in.dst.reg, w, kV);
+			}
+			break;
+
+		case X64::Kind::MovZx:
+		case X64::Kind::MovSx:
+			if (src_mem) {
+				e.EffectiveAddress(in.src, next), e.Translate(in.src_width / 8u, false, at, idx);
+			}
+			e.Value(in.src, in.src_width);
+			if (in.kind == X64::Kind::MovSx) {
+				if (in.src_width == 32) {
+					c.Op(Wasm::Op::I64Extend32S);
+				} else {
+					const int64_t sh = 64 - in.src_width;
+					c.I64(sh), c.Op(Wasm::Op::I64Shl), c.I64(sh), c.Op(Wasm::Op::I64ShrS);
+				}
+			}
+			c.Set(kV);
+			e.StoreReg(in.dst.reg, w, kV);
+			break;
+
+		case X64::Kind::Lea:
+			e.EffectiveAddress(in.src, next);
+			c.Get(kEa), c.Set(kV);
+			e.StoreReg(in.dst.reg, w, kV);
+			break;
+
+		case X64::Kind::Alu: {
+			const bool writes = in.alu != X64::Alu::Cmp && in.alu != X64::Alu::Test;
+			if (dst_mem) {
+				e.EffectiveAddress(in.dst, next), e.Translate(w / 8u, writes, at, idx);
+			}
+			if (src_mem) { // dst is a register then
+				e.EffectiveAddress(in.src, next), e.Translate(w / 8u, false, at, idx);
+			}
+			e.Value(in.dst, w), c.Set(kA);
+			e.Value(in.src, w), c.Set(kB);
+			const bool carry_in = in.alu == X64::Alu::Adc || in.alu == X64::Alu::Sbb;
+			if (carry_in) {
+				e.OldCarry(), c.Get(kCf), c.Set(kT);
+			}
+			c.Get(kA), c.Get(kB);
+			switch (in.alu) {
+				case X64::Alu::Add: c.Op(Wasm::Op::I64Add); break;
+				case X64::Alu::Adc:
+					c.Op(Wasm::Op::I64Add), c.Get(kT), c.Op(Wasm::Op::I64ExtendI32U), c.Op(Wasm::Op::I64Add);
+					break;
+				case X64::Alu::Or: c.Op(Wasm::Op::I64Or); break;
+				case X64::Alu::And:
+				case X64::Alu::Test: c.Op(Wasm::Op::I64And); break;
+				case X64::Alu::Sub:
+				case X64::Alu::Cmp: c.Op(Wasm::Op::I64Sub); break;
+				case X64::Alu::Sbb:
+					c.Op(Wasm::Op::I64Sub), c.Get(kT), c.Op(Wasm::Op::I64ExtendI32U), c.Op(Wasm::Op::I64Sub);
+					break;
+				case X64::Alu::Xor: c.Op(Wasm::Op::I64Xor); break;
+				default: c.Op(Wasm::Op::Unreachable); break;
+			}
+			c.Set(kR);
+			e.MaskR(w);
+			if (flags) {
+				switch (in.alu) {
+					case X64::Alu::Add: e.AddFlags(w, false); break;
+					case X64::Alu::Adc: // carry out: r < a, or r == a with a carry in
+						e.AddFlags(w, false);
+						c.Get(kCf), c.Get(kT), c.Get(kR), c.Get(kA), c.Op(Wasm::Op::I64Eq), c.Op(Wasm::Op::I32And);
+						c.Op(Wasm::Op::I32Or), c.Set(kCf);
+						break;
+					case X64::Alu::Sub:
+					case X64::Alu::Cmp: e.SubFlags(w, false); break;
+					case X64::Alu::Sbb: // borrow: a < b, or a == b with a borrow in
+						e.SubFlags(w, false);
+						c.Get(kCf), c.Get(kT), c.Get(kA), c.Get(kB), c.Op(Wasm::Op::I64Eq), c.Op(Wasm::Op::I32And);
+						c.Op(Wasm::Op::I32Or), c.Set(kCf);
+						break;
+					default:
+						e.SetLocalI32Zero(kCf), e.SetLocalI32Zero(kOf), e.SetLocalI32Zero(kAf);
+						break;
+				}
+				e.StoreFlags(w);
+			}
+			if (writes) {
+				if (dst_mem) {
+					e.StoreHost(w, kR);
+				} else {
+					e.StoreReg(in.dst.reg, w, kR);
+				}
+			}
+			break;
+		}
+
+		case X64::Kind::Inc:
+		case X64::Kind::Dec:
+		case X64::Kind::Neg:
+		case X64::Kind::Not: {
+			if (dst_mem) {
+				e.EffectiveAddress(in.dst, next), e.Translate(w / 8u, true, at, idx);
+			}
+			e.Value(in.dst, w), c.Set(kA);
+			if (in.kind == X64::Kind::Neg) {
+				// r = 0 - a, flags as sub(0, a)
+				c.Get(kA), c.Set(kB), c.I64(0), c.Set(kA);
+				c.Get(kA), c.Get(kB), c.Op(Wasm::Op::I64Sub), c.Set(kR);
+			} else if (in.kind == X64::Kind::Not) {
+				c.Get(kA), c.I64(-1), c.Op(Wasm::Op::I64Xor), c.Set(kR);
+			} else {
+				c.I64(1), c.Set(kB);
+				c.Get(kA), c.Get(kB);
+				c.Op(in.kind == X64::Kind::Inc ? Wasm::Op::I64Add : Wasm::Op::I64Sub);
+				c.Set(kR);
+			}
+			e.MaskR(w);
+			if (flags && in.kind != X64::Kind::Not) {
+				if (in.kind == X64::Kind::Inc) {
+					e.AddFlags(w, true);
+				} else {
+					e.SubFlags(w, in.kind == X64::Kind::Dec);
+					if (in.kind == X64::Kind::Neg) { // CF = source != 0
+						c.Get(kB), c.Op(Wasm::Op::I64Eqz), c.Op(Wasm::Op::I32Eqz), c.Set(kCf);
+					}
+				}
+				e.StoreFlags(w);
+			}
+			if (dst_mem) {
+				e.StoreHost(w, kR);
+			} else {
+				e.StoreReg(in.dst.reg, w, kR);
+			}
+			break;
+		}
+
+		case X64::Kind::Shift: {
+			namespace O      = Wasm::Op;
+			const bool by_cl = in.src.type == X64::Operand::Type::Reg;
+			const auto cnt   = static_cast<uint32_t>(in.src.imm);
+			if (dst_mem) {
+				e.EffectiveAddress(in.dst, next), e.Translate(w / 8u, true, at, idx);
+			}
+			e.Value(in.dst, w), c.Set(kA);
+			if (in.shift == X64::ShiftOp::Sar && w != 64) {
+				c.Get(kA), SignExtend(c, w), c.Set(kA);
+			}
+			if (by_cl) {
+				e.LoadReg(1), c.I64(w == 64 ? 63 : 31), c.Op(O::I64And), c.Set(kB);
+			} else {
+				c.I64(cnt), c.Set(kB);
+			}
+			switch (in.shift) {
+				case X64::ShiftOp::Shl: c.Get(kA), c.Get(kB), c.Op(O::I64Shl); break;
+				case X64::ShiftOp::Shr: c.Get(kA), c.Get(kB), c.Op(O::I64ShrU); break;
+				case X64::ShiftOp::Sar: c.Get(kA), c.Get(kB), c.Op(O::I64ShrS); break;
+				case X64::ShiftOp::Rol:
+				case X64::ShiftOp::Ror: {
+					const bool left = in.shift == X64::ShiftOp::Rol;
+					if (w == 64) {
+						c.Get(kA), c.Get(kB), c.Op(left ? O::I64Rotl : O::I64Rotr);
+					} else { // 32-bit
+						c.Get(kA), c.Op(O::I32WrapI64), c.Get(kB), c.Op(O::I32WrapI64);
+						c.Op(left ? O::I32Rotl : O::I32Rotr), c.Op(O::I64ExtendI32U);
+					}
+					break;
+				}
+			}
+			c.Set(kR);
+			e.MaskR(w);
+			if (flags) {
+				if (by_cl) { // a count of 0 leaves the flags alone
+					c.Get(kB), c.Op(O::I64Eqz), c.Op(O::I32Eqz), c.Op(O::If), c.Byte(Wasm::kBlockVoid);
+				}
+				switch (in.shift) {
+					case X64::ShiftOp::Shl: // CF = last bit shifted out, OF = msb(r) ^ CF
+						c.Get(kA), c.I64(w), c.Get(kB), c.Op(O::I64Sub), c.Op(O::I64ShrU), c.Op(O::I32WrapI64);
+						c.I32(1), c.Op(O::I32And), c.Set(kCf);
+						e.Bit64(kR, w - 1u), c.Get(kCf), c.Op(O::I32Xor), c.Set(kOf);
+						break;
+					case X64::ShiftOp::Shr: // OF = msb(r) ^ (msb - 1)(r), as Blink computes it
+					case X64::ShiftOp::Sar:
+						c.Get(kA), c.Get(kB), c.I64(1), c.Op(O::I64Sub), c.Op(O::I64ShrU), c.Op(O::I32WrapI64);
+						c.I32(1), c.Op(O::I32And), c.Set(kCf);
+						if (in.shift == X64::ShiftOp::Shr) {
+							e.Bit64(kR, w - 1u), e.Bit64(kR, w - 2u), c.Op(O::I32Xor), c.Set(kOf);
+						} else {
+							e.SetLocalI32Zero(kOf);
+						}
+						break;
+					case X64::ShiftOp::Rol: // CF = lsb(r), OF = msb(r) ^ lsb(r)
+						e.Bit64(kR, 0), c.Set(kCf);
+						e.Bit64(kR, w - 1u), c.Get(kCf), c.Op(O::I32Xor), c.Set(kOf);
+						break;
+					case X64::ShiftOp::Ror: // CF = msb(r), OF = msb(r) ^ (msb - 1)(r)
+						e.Bit64(kR, w - 1u), c.Set(kCf);
+						c.Get(kCf), e.Bit64(kR, w - 2u), c.Op(O::I32Xor), c.Set(kOf);
+						break;
+				}
+				if (in.shift == X64::ShiftOp::Rol || in.shift == X64::ShiftOp::Ror) {
+					e.StoreCfOf();
+				} else {
+					e.SetLocalI32Zero(kAf);
+					e.StoreFlags(w);
+				}
+				if (by_cl) {
+					c.Op(O::End);
+				}
+			}
+			if (dst_mem) {
+				e.StoreHost(w, kR);
+			} else {
+				e.StoreReg(in.dst.reg, w, kR);
+			}
+			break;
+		}
+
+		case X64::Kind::Imul: {
+			if (src_mem) {
+				e.EffectiveAddress(in.src, next), e.Translate(w / 8u, false, at, idx);
+			}
+			e.Value(in.src, w);
+			SignExtend(c, w);
+			c.Set(kA);
+			e.Value(in.src2, w);
+			SignExtend(c, w);
+			c.Set(kB);
+			c.Get(kA), c.Get(kB), c.Op(Wasm::Op::I64Mul), c.Set(kV); // full product below 64 bits
+			c.Get(kV), c.Set(kR);
+			e.MaskR(w);
+			if (flags) {
+				// CF = OF = the signed product doesn't fit in the destination.
+				if (w == 64) {
+					e.MulHiS(kA, kB), c.Get(kR), c.I64(63), c.Op(Wasm::Op::I64ShrS);
+					c.Op(Wasm::Op::I64Ne);
+				} else {
+					c.Get(kV), c.Get(kR), SignExtend(c, w), c.Op(Wasm::Op::I64Ne);
+				}
+				c.Tee(kCf), c.Set(kOf);
+				e.StoreCfOf(); // the interpreter leaves the other flags (undefined on hardware)
+			}
+			e.StoreReg(in.dst.reg, w, kR);
+			break;
+		}
+
+		case X64::Kind::Cmov:
+			if (src_mem) {
+				e.EffectiveAddress(in.src, next), e.Translate(w / 8u, false, at, idx);
+			}
+			e.Value(in.src, w);
+			e.LoadReg(in.dst.reg);
+			e.Condition(in.cond);
+			c.Op(Wasm::Op::Select), c.Set(kV);
+			e.StoreReg(in.dst.reg, w, kV);
+			break;
+
+		case X64::Kind::Setcc:
+			e.Condition(in.cond);
+			c.Op(Wasm::Op::I64ExtendI32U), c.Set(kV);
+			if (dst_mem) {
+				e.EffectiveAddress(in.dst, next), e.Translate(1, true, at, idx);
+				e.StoreHost(8, kV);
+			} else {
+				e.StoreReg(in.dst.reg, 8, kV);
+			}
+			break;
+
+		case X64::Kind::Push:
+			if (src_mem) {
+				e.EffectiveAddress(in.src, next), e.Translate(8, false, at, idx);
+			}
+			e.Value(in.src, 64), c.Set(kV);
+			PushValue(e, at, idx);
+			break;
+
+		case X64::Kind::Leave: // mov rsp, rbp; pop rbp
+			e.LoadReg(5), c.Set(kEa);
+			e.Translate(8, false, at, idx);
+			e.LoadHost(64), c.Set(kV);
+			c.Get(kM), c.Get(kEa), c.I64(8), c.Op(Wasm::Op::I64Add);
+			c.Mem(Wasm::Op::I64Store, e.GetLayout().regs + 4 * 8);
+			e.StoreReg(5, 64, kV);
+			break;
+
+		case X64::Kind::Xchg:
+			if (dst_mem) {
+				e.EffectiveAddress(in.dst, next), e.Translate(w / 8u, true, at, idx);
+			}
+			e.Value(in.dst, w), c.Set(kA);
+			e.Value(in.src, w), c.Set(kB);
+			if (dst_mem) {
+				e.StoreHost(w, kB);
+			} else {
+				e.StoreReg(in.dst.reg, w, kB);
+			}
+			e.StoreReg(in.src.reg, w, kA);
+			break;
+
+		case X64::Kind::Xadd: // tmp = dst + src; src = dst; dst = tmp
+			if (dst_mem) {
+				e.EffectiveAddress(in.dst, next), e.Translate(w / 8u, true, at, idx);
+			}
+			e.Value(in.dst, w), c.Set(kA);
+			e.Value(in.src, w), c.Set(kB);
+			c.Get(kA), c.Get(kB), c.Op(Wasm::Op::I64Add), c.Set(kR);
+			e.MaskR(w);
+			if (flags) {
+				e.AddFlags(w, false);
+				e.StoreFlags(w);
+			}
+			e.StoreReg(in.src.reg, w, kA);
+			if (dst_mem) {
+				e.StoreHost(w, kR);
+			} else {
+				e.StoreReg(in.dst.reg, w, kR);
+			}
+			break;
+
+		case X64::Kind::Cmpxchg: {
+			namespace O = Wasm::Op;
+			if (dst_mem) {
+				e.EffectiveAddress(in.dst, next), e.Translate(w / 8u, true, at, idx);
+			}
+			X64::Operand acc;
+			acc.type = X64::Operand::Type::Reg;
+			acc.reg  = 0;
+			e.Value(acc, w), c.Set(kA);
+			e.Value(in.dst, w), c.Set(kB);
+			if (flags) { // as cmp accumulator, dst
+				c.Get(kA), c.Get(kB), c.Op(O::I64Sub), c.Set(kR);
+				e.MaskR(w);
+				e.SubFlags(w, false);
+				e.StoreFlags(w);
+			}
+			c.Get(kA), c.Get(kB), c.Op(O::I64Eq), c.Op(O::If), c.Byte(Wasm::kBlockVoid);
+			{
+				e.Value(in.src, w), c.Set(kV);
+				if (dst_mem) {
+					e.StoreHost(w, kV);
+				} else {
+					e.StoreReg(in.dst.reg, w, kV);
+				}
+			}
+			c.Op(O::Else);
+			{
+				if (!dst_mem && w == 32) { // a 32-bit register destination is written either way
+					e.StoreReg(in.dst.reg, w, kB);
+				}
+				e.StoreReg(0, w, kB);
+			}
+			c.Op(O::End);
+			break;
+		}
+
+		case X64::Kind::Widen: // cbw/cwde/cdqe
+			e.LoadReg(0), SignExtend(c, static_cast<uint8_t>(w / 2u)), c.Set(kV);
+			e.StoreReg(0, w, kV);
+			break;
+
+		case X64::Kind::SignSplit: // cwd/cdq/cqo
+			e.LoadReg(0), SignExtend(c, w), c.I64(63), c.Op(Wasm::Op::I64ShrS), c.Set(kV);
+			e.StoreReg(2, w, kV);
+			break;
+
+		case X64::Kind::MulDiv: EmitMulDiv(e, in, at, idx, flags); break;
+
+		case X64::Kind::BitScan: EmitBitScan(e, in, at, idx, flags); break;
+
+		case X64::Kind::Bswap: {
+			namespace S = Wasm::Simd;
+			e.LoadReg(in.dst.reg);
+			// Reverse the bytes with a shuffle of the value splatted into a vector.
+			if (w == 64) {
+				c.Simd(S::I64x2Splat), c.Tee(kX), c.Get(kX);
+				c.Shuffle({7, 6, 5, 4, 3, 2, 1, 0, 7, 6, 5, 4, 3, 2, 1, 0});
+				c.SimdLane(S::I64x2ExtractLane, 0);
+			} else {
+				c.Op(Wasm::Op::I32WrapI64), c.Simd(S::I32x4Splat), c.Tee(kX), c.Get(kX);
+				c.Shuffle({3, 2, 1, 0, 3, 2, 1, 0, 3, 2, 1, 0, 3, 2, 1, 0});
+				c.SimdLane(S::I32x4ExtractLane, 0), c.Op(Wasm::Op::I64ExtendI32U);
+			}
+			c.Set(kV);
+			e.StoreReg(in.dst.reg, w, kV);
+			break;
+		}
+
+		case X64::Kind::BitTest: {
+			namespace O = Wasm::Op;
+			const bool modifies = in.bitop != X64::BitOp::Bt;
+			if (dst_mem) {
+				e.EffectiveAddress(in.dst, next), e.Translate(w / 8u, modifies, at, idx);
+			}
+			e.Value(in.dst, w), c.Set(kA);
+			if (in.src.type == X64::Operand::Type::Imm) {
+				c.I64(in.src.imm), c.Set(kB);
+			} else {
+				e.LoadReg(in.src.reg), c.I64(w - 1), c.Op(O::I64And), c.Set(kB);
+			}
+			if (flags) { // CF = the bit
+				e.UpdateFlags(kCF, [&]() {
+					c.Get(kA), c.Get(kB), c.Op(O::I64ShrU), c.Op(O::I32WrapI64), c.I32(1), c.Op(O::I32And);
+				});
+			}
+			if (modifies) {
+				c.Get(kA), c.I64(1), c.Get(kB), c.Op(O::I64Shl);
+				switch (in.bitop) {
+					case X64::BitOp::Bts: c.Op(O::I64Or); break;
+					case X64::BitOp::Btr: c.I64(-1), c.Op(O::I64Xor), c.Op(O::I64And); break;
+					default: c.Op(O::I64Xor); break;
+				}
+				c.Set(kR);
+				if (dst_mem) {
+					e.StoreHost(w, kR);
+				} else {
+					e.StoreReg(in.dst.reg, w, kR);
+				}
+			}
+			break;
+		}
+
+		case X64::Kind::Pop:
+			PopValue(e, at, idx);
+			e.StoreReg(in.dst.reg, 64, kV);
+			break;
+
+		case X64::Kind::Sse: EmitSse(e, in, at, next, idx, flags); break;
+
+		case X64::Kind::Bmi: EmitBmi(e, in, at, idx, flags); break;
+
+		default: c.Op(Wasm::Op::Unreachable); break;
+	}
+}
+
+struct Block {
+	uint64_t               start = 0;
 	std::vector<X64::Insn> insns;
 	std::vector<uint64_t>  addrs;
-	uint64_t               ip = start_ip;
-	while (insns.size() < g_max_block_insns) {
-		uint8_t buf[16] = {};
-		// Read as many of the next 15 bytes as are mapped.
-		uint32_t n = 0;
-		while (n < 15 && kyty_cpu_read(ip + n, buf + n, 1) == 0) {
-			n++;
-		}
-		if (n == 0) {
+	uint64_t               next = 0; // address after the last instruction
+};
+
+bool ReadInsn(uint64_t ip, X64::Insn* out) {
+	uint8_t buf[16] = {};
+	// Read as many of the next 15 bytes as are mapped.
+	uint32_t n = 0;
+	while (n < 15 && kyty_cpu_read(ip + n, buf + n, 1) == 0) {
+		n++;
+	}
+	if (n == 0) {
+		return false;
+	}
+	X64::Insn in = X64::Decode(buf, ip);
+	if (in.kind == X64::Kind::Unsupported || in.length > n) {
+		return false;
+	}
+	*out = in;
+	return true;
+}
+
+// Decodes a basic block at `start`: up to a control-flow instruction (included), an instruction
+// the translator doesn't handle (excluded), the start of a block already decoded, or `max` instructions.
+Block DecodeBlock(uint64_t start, const std::map<uint64_t, uint32_t>& known, uint32_t max) {
+	Block    b;
+	uint64_t ip = start;
+	b.start     = start;
+	while (b.insns.size() < max) {
+		if (ip != start && known.count(ip) != 0) {
 			break;
 		}
-		X64::Insn in = X64::Decode(buf, ip);
-		if (in.kind == X64::Kind::Unsupported || in.length > n) {
+		X64::Insn in;
+		if (!ReadInsn(ip, &in)) {
 			break;
 		}
-		insns.push_back(in);
-		addrs.push_back(ip);
+		b.insns.push_back(in);
+		b.addrs.push_back(ip);
 		ip += in.length;
 		if (EndsBlock(in)) {
 			break;
 		}
 	}
+	b.next = ip;
+	return b;
+}
 
-	// Flag liveness, backwards. Flags are live at the end of the block. 64-bit imul overflow
-	// needs a 128-bit product, so the block ends before one whose flags matter and the
-	// interpreter runs it. Ending the block earlier makes flags live at the new end, so the
-	// liveness is worked out again for what is left.
-	std::vector<bool> flags_needed;
-	for (;;) {
-		flags_needed.assign(insns.size(), false);
-		bool live = true;
-		for (size_t i = insns.size(); i-- > 0;) {
-			flags_needed[i] = live;
-			if (WritesFlags(insns[i])) {
-				live = ReadsFlags(insns[i]);
-			} else if (ReadsFlags(insns[i])) {
-				live = true;
-			}
+} // namespace
+
+extern "C" void kyty_jit_set_max_block(uint32_t n) {
+	g_max_block_insns = n < 1 ? 1 : (n > kMaxBlockInsns ? kMaxBlockInsns : n);
+}
+
+extern "C" void kyty_jit_set_precise_flags(int on) {
+	g_precise_flags = on != 0;
+}
+
+extern "C" int kyty_jit_compile(uint64_t start_ip) {
+	Layout l{};
+	kyty_jit_layout(&l.regs, &l.ip, &l.flags, &l.tlb, &l.xmm, &l.ymmh, &l.fs_base);
+
+	// Find the region: blocks reachable from start_ip, breadth first. A test that limits blocks
+	// to fewer instructions gets single blocks.
+	const bool                   single = g_max_block_insns < kMaxBlockInsns;
+	std::vector<Block>           blocks;
+	std::map<uint64_t, uint32_t> found;
+	std::deque<uint64_t>         work{start_ip};
+	uint32_t                     total = 0;
+	while (!work.empty() && blocks.size() < kMaxRegionBlocks && total < kMaxRegionInsns) {
+		const uint64_t a = work.front();
+		work.pop_front();
+		if (found.count(a) != 0) {
+			continue;
 		}
-		size_t cut = insns.size();
-		for (size_t i = 0; i < insns.size(); i++) {
-			if (insns[i].kind == X64::Kind::Imul && insns[i].width == 64 && flags_needed[i]) {
-				cut = i;
-				break;
-			}
+		Block b = DecodeBlock(a, found, std::min(g_max_block_insns, kMaxRegionInsns - total));
+		if (b.insns.empty()) {
+			continue;
 		}
-		if (cut == insns.size()) {
+		total += static_cast<uint32_t>(b.insns.size());
+		found[a]               = static_cast<uint32_t>(blocks.size());
+		const X64::Insn& last  = b.insns.back();
+		switch (last.kind) {
+			case X64::Kind::Jcc: work.push_back(last.target), work.push_back(b.next); break;
+			case X64::Kind::Jmp: work.push_back(last.target); break;
+			case X64::Kind::Call: work.push_back(last.target), work.push_back(b.next); break;
+			case X64::Kind::CallInd: work.push_back(b.next); break;
+			case X64::Kind::Ret:
+			case X64::Kind::JmpInd: break;
+			default: work.push_back(b.next); break;
+		}
+		blocks.push_back(std::move(b));
+		if (single) {
 			break;
 		}
-		insns.resize(cut);
-		addrs.resize(cut);
 	}
-	if (insns.empty()) {
+	if (blocks.empty() || blocks[0].start != start_ip) {
 		return 0;
 	}
 
-	Emitter     e(l);
-	Wasm::Code& c = e.Code();
-
-	for (size_t i = 0; i < insns.size(); i++) {
-		const X64::Insn& in      = insns[i];
-		const uint64_t   at      = addrs[i];
-		const uint64_t   next    = at + in.length;
-		const auto       idx     = static_cast<uint32_t>(i);
-		const bool       flags   = flags_needed[i];
-		const uint8_t    w       = in.width;
-		const bool       dst_mem = in.dst.type == X64::Operand::Type::Mem;
-		const bool       src_mem = in.src.type == X64::Operand::Type::Mem;
-
-		switch (in.kind) {
-			case X64::Kind::Nop: break;
-
-			case X64::Kind::Mov:
-				if (src_mem) {
-					e.EffectiveAddress(in.src, next), e.Translate(w / 8u, false, at, idx);
-				}
-				e.Value(in.src, w), c.Set(kV);
-				if (dst_mem) {
-					e.EffectiveAddress(in.dst, next), e.Translate(w / 8u, true, at, idx);
-					e.StoreHost(w, kV);
-				} else {
-					e.StoreReg(in.dst.reg, w, kV);
-				}
-				break;
-
-			case X64::Kind::MovZx:
-			case X64::Kind::MovSx:
-				if (src_mem) {
-					e.EffectiveAddress(in.src, next), e.Translate(in.src_width / 8u, false, at, idx);
-				}
-				e.Value(in.src, in.src_width);
-				if (in.kind == X64::Kind::MovSx) {
-					if (in.src_width == 32) {
-						c.Op(Wasm::Op::I64Extend32S);
-					} else {
-						const int64_t sh = 64 - in.src_width;
-						c.I64(sh), c.Op(Wasm::Op::I64Shl), c.I64(sh), c.Op(Wasm::Op::I64ShrS);
-					}
-				}
-				c.Set(kV);
-				e.StoreReg(in.dst.reg, w, kV);
-				break;
-
-			case X64::Kind::Lea:
-				e.EffectiveAddress(in.src, next);
-				c.Get(kEa), c.Set(kV);
-				e.StoreReg(in.dst.reg, w, kV);
-				break;
-
-			case X64::Kind::Alu: {
-				const bool writes = in.alu != X64::Alu::Cmp && in.alu != X64::Alu::Test;
-				if (dst_mem) {
-					e.EffectiveAddress(in.dst, next), e.Translate(w / 8u, writes, at, idx);
-				}
-				if (src_mem) { // dst is a register then
-					e.EffectiveAddress(in.src, next), e.Translate(w / 8u, false, at, idx);
-				}
-				e.Value(in.dst, w), c.Set(kA);
-				e.Value(in.src, w), c.Set(kB);
-				c.Get(kA), c.Get(kB);
-				switch (in.alu) {
-					case X64::Alu::Add: c.Op(Wasm::Op::I64Add); break;
-					case X64::Alu::Or: c.Op(Wasm::Op::I64Or); break;
-					case X64::Alu::And:
-					case X64::Alu::Test: c.Op(Wasm::Op::I64And); break;
-					case X64::Alu::Sub:
-					case X64::Alu::Cmp: c.Op(Wasm::Op::I64Sub); break;
-					case X64::Alu::Xor: c.Op(Wasm::Op::I64Xor); break;
-					default: c.Op(Wasm::Op::Unreachable); break;
-				}
-				c.Set(kR);
-				e.MaskR(w);
-				if (flags) {
-					switch (in.alu) {
-						case X64::Alu::Add: e.AddFlags(w, false); break;
-						case X64::Alu::Sub:
-						case X64::Alu::Cmp: e.SubFlags(w, false); break;
-						default:
-							e.SetLocalI32Zero(kCf), e.SetLocalI32Zero(kOf), e.SetLocalI32Zero(kAf);
-							break;
-					}
-					e.StoreFlags(w);
-				}
-				if (writes) {
-					if (dst_mem) {
-						e.StoreHost(w, kR);
-					} else {
-						e.StoreReg(in.dst.reg, w, kR);
-					}
-				}
-				break;
-			}
-
-			case X64::Kind::Inc:
-			case X64::Kind::Dec:
-			case X64::Kind::Neg:
-			case X64::Kind::Not: {
-				if (dst_mem) {
-					e.EffectiveAddress(in.dst, next), e.Translate(w / 8u, true, at, idx);
-				}
-				e.Value(in.dst, w), c.Set(kA);
-				if (in.kind == X64::Kind::Neg) {
-					// r = 0 - a, flags as sub(0, a)
-					c.Get(kA), c.Set(kB), c.I64(0), c.Set(kA);
-					c.Get(kA), c.Get(kB), c.Op(Wasm::Op::I64Sub), c.Set(kR);
-				} else if (in.kind == X64::Kind::Not) {
-					c.Get(kA), c.I64(-1), c.Op(Wasm::Op::I64Xor), c.Set(kR);
-				} else {
-					c.I64(1), c.Set(kB);
-					c.Get(kA), c.Get(kB);
-					c.Op(in.kind == X64::Kind::Inc ? Wasm::Op::I64Add : Wasm::Op::I64Sub);
-					c.Set(kR);
-				}
-				e.MaskR(w);
-				if (flags && in.kind != X64::Kind::Not) {
-					if (in.kind == X64::Kind::Inc) {
-						e.AddFlags(w, true);
-					} else {
-						e.SubFlags(w, in.kind == X64::Kind::Dec);
-						if (in.kind == X64::Kind::Neg) { // CF = source != 0
-							c.Get(kB), c.Op(Wasm::Op::I64Eqz), c.Op(Wasm::Op::I32Eqz), c.Set(kCf);
-						}
-					}
-					e.StoreFlags(w);
-				}
-				if (dst_mem) {
-					e.StoreHost(w, kR);
-				} else {
-					e.StoreReg(in.dst.reg, w, kR);
-				}
-				break;
-			}
-
-			case X64::Kind::Shift: {
-				const auto cnt = static_cast<uint32_t>(in.src.imm);
-				if (dst_mem) {
-					e.EffectiveAddress(in.dst, next), e.Translate(w / 8u, true, at, idx);
-				}
-				e.Value(in.dst, w), c.Set(kA);
-				if (in.shift == X64::ShiftOp::Sar && w == 32) {
-					c.Get(kA), c.Op(Wasm::Op::I64Extend32S), c.Set(kA);
-				}
-				c.Get(kA), c.I64(cnt);
-				c.Op(in.shift == X64::ShiftOp::Shl
-				         ? Wasm::Op::I64Shl
-				         : (in.shift == X64::ShiftOp::Shr ? Wasm::Op::I64ShrU : Wasm::Op::I64ShrS));
-				c.Set(kR);
-				e.MaskR(w);
-				if (flags) {
-					e.SetLocalI32Zero(kAf);
-					if (in.shift == X64::ShiftOp::Shl) {
-						e.Bit64(kA, w - cnt), c.Set(kCf);
-						e.Bit64(kR, w - 1u), c.Get(kCf), c.Op(Wasm::Op::I32Xor), c.Set(kOf);
-					} else if (in.shift == X64::ShiftOp::Shr) {
-						e.Bit64(kA, cnt - 1u), c.Set(kCf);
-						e.Bit64(kA, w - 1u), c.Set(kOf);
-					} else {
-						e.Bit64(kA, cnt - 1u), c.Set(kCf);
-						e.SetLocalI32Zero(kOf);
-					}
-					e.StoreFlags(w);
-				}
-				if (dst_mem) {
-					e.StoreHost(w, kR);
-				} else {
-					e.StoreReg(in.dst.reg, w, kR);
-				}
-				break;
-			}
-
-			case X64::Kind::Imul: {
-				if (src_mem) {
-					e.EffectiveAddress(in.src, next), e.Translate(w / 8u, false, at, idx);
-				}
-				e.Value(in.src, w);
-				if (w == 32) {
-					c.Op(Wasm::Op::I64Extend32S);
-				}
-				c.Set(kA);
-				e.Value(in.src2, w);
-				if (w == 32) {
-					c.Op(Wasm::Op::I64Extend32S);
-				}
-				c.Set(kB);
-				c.Get(kA), c.Get(kB), c.Op(Wasm::Op::I64Mul), c.Set(kV); // full product (32-bit)
-				c.Get(kV), c.Set(kR);
-				e.MaskR(w);
-				if (flags) { // only reached for 32-bit
-					// overflow if the 64-bit product doesn't fit in 32 bits signed
-					c.Get(kV), c.Get(kR), c.Op(Wasm::Op::I64Extend32S), c.Op(Wasm::Op::I64Ne);
-					c.Tee(kCf), c.Set(kOf);
-					e.SetLocalI32Zero(kAf);
-					e.StoreFlags(w);
-				}
-				e.StoreReg(in.dst.reg, w, kR);
-				break;
-			}
-
-			case X64::Kind::Cmov:
-				if (src_mem) {
-					e.EffectiveAddress(in.src, next), e.Translate(w / 8u, false, at, idx);
-				}
-				e.Value(in.src, w);
-				e.LoadReg(in.dst.reg);
-				e.Condition(in.cond);
-				c.Op(Wasm::Op::Select), c.Set(kV);
-				e.StoreReg(in.dst.reg, w, kV);
-				break;
-
-			case X64::Kind::Setcc:
-				e.Condition(in.cond);
-				c.Op(Wasm::Op::I64ExtendI32U), c.Set(kV);
-				if (dst_mem) {
-					e.EffectiveAddress(in.dst, next), e.Translate(1, true, at, idx);
-					e.StoreHost(8, kV);
-				} else {
-					e.StoreReg(in.dst.reg, 8, kV);
-				}
-				break;
-
-			case X64::Kind::Push:
-			case X64::Kind::Call: {
-				if (in.kind == X64::Kind::Push) {
-					e.LoadReg(in.src.reg);
-				} else {
-					c.I64(static_cast<int64_t>(next));
-				}
-				c.Set(kV);
-				e.LoadReg(4), c.I64(8), c.Op(Wasm::Op::I64Sub), c.Set(kEa);
-				e.Translate(8, true, at, idx);
-				e.StoreHost(64, kV);
-				c.Get(kM), c.Get(kEa), c.Mem(Wasm::Op::I64Store, l.regs + 4 * 8);
-				if (in.kind == X64::Kind::Call) {
-					e.ExitTo(in.target, idx + 1);
-				}
-				break;
-			}
-
-			case X64::Kind::Pop:
-			case X64::Kind::Ret:
-				e.LoadReg(4), c.Set(kEa);
-				e.Translate(8, false, at, idx);
-				e.LoadHost(64), c.Set(kV);
-				c.Get(kM), c.Get(kEa), c.I64(8), c.Op(Wasm::Op::I64Add);
-				c.Mem(Wasm::Op::I64Store, l.regs + 4 * 8);
-				if (in.kind == X64::Kind::Pop) {
-					e.StoreReg(in.dst.reg, 64, kV);
-				} else {
-					c.Get(kM), c.Get(kV), c.Mem(Wasm::Op::I64Store, l.ip);
-					c.I32(static_cast<int32_t>((idx + 1) * 2)), c.Op(Wasm::Op::Return);
-				}
-				break;
-
-			case X64::Kind::Jcc:
-				e.Condition(in.cond);
-				c.Op(Wasm::Op::If), c.Byte(Wasm::kBlockVoid);
-				e.ExitTo(in.target, idx + 1);
-				c.Op(Wasm::Op::End);
-				e.ExitTo(next, idx + 1);
-				break;
-
-			case X64::Kind::Jmp: e.ExitTo(in.target, idx + 1); break;
-
-			case X64::Kind::Sse: EmitSse(e, in, at, next, idx, flags); break;
-
-			default: c.Op(Wasm::Op::Unreachable); break;
+	// Lay the blocks out in address order, so a branch that isn't taken usually falls through to
+	// the next block.
+	std::vector<uint32_t> order(blocks.size());
+	for (uint32_t i = 0; i < order.size(); i++) {
+		order[i] = i;
+	}
+	std::sort(order.begin(), order.end(), [&](uint32_t x, uint32_t y) { return blocks[x].start < blocks[y].start; });
+	std::map<uint64_t, uint32_t> pos;
+	for (uint32_t k = 0; k < order.size(); k++) {
+		pos[blocks[order[k]].start] = k;
+	}
+	// Return addresses of the region's calls that are themselves in the region.
+	std::vector<uint64_t> returns;
+	for (const Block& b: blocks) {
+		const X64::Kind k = b.insns.back().kind;
+		if ((k == X64::Kind::Call || k == X64::Kind::CallInd) && pos.count(b.next) != 0 &&
+		    std::find(returns.begin(), returns.end(), b.next) == returns.end() && returns.size() < 8) {
+			returns.push_back(b.next);
 		}
 	}
-	const X64::Insn& last = insns.back();
-	if (!EndsBlock(last)) {
-		e.ExitTo(addrs.back() + last.length, static_cast<uint32_t>(insns.size()));
+
+	Emitter        e(l);
+	Wasm::Code&    c     = e.Code();
+	const auto     count = static_cast<uint32_t>(order.size());
+
+	// loop { block { ... block { br_table } code 0 } code 1 ... } with code k after the end of the
+	// k-th innermost block, so `br_table k` starts block k and code k falls through to code k + 1.
+	c.I32(static_cast<int32_t>(pos[start_ip])), c.Set(kPc);
+	c.Op(Wasm::Op::Loop), c.Byte(Wasm::kBlockVoid);
+	for (uint32_t k = 0; k < count; k++) {
+		c.Op(Wasm::Op::Block), c.Byte(Wasm::kBlockVoid);
 	}
-	// Every path returns explicitly; the function's end is unreachable.
+	c.Get(kPc), c.Op(Wasm::Op::BrTable), c.U32(count);
+	for (uint32_t k = 0; k < count; k++) {
+		c.U32(k);
+	}
+	c.U32(0);
+
+	for (uint32_t k = 0; k < count; k++) {
+		c.Op(Wasm::Op::End);
+		const Block&   b = blocks[order[k]];
+		const uint32_t n = static_cast<uint32_t>(b.insns.size());
+
+		// Continues at `target`: the block for it if it's in the region (through the loop, depth
+		// `depth` blocks deeper than the block's own code), otherwise back to the run loop. A
+		// backward branch first checks the budget.
+		auto go_to = [&](uint64_t target, uint32_t depth) {
+			auto it = pos.find(target);
+			if (it == pos.end()) {
+				e.ExitTo(target, 0);
+				return;
+			}
+			if (it->second <= k) {
+				c.Get(kN), c.I32(static_cast<int32_t>(kRegionBudget * 2)), c.Op(Wasm::Op::I32GeU);
+				c.Op(Wasm::Op::If), c.Byte(Wasm::kBlockVoid);
+				e.ExitTo(target, 0);
+				c.Op(Wasm::Op::End);
+			}
+			c.I32(static_cast<int32_t>(it->second)), c.Set(kPc);
+			c.Op(Wasm::Op::Br), c.U32(count - 1 - k + depth);
+		};
+		auto complete_block = [&]() { // kN += n * 2
+			c.Get(kN), c.I32(static_cast<int32_t>(n * 2)), c.Op(Wasm::Op::I32Add), c.Set(kN);
+		};
+
+		// Flag liveness, backwards. Flags are live at the end of the block.
+		std::vector<bool> flags_needed(n, false);
+		bool              live = true;
+		for (uint32_t i = n; i-- > 0;) {
+			flags_needed[i] = live || g_precise_flags;
+			if (WritesFlags(b.insns[i])) {
+				live = ReadsFlags(b.insns[i]);
+			} else if (ReadsFlags(b.insns[i])) {
+				live = true;
+			}
+		}
+
+		const X64::Insn& last     = b.insns.back();
+		const bool       transfer = EndsBlock(last);
+		for (uint32_t i = 0; i < (transfer ? n - 1 : n); i++) {
+			EmitBody(e, b.insns[i], b.addrs[i], i, flags_needed[i]);
+		}
+		const uint64_t at = b.addrs[n - 1];
+		switch (transfer ? last.kind : X64::Kind::Nop) {
+			case X64::Kind::Jcc:
+				complete_block();
+				e.Condition(last.cond);
+				c.Op(Wasm::Op::If), c.Byte(Wasm::kBlockVoid);
+				go_to(last.target, 1);
+				c.Op(Wasm::Op::End);
+				if (pos.count(b.next) == 0 || pos[b.next] != k + 1) {
+					go_to(b.next, 0);
+				}
+				break;
+			case X64::Kind::Jmp:
+				complete_block();
+				go_to(last.target, 0);
+				break;
+			case X64::Kind::Call:
+				c.I64(static_cast<int64_t>(b.next)), c.Set(kV);
+				PushValue(e, at, n - 1);
+				complete_block();
+				go_to(last.target, 0);
+				break;
+			case X64::Kind::Ret:
+				PopValue(e, at, n - 1);
+				complete_block();
+				for (uint64_t r: returns) {
+					c.Get(kV), c.I64(static_cast<int64_t>(r)), c.Op(Wasm::Op::I64Eq);
+					c.Op(Wasm::Op::If), c.Byte(Wasm::kBlockVoid);
+					go_to(r, 1);
+					c.Op(Wasm::Op::End);
+				}
+				c.Get(kM), c.Get(kV), c.Mem(Wasm::Op::I64Store, l.ip);
+				e.ReturnExecuted(0, false);
+				break;
+			case X64::Kind::JmpInd:
+			case X64::Kind::CallInd:
+				if (last.dst.type == X64::Operand::Type::Mem) {
+					e.EffectiveAddress(last.dst, b.next), e.Translate(8, false, at, n - 1);
+				}
+				e.Value(last.dst, 64), c.Set(kS);
+				if (last.kind == X64::Kind::CallInd) {
+					c.I64(static_cast<int64_t>(b.next)), c.Set(kV);
+					PushValue(e, at, n - 1);
+				}
+				complete_block();
+				c.Get(kM), c.Get(kS), c.Mem(Wasm::Op::I64Store, l.ip);
+				e.ReturnExecuted(0, false);
+				break;
+			default: // runs on into the next block, or stops before an instruction it can't translate
+				complete_block();
+				if (pos.count(b.next) == 0 || pos[b.next] != k + 1) {
+					go_to(b.next, 0);
+				}
+				break;
+		}
+	}
+	c.Op(Wasm::Op::End); // loop
+	// The last block always leaves through a branch or a return.
 	c.Op(Wasm::Op::Unreachable);
 
 	return Install(Wasm::BuildModule(kLocalTypes, c));

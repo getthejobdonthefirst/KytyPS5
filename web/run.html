@@ -57,7 +57,7 @@
 	Run your own: <input type="file" id="elf-file">
 </p>
 <pre id="log"></pre>
-<p><button id="copy-log">Copy log</button> <span id="copy-status" class="note">The copy also lists the system functions the game needs that the browser build lacks, and what each of its threads is doing.</span></p>
+<p><button id="copy-log">Copy log</button> <span id="copy-status" class="note">The copy also lists the system functions the game needs that the browser build lacks, what each of its threads is doing, and the instructions that still run in the slower interpreter.</span></p>
 
 <section id="game">
 	<h2>Your game files</h2>
@@ -514,8 +514,20 @@ function describeActivity() {
 	return lines.join('\n');
 }
 
+// How much of the program ran as translated WebAssembly, and the instructions the translator left
+// to the interpreter most often. "Copy log" adds it, to show what to translate next.
+function describeTranslator() {
+	let p = null;
+	try { p = kyty?.jitProfile(12); } catch { return ''; }
+	const total = p ? p.translated + p.interpreted : 0;
+	if (!total) return '';
+	const lines = [`Translator: ${(100 * p.translated / total).toFixed(1)}% of ${(total / 1e6).toFixed(1)}M instructions ran translated.`];
+	if (p.top.length) lines.push(`  Interpreted most often: ${p.top.map((t) => `${t.text.trim()} at ${t.where} (${t.count})`).join('; ')}`);
+	return lines.join('\n');
+}
+
 $('copy-log').addEventListener('click', async () => {
-	const extra = [missingImportsSummary(), describeActivity()].filter((x) => x).join('\n');
+	const extra = [missingImportsSummary(), describeActivity(), describeTranslator()].filter((x) => x).join('\n');
 	const text = $('log').textContent + (extra ? `\n${extra}\n` : '');
 	let ok = false;
 	try {

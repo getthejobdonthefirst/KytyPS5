@@ -101,52 +101,112 @@ KytyPS5's guest instruction patcher (`src/loader/guestInstructionPatcher.cpp`): 
 into straight-line blocks that end at control flow, analyze liveness, and emit replacement code.
 
 - **When.** The run loop counts how often each guest address is interpreted. After 32 visits, the
-  block starting there (up to 64 instructions, ending at a jump, call or return) is translated.
-  Blocks that can't be translated are marked and stay interpreted.
-- **Registers** stay in Blink's register file in linear memory, so the interpreter and translated
-  code can hand over at any instruction boundary.
+  code reachable from there is translated as one region.
+- **Regions.** A region holds up to 48 blocks (1,024 instructions), found by following direct
+  jumps, branches and calls from the hot address. Its blocks branch to each other through a loop
+  around a `br_table`, so a guest loop runs inside one WebAssembly call, and a return goes
+  straight back to the block after its call when that block is in the region. A region goes back
+  to the run loop after about 20,000 instructions, so other guest threads and timers keep running.
+- **Registers** stay in Blink's register file in linear memory (the upper halves of the ymm
+  registers too), so the interpreter and translated code can hand over at any instruction
+  boundary.
 - **Memory** goes through a 4096-entry TLB (guest page to host page) checked inline. A miss calls
-  back into Blink's page tables. An access that would fault or crosses a page ends the block at
+  back into Blink's page tables. An access that would fault or crosses a page leaves the region at
   that instruction, and the interpreter runs it, so faults stay precise.
-- **Flags** are only computed when a later instruction can observe them (backwards liveness over
-  the block), in Blink's format, including lazy parity.
-- **Integer coverage.** `mov`, `movzx`/`movsx`/`movsxd`, `lea`,
-  `add`/`or`/`and`/`sub`/`xor`/`cmp`/`test`, `inc`/`dec`/`neg`/`not`, shifts by an immediate,
-  `imul`, `cmovcc`, `setcc`, `push`/`pop`, `jcc`/`jmp`/`call`/`ret` (direct), and nops, at 32 and
-  64 bits plus byte stores.
-- **SSE/SSE2 coverage** (`web/src/jit/sse.cpp`), using WebAssembly SIMD for packed operations:
-  `movaps`/`movups`/`movdqa`/`movdqu`/`movss`/`movsd`/`movd`/`movq`; `add`/`sub`/`mul`/`div`/
-  `min`/`max`/`sqrt` in ps/pd/ss/sd forms; `and`/`andn`/`or`/`xor` (ps/pd and `p*`);
-  `paddd`/`psubd`/`paddq`/`psubq`/`pcmpeqd`/`pcmpgtd`; `cmpps`/`cmpss`/`cmppd`/`cmpsd`;
-  `shufps`/`pshufd`/unpack low/high; `pslld`/`psrld`/`psrad`/`psllq`/`psrlq` by an immediate;
-  `cvtdq2ps`/`cvtps2dq`/`cvttps2dq`/`cvtsi2ss`/`cvtsi2sd`/`cvt(t)ss2si`/`cvt(t)sd2si`/
-  `cvtss2sd`/`cvtsd2ss`; `comiss`/`ucomiss`/`comisd`/`ucomisd`. Float-to-integer conversions
-  return 0x80000000 for out-of-range values as on x86, `min`/`max` follow x86 NaN rules, and
-  aligned 128-bit accesses check alignment. The MXCSR rounding mode is assumed to be the default
-  (round to nearest).
-- **Everything else** (AVX, 8/16-bit arithmetic, `adc`/`sbb`, string instructions, indirect
-  branches, other SSE) ends the block and runs in the interpreter.
-- **Each block is its own WebAssembly module** that imports the main module's memory and a
+- **Flags** are only computed when a later instruction in the block can observe them (backwards
+  liveness), in Blink's format, including lazy parity.
+- **Integer coverage.** The general-purpose instructions at 8, 16, 32 and 64 bits (a few forms
+  that use `ah`, `bh`, `ch` or `dh` excepted): moves and sign or zero extensions, `lea`, every ALU
+  operation including `adc`/`sbb`, `inc`/`dec`/`neg`/`not`, shifts and `rol`/`ror` by an
+  immediate or `cl`, `imul`/`mul`/`div`/`idiv`, `cbw` to `cqo`, `cmovcc`/`setcc`, `xchg`, `xadd`
+  and `cmpxchg` (with or without `lock`), `bt`/`bts`/`btr`/`btc`, `bsf`/`bsr`/`tzcnt`/`lzcnt`/
+  `popcnt`, `bswap`, `push`/`pop`/`leave`, and direct and indirect jumps and calls. BMI1 and BMI2
+  too: `andn`, `bextr`, `blsi`/`blsmsk`/`blsr`, `bzhi`, `shlx`/`shrx`/`sarx`, `rorx` and `mulx`
+  (not `pdep`/`pext`).
+- **Vector coverage** (`web/src/jit/sse.cpp`), using WebAssembly SIMD: SSE to SSE4.1 in legacy
+  and VEX (AVX) encodings, and AVX/AVX2 on 256-bit ymm registers as two 128-bit halves. That
+  covers moves, loads and stores of every width, float arithmetic, comparisons (all 32 VEX
+  predicates), conversions, packed integer arithmetic, shifts, packs, unpacks, sign and zero
+  extensions, shuffles, `pshufb`, blends including `blendv`, permutes (`vpermq`, `vpermd`,
+  `vperm2f128`, `vpermilps`), broadcasts, 128-bit inserts and extracts, `ptest`, rounding and
+  horizontal adds. FMA3 runs translated in single precision: product and sum are computed in
+  double precision and rounded once, and the rare inputs where that could differ from a fused
+  result (a sum exactly halfway between two floats, a denormal or a NaN) go to the interpreter.
+  Double-precision FMA stays interpreted. Float-to-integer conversions return the x86 "integer
+  indefinite" value for out-of-range inputs, `min`/`max` follow x86 NaN rules, legacy SSE checks
+  the alignment of 16-byte accesses and VEX doesn't (as on the CPU), and 128-bit VEX writes clear
+  the upper half of the ymm register. The MXCSR rounding mode is assumed to be the default (round
+  to nearest).
+- **Everything else** (x87, string instructions, `fs:`/`gs:` accesses, `syscall`, `cpuid`,
+  `rdtsc`, AES, SHA, F16C and a few rarer vector instructions such as `pmulhw`, `psadbw` and
+  `palignr`) ends the block and runs in the interpreter. The run page's "Copy log" gives the share
+  of instructions that ran translated and the instructions the interpreter ran most often, so a
+  game's log shows what to translate next.
+- **Each region is its own WebAssembly module** that imports the main module's memory and a
   translation helper, and is added to the function table.
 - **Not handled yet:** self-modifying code. Writes to code that has already been translated are
   not detected.
 
 `web/tests/jit_difftest.mjs` runs a guest twice in lockstep, translated and interpreted, and
-compares every general register, `rip`, the flags and all 16 xmm registers after each translated
-block. `MAX_BLOCK=1` translates one instruction per block to pinpoint a wrong translation. On the
-integer demo it checks about 2.5 million instructions and on the SSE demo about 85 million, with
-no differences. AF is masked by default: the translator computes it as hardware does, while
-Blink's interpreter differs for `inc`/`dec`/`neg`, and 64-bit code never reads it.
+compares every general register, `rip`, all flags and all 16 ymm registers (both halves) after each
+translated region. For this test the translator computes every flag result, even ones a later
+instruction overwrites, so the state also matches where a region stops early for the interpreter.
+`MAX_BLOCK=1` translates one instruction per block to pinpoint a wrong translation. It checks about
+2.5 million instructions of the integer demo, 85 million of the SSE demo, 15 million of the
+instruction tests, 5 million of the AVX test and 23 million of the benchmark below, with no
+differences. A guest that reads `rdtsc` can't be compared this way, because Blink reads the host's
+clock.
 
-The lockstep test also found a bug in Blink itself: `cmpps`/`cmpss`/`cmppd`/`cmpsd` wrote the
+The lockstep test also found bugs in Blink itself. `cmpps`/`cmpss`/`cmppd`/`cmpsd` wrote the
 comparison result as the float -1.0 instead of an all-ones mask. `web/blink_overrides/ssefloat.c`
 is Blink's file with that fixed (and `comiss`/`ucomiss` clearing AF, as the CPU does), and the
-build uses it in place of the original.
+build uses it in place of the original. `inc` and `neg` set AF differently from the CPU, which the
+build patches (see below).
 
-A translator bug found by the instruction tests below: a block that ended early at a 64-bit `imul`
-whose flags were needed kept the old instruction addresses, so the block jumped into the middle of
-an instruction afterwards. Blocks are now cut together with their address list and flag liveness
-is recomputed.
+Translator bugs the tests found: a block that ended early at a 64-bit `imul` whose flags were
+needed kept the old instruction addresses, so it jumped into the middle of an instruction
+afterwards (blocks are now cut together with their address list, and flag liveness is
+recomputed); `bsf` and `bsr` returned 0 for a nonzero source; and `imul` overwrote SF, ZF and PF,
+which Blink keeps (the CPU leaves them undefined).
+
+### Benchmark
+
+`web/guest/jit_bench.c` holds 15 kernels typical of game code: LZ compression and decompression,
+xxHash32, CRC32, particles, 4x4 matrix transforms, sorting, strings, a hash map, atomics, bit
+manipulation, a bytecode interpreter, virtual calls, copies and a mix. It is built the way PS5 code
+is (`clang -O2 -march=znver2`), so the compiler uses AVX, AVX2, FMA and BMI encodings throughout.
+`jit_bench.mjs` runs it with the translator and with the interpreter alone, checks that both give
+the same checksums (which match a native run of the same code), and prints each kernel's speed-up:
+
+```bash
+node web/tests/jit_bench.mjs --runs=3 web/guest/jit_bench.elf
+```
+
+On the shared build machine, where single runs vary by up to two times, the best of three runs:
+
+| Kernel | Translator (ms) | Interpreter (ms) | Speed-up |
+| --- | --- | --- | --- |
+| lz_compress | 18.5 | 68.3 | 3.7x |
+| lz_decompress | 38.6 | 177.6 | 4.6x |
+| xxhash32 | 1.7 | 2.7 | 1.6x |
+| crc32 | 2.9 | 11.8 | 4.1x |
+| particles | 6.8 | 15.8 | 2.3x |
+| transform | 12.6 | 65.4 | 5.2x |
+| sort | 14.4 | 90.0 | 6.3x |
+| strings | 12.5 | 96.5 | 7.7x |
+| hashmap | 14.8 | 55.8 | 3.8x |
+| atomics | 3.2 | 25.0 | 7.9x |
+| bits | 2.7 | 28.9 | 10.9x |
+| vm | 31.6 | 84.9 | 2.7x |
+| virtual | 12.0 | 111.5 | 9.3x |
+| copy | 7.1 | 52.3 | 7.3x |
+| mix | 2.9 | 18.7 | 6.4x |
+| All 23.9 million instructions | 201 | 1,056 | 5.2x |
+
+99.8% of the instructions ran translated (the rest is code run fewer than 32 times, and early
+exits). That is about 119 million instructions per second against 23 million for the interpreter;
+single runs measured between 2x and 5x. The short kernels (`xxhash32`, `particles`) include the
+time to translate their code.
 
 ## Instructions Blink lacked
 
@@ -158,8 +218,9 @@ for byte shuffles on Zen 2); `xsavec`; and AMD's `clzero`, `monitorx` and `mwait
 copies a few Blink sources with exact text replacements (`kyty_patch_blink` in `CMakeLists.txt`),
 so the submodule stays untouched: `GetOp` is renamed so `kyty_ops.c` sees every opcode first, VEX
 instructions are offered to `kyty_ops.c` before Blink's own dispatch, `0F 78` is decoded with its
-two immediate bytes, `xrstor` accepts the compacted header `xsavec` writes, and `lzcnt` returns the
-count of leading zeros (Blink returned the index of the highest set bit).
+two immediate bytes, `xrstor` accepts the compacted header `xsavec` writes, `lzcnt` returns the
+count of leading zeros (Blink returned the index of the highest set bit), and `inc` and `neg` set
+AF as the CPU does.
 
 Three tests cover the instruction set, each run with the translator and with the interpreter:
 
@@ -844,13 +905,12 @@ Ajm, Audiodec, Voice, Acm, AudioIn, the video decoders, Ampr, Json2, Ime, Fiber,
 PlayGo, Rtc, offline network (Http and Http2) and PSN, save data, Share and dialog libraries), threads
 taking turns on one core, game files read on demand, CPU-drawn frames on the canvas, GPU draws and
 compute dispatches through WebGPU, sound through WebAudio and controller input, with x86-64 code
-translated to WebAssembly at roughly 400 million instructions per second.
+translated to WebAssembly (about 99.8% of the instructions of AVX-compiled benchmark code).
 
 What doesn't: much of what the PS5 GPU draws (see "Not done yet" above), MP3, AAC and Opus sound
 (decoded as silence), video pictures (found and timed from the streams, but black), a real
 network, typing into the on-screen keyboard, the remaining system libraries (the trophy list and
-others), translating AVX code (it runs in
-the interpreter), and real parallelism. In practice a commercial game soon calls functions the browser build doesn't have. By default those
+others), and real parallelism. In practice a commercial game soon calls functions the browser build doesn't have. By default those
 return 0 and the game runs on, which gets it further but often into a crash or a wait that never
 ends; the log lists every function it skipped.
 
@@ -859,10 +919,10 @@ ends; the log lists every function it skipped.
 KytyPS5 is a translation layer. It loads the game's x86-64 code into memory and jumps straight into
 it on the host CPU. Running that in a browser needs:
 
-1. **A much faster CPU.** With the translator, integer and SSE code runs at roughly 350 to 570
-   million instructions per second on one thread. A PS5 game runs billions per second on several
-   cores and uses AVX/AVX2, which isn't translated yet, so it is still well over ten times too
-   slow on one core, before counting threads.
+1. **A much faster CPU.** With the translator, game-like code compiled for the PS5's CPU (AVX,
+   AVX2, FMA and BMI included) runs at roughly 100 to 600 million instructions per second on one
+   thread, depending on the code. A PS5 game runs billions per second on several cores, so it is
+   still well over ten times too slow on one core, before counting threads.
 2. **A new memory model.** The desktop build reserves fixed host address ranges up to about 1 TB
    and relies on `mmap`, `mprotect` and fault signals to track GPU memory. WebAssembly has a flat
    heap of at most 4 to 16 GB and no page protection.
@@ -871,14 +931,13 @@ it on the host CPU. Running that in a browser needs:
 4. **Threads, audio, video and input** on top of Web Workers, Web Audio, WebCodecs and the Gamepad
    API, in place of host threads, OpenAL, FFmpeg and SDL3.
 
-5. **The system libraries.** The loader resolves a game's imports to traps, and about 720
+5. **The system libraries.** The loader resolves a game's imports to traps, and about 1,480
    functions run behind them (libkernel and POSIX, and the libraries games call while they
    start), but the rest of KytyPS5's library code can't run there yet. It dereferences guest pointers directly, because on the desktop
    guest and host addresses are the same, and here guest memory lives in Blink's page table. Each
    library function needs a version that copies its arguments in and out of guest memory, the
    way `src/hle_kernel.cpp` does. Games' threads all share one core here.
 
-Possible next steps, in rough order of effort: chain translated blocks directly instead of
-returning to the run loop, keep hot registers in WebAssembly locals within a block, translate AVX,
-port a few HLE
-libraries such as `libKernel` and `libVideoOut` to copy through guest memory, then decode PS5 shaders with the shader recompiler and translate them to WGSL.
+Possible next steps for the CPU, in rough order of effort: keep hot registers in WebAssembly
+locals within a region, carry flag liveness across blocks, translate whatever a game's "Copy log"
+shows the interpreter running most, and run guest threads in Web Workers for real parallelism.

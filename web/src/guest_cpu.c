@@ -47,11 +47,14 @@ struct JitEntry {
 	uint64_t ip;
 	int32_t  fn;
 	uint32_t hits;
+	uint32_t interpreted; // times the interpreter ran the instruction here (for the profile)
 };
 typedef int (*JitFn)(struct Machine*);
 static struct JitEntry g_jit_cache[KYTY_JIT_CACHE_SIZE];
 static int             g_jit_enabled = 1;
 static uint32_t        g_jit_blocks;
+// Instructions run in translated blocks and by the interpreter while the translator was on.
+static uint64_t g_jit_translated, g_jit_interpreted;
 
 // Guest page -> host page TLB read by translated code. Tags are page number + 1 so a zeroed
 // entry never matches.
@@ -95,6 +98,8 @@ int kyty_cpu_init(void) {
 static void JitFlush(void) {
 	memset(g_jit_tlb, 0, sizeof(g_jit_tlb));
 	memset(g_jit_cache, 0, sizeof(g_jit_cache));
+	g_jit_translated  = 0;
+	g_jit_interpreted = 0;
 }
 
 void kyty_cpu_set_jit(int enabled) {
@@ -106,6 +111,38 @@ uint32_t kyty_cpu_jit_blocks(void) {
 	return g_jit_blocks;
 }
 
+void kyty_cpu_jit_counts(uint64_t* translated, uint64_t* interpreted) {
+	*translated  = g_jit_translated;
+	*interpreted = g_jit_interpreted;
+}
+
+uint32_t kyty_cpu_jit_profile(uint64_t* ips, uint32_t* counts, uint32_t max) {
+	// The instructions the translator couldn't start a block with that the interpreter ran most
+	// often, from the translation cache (an entry lost to a collision loses its count).
+	uint32_t n = 0;
+	for (uint32_t i = 0; i < KYTY_JIT_CACHE_SIZE; i++) {
+		const struct JitEntry* e = &g_jit_cache[i];
+		if (e->fn >= 0 || e->interpreted == 0) {
+			continue;
+		}
+		uint32_t at = n < max ? n++ : max;
+		if (at == max && (max == 0 || counts[max - 1] >= e->interpreted)) {
+			continue;
+		}
+		if (at == max) {
+			at = max - 1;
+		}
+		while (at > 0 && counts[at - 1] < e->interpreted) {
+			ips[at]    = ips[at - 1];
+			counts[at] = counts[at - 1];
+			at--;
+		}
+		ips[at]    = e->ip;
+		counts[at] = e->interpreted;
+	}
+	return n;
+}
+
 void kyty_cpu_get_state(uint64_t* out) {
 	for (int i = 0; i < 16; i++) {
 		out[i] = Get64(g_cpu->weg[i]);
@@ -115,18 +152,22 @@ void kyty_cpu_get_state(uint64_t* out) {
 	for (int i = 0; i < 16; i++) {
 		out[18 + i * 2]     = Get64(g_cpu->xmm[i]);
 		out[18 + i * 2 + 1] = Get64(g_cpu->xmm[i] + 8);
+		out[50 + i * 2]     = Get64(g_cpu->ymmh[i]);
+		out[50 + i * 2 + 1] = Get64(g_cpu->ymmh[i] + 8);
 	}
 }
 
 void kyty_jit_layout(uint32_t* regs, uint32_t* ip, uint32_t* flags, uint32_t* tlb,
-                     uint32_t* xmm) {
+                     uint32_t* xmm, uint32_t* ymmh, uint32_t* fs_base) {
 	// Translated code addresses the machine through its pointer plus these offsets; the TLB is
 	// a fixed address in linear memory.
-	*regs  = (uint32_t)offsetof(struct Machine, weg);
-	*ip    = (uint32_t)offsetof(struct Machine, ip);
-	*flags = (uint32_t)offsetof(struct Machine, flags);
-	*tlb   = (uint32_t)(uintptr_t)g_jit_tlb;
-	*xmm   = (uint32_t)offsetof(struct Machine, xmm);
+	*regs    = (uint32_t)offsetof(struct Machine, weg);
+	*ip      = (uint32_t)offsetof(struct Machine, ip);
+	*flags   = (uint32_t)offsetof(struct Machine, flags);
+	*tlb     = (uint32_t)(uintptr_t)g_jit_tlb;
+	*xmm     = (uint32_t)offsetof(struct Machine, xmm);
+	*ymmh    = (uint32_t)offsetof(struct Machine, ymmh);
+	*fs_base = (uint32_t)offsetof(struct Machine, fs.base);
 }
 
 uint32_t kyty_jit_translate(uint64_t addr, uint32_t size, uint32_t write) {
@@ -315,10 +356,12 @@ int kyty_cpu_run(uint64_t max_instructions, uint64_t* executed) {
 			if (e->ip == ip) {
 				if (e->fn > 0) {
 					int r = ((JitFn)(uintptr_t)e->fn)(m);
-					count = count + (uint64_t)(r >> 1);
+					count            = count + (uint64_t)(r >> 1);
+					g_jit_translated += (uint64_t)(r >> 1);
 					if ((r & 1) != 0) {
 						// The block stopped at an instruction it couldn't finish (TLB miss that
 						// faults or crosses a page); the interpreter runs it precisely.
+						g_jit_interpreted++;
 						ExecuteInstruction(m);
 						count = count + 1;
 					}
@@ -332,11 +375,14 @@ int kyty_cpu_run(uint64_t max_instructions, uint64_t* executed) {
 					}
 					e->fn = -1;
 				}
+				e->interpreted++;
 			} else {
-				e->ip   = ip;
-				e->fn   = 0;
-				e->hits = 1;
+				e->ip          = ip;
+				e->fn          = 0;
+				e->hits        = 1;
+				e->interpreted = 1;
 			}
+			g_jit_interpreted++;
 		}
 		ExecuteInstruction(m);
 		count = count + 1;

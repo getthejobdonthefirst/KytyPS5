@@ -81,18 +81,26 @@ uint32_t kyty_cpu_hle_index(void);
 
 // Turns the x86-64 to WebAssembly translator on or off (on by default).
 void kyty_cpu_set_jit(int enabled);
-// Copies rax..r15, rip, flags and xmm0..15 as 64-bit halves (50 values) for testing.
+// Copies rax..r15, rip, flags, xmm0..15 as 64-bit halves, then the upper halves of ymm0..15 as
+// 64-bit halves (82 values) for testing.
 void kyty_cpu_get_state(uint64_t* out);
 // Number of translated blocks.
 uint32_t kyty_cpu_jit_blocks(void);
+// Instructions run in translated blocks and by the interpreter since the translator was turned on.
+void     kyty_cpu_jit_counts(uint64_t* translated, uint64_t* interpreted);
+// The `max` instructions that the translator could not translate and the interpreter ran most
+// often: their addresses and counts, most frequent first. Returns how many it filled in.
+uint32_t kyty_cpu_jit_profile(uint64_t* ips, uint32_t* counts, uint32_t max);
 
 // Used by translated code (web/src/jit/translator.cpp).
 void     kyty_jit_layout(uint32_t* regs, uint32_t* ip, uint32_t* flags, uint32_t* tlb,
-                         uint32_t* xmm);
+                         uint32_t* xmm, uint32_t* ymmh, uint32_t* fs_base);
 uint32_t kyty_jit_translate(uint64_t addr, uint32_t size, uint32_t write);
 int      kyty_jit_compile(uint64_t ip);
 // Limits translated blocks to n instructions (1..64); for narrowing down translator bugs.
 void     kyty_jit_set_max_block(uint32_t n);
+// Makes translated code compute every flag result (for comparing it with the interpreter).
+void     kyty_jit_set_precise_flags(int on);
 // Disassembles the instruction at `vaddr` (Blink's disassembler) into `out`. Returns 0 on success.
 int      kyty_cpu_disasm(uint64_t vaddr, char* out, uint32_t size);
 int      kyty_cpu_fault_code(void);

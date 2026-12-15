@@ -77,6 +77,18 @@ kyty_patch_blink(machine.c
 	# set bit instead of the number of leading zeros.
 	"  u64 r = x ? bsr(x) : bits%SEMI%"
 	"  u64 r = x ? bits - 1 - bsr(x) : bits%SEMI%")
+# AF after INC (the carry out of bit 3: the result's low nibble is 0) and NEG (a borrow into bit 4:
+# the operand's low nibble isn't 0). Blink compared with an operand INC doesn't have and used CF
+# for NEG; the translator computes them as the CPU does, and the lockstep test compares AF too.
+kyty_patch_blink(alu.c
+	"  sf = z >> 7%SEMI%\n  af = (z & 15) < (y & 15)%SEMI%" "  sf = z >> 7%SEMI%\n  af = (z & 15) == 0%SEMI%"
+	"  sf = z >> 15%SEMI%\n  af = (z & 15) < (y & 15)%SEMI%" "  sf = z >> 15%SEMI%\n  af = (z & 15) == 0%SEMI%"
+	"  sf = z >> 31%SEMI%\n  af = (z & 15) < (y & 15)%SEMI%" "  sf = z >> 31%SEMI%\n  af = (z & 15) == 0%SEMI%"
+	"  sf = z >> 63%SEMI%\n  af = (z & 15) < (y & 15)%SEMI%" "  sf = z >> 63%SEMI%\n  af = (z & 15) == 0%SEMI%"
+	"  af = cf = !!x%SEMI%\n  of = x == 0x80%SEMI%" "  cf = !!x%SEMI%\n  af = (x & 15) != 0%SEMI%\n  of = x == 0x80%SEMI%"
+	"  af = cf = !!x%SEMI%\n  of = x == 0x8000%SEMI%" "  cf = !!x%SEMI%\n  af = (x & 15) != 0%SEMI%\n  of = x == 0x8000%SEMI%"
+	"  af = cf = !!x%SEMI%\n  of = x == 0x80000000%SEMI%" "  cf = !!x%SEMI%\n  af = (x & 15) != 0%SEMI%\n  of = x == 0x80000000%SEMI%"
+	"  af = cf = !!x%SEMI%\n  of = x == 0x8000000000000000%SEMI%" "  cf = !!x%SEMI%\n  af = (x & 15) != 0%SEMI%\n  of = x == 0x8000000000000000%SEMI%")
 # 0F 78 (SSE4a EXTRQ/INSERTQ) has two immediate bytes; Blink's decoder reads one.
 kyty_patch_blink(x86.c
 	"        if (Osz(x->op.rde) || Rep(x->op.rde) == 2) {\n          *imm_width = xed_bytes2bits(1)%SEMI%"

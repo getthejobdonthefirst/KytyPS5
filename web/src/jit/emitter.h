@@ -18,6 +18,11 @@ enum : uint32_t {
 	kX, kY,                                              // v128
 	kF, kG,                                              // f32
 	kDa, kDb,                                            // f64
+	kN,   // i32: twice the instructions completed in earlier basic blocks of this call
+	kPc,  // i32: the basic block to run next (an index into the region)
+	kP, kQ, kS, // i64 scratch for wide products and divisions
+	kZ,         // v128 scratch
+	kW0, kW1, kW2, kW3, kW4, kW5, // v128 scratch for 256-bit and cross-lane AVX operations
 	kLocalCount
 };
 
@@ -25,27 +30,39 @@ inline const std::vector<Wasm::Type> kLocalTypes = {
     Wasm::Type::I64, Wasm::Type::I64, Wasm::Type::I64, Wasm::Type::I64, Wasm::Type::I32,
     Wasm::Type::I32, Wasm::Type::I32, Wasm::Type::I32, Wasm::Type::I32, Wasm::Type::I64,
     Wasm::Type::I32, Wasm::Type::V128, Wasm::Type::V128, Wasm::Type::F32, Wasm::Type::F32,
-    Wasm::Type::F64, Wasm::Type::F64};
+    Wasm::Type::F64, Wasm::Type::F64, Wasm::Type::I32, Wasm::Type::I32, Wasm::Type::I64,
+    Wasm::Type::I64, Wasm::Type::I64, Wasm::Type::V128, Wasm::Type::V128, Wasm::Type::V128,
+    Wasm::Type::V128, Wasm::Type::V128, Wasm::Type::V128, Wasm::Type::V128};
 
 // Flag bits in Blink's representation.
 constexpr uint32_t kCF = 1u << 0, kPF = 1u << 2, kAF = 1u << 4, kZF = 1u << 6, kSF = 1u << 7,
                    kOF = 1u << 11, kLazyParity = 0xff000000u;
 
 struct Layout {
-	uint32_t regs, ip, flags, tlb, xmm;
+	uint32_t regs, ip, flags, tlb, xmm, ymmh, fs_base;
 };
 
 inline uint64_t Mask(uint8_t width) {
 	return width == 64 ? ~0ull : ((1ull << width) - 1);
 }
 
+// Whether the instruction reads the flags, or writes only some of them (so the others pass through).
 inline bool ReadsFlags(const X64::Insn& in) {
 	switch (in.kind) {
 		case X64::Kind::Jcc:
 		case X64::Kind::Cmov:
 		case X64::Kind::Setcc:
 		case X64::Kind::Inc: // keep CF
-		case X64::Kind::Dec: return true;
+		case X64::Kind::Dec:
+		case X64::Kind::BitScan:
+		case X64::Kind::BitTest: return true;
+		case X64::Kind::Alu: return in.alu == X64::Alu::Adc || in.alu == X64::Alu::Sbb;
+		case X64::Kind::Shift: // a count of 0 changes no flags; rotates change only CF and OF
+			return in.src.type == X64::Operand::Type::Reg || in.shift == X64::ShiftOp::Rol ||
+			       in.shift == X64::ShiftOp::Ror;
+		case X64::Kind::MulDiv: return in.mulop == X64::MulOp::Mul || in.mulop == X64::MulOp::Imul;
+		case X64::Kind::Imul: return true;                // sets only CF and OF
+		case X64::Kind::Bmi: return in.bmi == X64::kBzhi; // leaves AF and PF
 		default: return false;
 	}
 }
@@ -57,8 +74,14 @@ inline bool WritesFlags(const X64::Insn& in) {
 		case X64::Kind::Dec:
 		case X64::Kind::Neg:
 		case X64::Kind::Shift:
-		case X64::Kind::Imul: return true;
-		case X64::Kind::Sse: return in.sse == X64::SseOp::Comis;
+		case X64::Kind::Imul:
+		case X64::Kind::Xadd:
+		case X64::Kind::Cmpxchg:
+		case X64::Kind::BitScan:
+		case X64::Kind::BitTest: return true;
+		case X64::Kind::MulDiv: return in.mulop == X64::MulOp::Mul || in.mulop == X64::MulOp::Imul;
+		case X64::Kind::Sse: return in.sse == X64::SseOp::Comis || in.sse == X64::SseOp::Ptest;
+		case X64::Kind::Bmi: return in.bmi <= X64::kBlsi; // andn, bextr, bzhi, blsr, blsmsk, blsi
 		default: return false;
 	}
 }
@@ -68,7 +91,9 @@ inline bool EndsBlock(const X64::Insn& in) {
 		case X64::Kind::Jcc:
 		case X64::Kind::Jmp:
 		case X64::Kind::Call:
-		case X64::Kind::Ret: return true;
+		case X64::Kind::Ret:
+		case X64::Kind::JmpInd:
+		case X64::Kind::CallInd: return true;
 		default: return false;
 	}
 }
@@ -99,9 +124,23 @@ public:
 		m_c.Mem(Wasm::Op::I64Store, m_l.regs + reg * 8u);
 	}
 
+	// Returns to the run loop, reporting the instructions completed: those of earlier basic blocks
+	// (kN) and `executed` more. `stopped` asks the run loop to interpret the instruction at rip.
+	void ReturnExecuted(uint32_t executed, bool stopped) {
+		m_c.Get(kN), m_c.I32(static_cast<int32_t>(executed * 2 + (stopped ? 1 : 0)));
+		m_c.Op(Wasm::Op::I32Add), m_c.Op(Wasm::Op::Return);
+	}
+
 	void ExitTo(uint64_t ip, uint32_t executed) {
 		m_c.Get(kM), m_c.I64(static_cast<int64_t>(ip)), m_c.Mem(Wasm::Op::I64Store, m_l.ip);
-		m_c.I32(static_cast<int32_t>(executed * 2)), m_c.Op(Wasm::Op::Return);
+		ReturnExecuted(executed, false);
+	}
+
+	// Leaves the block before the instruction at `insn_ip` (its `index` in the basic block), for
+	// the interpreter to run it.
+	void StopAt(uint64_t insn_ip, uint32_t index) {
+		m_c.Get(kM), m_c.I64(static_cast<int64_t>(insn_ip)), m_c.Mem(Wasm::Op::I64Store, m_l.ip);
+		ReturnExecuted(index, true);
 	}
 
 	// Computes the effective address of a memory operand into local kEa.
@@ -130,6 +169,9 @@ public:
 				m_c.I64(o.disp), m_c.Op(Wasm::Op::I64Add);
 			}
 		}
+		if (o.seg == 4) { // fs: the thread pointer
+			m_c.Get(kM), m_c.Mem(Wasm::Op::I64Load, m_l.fs_base), m_c.Op(Wasm::Op::I64Add);
+		}
 		m_c.Set(kEa);
 	}
 
@@ -138,8 +180,7 @@ public:
 	void RequireAligned16(uint64_t insn_ip, uint32_t index) {
 		m_c.Get(kEa), m_c.Op(Wasm::Op::I32WrapI64), m_c.I32(15), m_c.Op(Wasm::Op::I32And);
 		m_c.Op(Wasm::Op::If), m_c.Byte(Wasm::kBlockVoid);
-		m_c.Get(kM), m_c.I64(static_cast<int64_t>(insn_ip)), m_c.Mem(Wasm::Op::I64Store, m_l.ip);
-		m_c.I32(static_cast<int32_t>(index * 2 + 1)), m_c.Op(Wasm::Op::Return);
+		StopAt(insn_ip, index);
 		m_c.Op(Wasm::Op::End);
 	}
 
@@ -151,6 +192,27 @@ public:
 	void StoreXmm(uint8_t reg, uint32_t v) {
 		m_c.Get(kM), m_c.Get(v);
 		m_c.SimdMem(Wasm::Simd::V128Store, m_l.xmm + reg * 16u);
+	}
+
+	// Half 0 of a ymm register is its xmm register; Blink keeps half 1 in a separate array.
+	[[nodiscard]] uint32_t VecOffset(uint8_t reg, int half) const {
+		return (half == 0 ? m_l.xmm : m_l.ymmh) + reg * 16u;
+	}
+
+	void LoadVec(uint8_t reg, int half) {
+		m_c.Get(kM);
+		m_c.SimdMem(Wasm::Simd::V128Load, VecOffset(reg, half));
+	}
+
+	void StoreVec(uint8_t reg, int half, uint32_t v) {
+		m_c.Get(kM), m_c.Get(v);
+		m_c.SimdMem(Wasm::Simd::V128Store, VecOffset(reg, half));
+	}
+
+	// Clears the upper half of a ymm register (what VEX.128 instructions do to their destination).
+	void ZeroUpper(uint8_t reg) {
+		m_c.Get(kM), m_c.V128Zero();
+		m_c.SimdMem(Wasm::Simd::V128Store, VecOffset(reg, 1));
 	}
 
 	[[nodiscard]] const Layout& GetLayout() const { return m_l; }
@@ -183,8 +245,7 @@ public:
 			m_c.Op(Wasm::Op::Call), m_c.U32(0);
 			m_c.Tee(kHost), m_c.Op(Wasm::Op::I32Eqz);
 			m_c.Op(Wasm::Op::If), m_c.Byte(Wasm::kBlockVoid);
-			m_c.Get(kM), m_c.I64(static_cast<int64_t>(insn_ip)), m_c.Mem(Wasm::Op::I64Store, m_l.ip);
-			m_c.I32(static_cast<int32_t>(index * 2 + 1)), m_c.Op(Wasm::Op::Return);
+			StopAt(insn_ip, index);
 			m_c.Op(Wasm::Op::End);
 		}
 		m_c.Op(Wasm::Op::End);
@@ -282,6 +343,24 @@ public:
 
 	void SetLocalI32Zero(uint32_t l) { m_c.I32(0), m_c.Set(l); }
 
+	// flags = (flags & ~clear) | the i32 that `value` pushes.
+	template <typename F>
+	void UpdateFlags(uint32_t clear, F value) {
+		m_c.Get(kM);
+		m_c.Get(kM), m_c.Mem(Wasm::Op::I32Load, m_l.flags);
+		m_c.I32(static_cast<int32_t>(~clear)), m_c.Op(Wasm::Op::I32And);
+		value();
+		m_c.Op(Wasm::Op::I32Or);
+		m_c.Mem(Wasm::Op::I32Store, m_l.flags);
+	}
+
+	// Sets CF from kCf and OF from kOf, leaving the other flags (rotates, multiplies).
+	void StoreCfOf() {
+		UpdateFlags(kCF | kOF, [&]() {
+			m_c.Get(kCf), m_c.Get(kOf), m_c.I32(11), m_c.Op(Wasm::Op::I32Shl), m_c.Op(Wasm::Op::I32Or);
+		});
+	}
+
 	void OldCarry() {
 		m_c.Get(kM), m_c.Mem(Wasm::Op::I32Load, m_l.flags), m_c.I32(1), m_c.Op(Wasm::Op::I32And);
 		m_c.Set(kCf);
@@ -317,6 +396,30 @@ public:
 		m_c.Get(kA), m_c.Get(kR), m_c.Op(Wasm::Op::I64Xor), m_c.Op(Wasm::Op::I64And), m_c.Set(kV);
 		Bit64(kV, width - 1u), m_c.Set(kOf);
 		AuxCarry();
+	}
+
+	// Pushes the high 64 bits of the unsigned 128-bit product of i64 locals a and b (uses kP, kQ).
+	void MulHiU(uint32_t a, uint32_t b) {
+		namespace O = Wasm::Op;
+		const int64_t lo = 0xffffffff;
+		m_c.Get(a), m_c.I64(lo), m_c.Op(O::I64And), m_c.Get(b), m_c.I64(lo), m_c.Op(O::I64And);
+		m_c.Op(O::I64Mul), m_c.I64(32), m_c.Op(O::I64ShrU), m_c.Set(kP);
+		m_c.Get(a), m_c.I64(32), m_c.Op(O::I64ShrU), m_c.Get(b), m_c.I64(lo), m_c.Op(O::I64And);
+		m_c.Op(O::I64Mul), m_c.Get(kP), m_c.Op(O::I64Add), m_c.Set(kQ);
+		m_c.Get(a), m_c.I64(lo), m_c.Op(O::I64And), m_c.Get(b), m_c.I64(32), m_c.Op(O::I64ShrU);
+		m_c.Op(O::I64Mul), m_c.Get(kQ), m_c.I64(lo), m_c.Op(O::I64And), m_c.Op(O::I64Add), m_c.Set(kP);
+		m_c.Get(a), m_c.I64(32), m_c.Op(O::I64ShrU), m_c.Get(b), m_c.I64(32), m_c.Op(O::I64ShrU);
+		m_c.Op(O::I64Mul);
+		m_c.Get(kQ), m_c.I64(32), m_c.Op(O::I64ShrU), m_c.Op(O::I64Add);
+		m_c.Get(kP), m_c.I64(32), m_c.Op(O::I64ShrU), m_c.Op(O::I64Add);
+	}
+
+	// Pushes the high 64 bits of the signed 128-bit product of i64 locals a and b.
+	void MulHiS(uint32_t a, uint32_t b) {
+		namespace O = Wasm::Op;
+		MulHiU(a, b);
+		m_c.Get(a), m_c.I64(63), m_c.Op(O::I64ShrS), m_c.Get(b), m_c.Op(O::I64And), m_c.Op(O::I64Sub);
+		m_c.Get(b), m_c.I64(63), m_c.Op(O::I64ShrS), m_c.Get(a), m_c.Op(O::I64And), m_c.Op(O::I64Sub);
 	}
 
 	void MaskR(uint8_t width) {

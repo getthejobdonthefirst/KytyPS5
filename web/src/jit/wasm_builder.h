@@ -13,6 +13,8 @@ enum class Type : uint8_t { I32 = 0x7f, I64 = 0x7e, F32 = 0x7d, F64 = 0x7c, V128
 namespace Op {
 constexpr uint8_t Unreachable = 0x00;
 constexpr uint8_t Block       = 0x02;
+constexpr uint8_t Loop        = 0x03;
+constexpr uint8_t BrTable     = 0x0e;
 constexpr uint8_t If          = 0x04;
 constexpr uint8_t Else        = 0x05;
 constexpr uint8_t End         = 0x0b;
@@ -75,6 +77,14 @@ constexpr uint8_t I64ExtendI32U = 0xad;
 constexpr uint8_t I64Extend32S  = 0xc4;
 constexpr uint8_t I32Mul        = 0x6c;
 constexpr uint8_t I64ExtendI32SOp = 0xac;
+constexpr uint8_t I32LtS = 0x48, I32GtS = 0x4a, I32LeS = 0x4c, I32GeS = 0x4e, I32GeU = 0x4f;
+constexpr uint8_t I64LtS = 0x53, I64GtS = 0x55, I64GtU = 0x56, I64LeS = 0x57, I64LeU = 0x58,
+                  I64GeS = 0x59, I64GeU = 0x5a;
+constexpr uint8_t I32Clz = 0x67, I32Ctz = 0x68, I32ShrS = 0x75, I32Rotl = 0x77, I32Rotr = 0x78;
+constexpr uint8_t I64Clz = 0x79, I64Ctz = 0x7a, I64Popcnt = 0x7b, I64DivS = 0x7f, I64DivU = 0x80,
+                  I64RemS = 0x81, I64RemU = 0x82, I64Rotl = 0x89, I64Rotr = 0x8a;
+constexpr uint8_t I32Load8S = 0x2c, I32Load16S = 0x2e, I32Store16 = 0x3b;
+constexpr uint8_t I64Extend8S = 0xc2, I64Extend16S = 0xc3;
 constexpr uint8_t F32Load       = 0x2a;
 constexpr uint8_t F64Load       = 0x2b;
 constexpr uint8_t F32Store      = 0x38;
@@ -83,6 +93,8 @@ constexpr uint8_t F32Const      = 0x43;
 constexpr uint8_t F64Const      = 0x44;
 constexpr uint8_t F32Eq = 0x5b, F32Ne = 0x5c, F32Lt = 0x5d, F32Gt = 0x5e, F32Le = 0x5f, F32Ge = 0x60;
 constexpr uint8_t F64Eq = 0x61, F64Ne = 0x62, F64Lt = 0x63, F64Gt = 0x64, F64Le = 0x65, F64Ge = 0x66;
+constexpr uint8_t F32Abs = 0x8b, F32Neg = 0x8c, F32Ceil = 0x8d, F32Floor = 0x8e, F32Trunc = 0x8f;
+constexpr uint8_t F64Abs = 0x99, F64Neg = 0x9a, F64Ceil = 0x9b, F64Floor = 0x9c, F64Trunc = 0x9d;
 constexpr uint8_t F32Nearest = 0x90, F32Sqrt = 0x91, F32Add = 0x92, F32Sub = 0x93, F32Mul = 0x94,
                   F32Div = 0x95;
 constexpr uint8_t F64Nearest = 0x9e, F64Sqrt = 0x9f, F64Add = 0xa0, F64Sub = 0xa1, F64Mul = 0xa2,
@@ -103,7 +115,7 @@ constexpr uint32_t I32TruncSatF32S = 0, I32TruncSatF64S = 2, I64TruncSatF32S = 4
 // 0xfd-prefixed SIMD opcodes (checked against binaryen's assembler).
 namespace Simd {
 constexpr uint32_t V128Load = 0x00, V128Store = 0x0b, V128Const = 0x0c, I8x16Shuffle = 0x0d;
-constexpr uint32_t I32x4Splat = 0x11, F32x4Splat = 0x13;
+constexpr uint32_t I32x4Splat = 0x11, I64x2Splat = 0x12, F32x4Splat = 0x13;
 constexpr uint32_t I32x4ExtractLane = 0x1b, I32x4ReplaceLane = 0x1c, I64x2ExtractLane = 0x1d,
                    I64x2ReplaceLane = 0x1e, F32x4ExtractLane = 0x1f, F32x4ReplaceLane = 0x20,
                    F64x2ExtractLane = 0x21, F64x2ReplaceLane = 0x22;
@@ -121,6 +133,40 @@ constexpr uint32_t F32x4Sqrt = 0xe3, F32x4Add = 0xe4, F32x4Sub = 0xe5, F32x4Mul 
 constexpr uint32_t F64x2Sqrt = 0xef, F64x2Add = 0xf0, F64x2Sub = 0xf1, F64x2Mul = 0xf2,
                    F64x2Div = 0xf3, F64x2Pmin = 0xf6, F64x2Pmax = 0xf7;
 constexpr uint32_t I32x4TruncSatF32x4S = 0xf8, F32x4ConvertI32x4S = 0xfa;
+// Everything else the AVX translation uses.
+constexpr uint32_t I8x16Swizzle = 0x0e, I8x16Splat = 0x0f, I16x8Splat = 0x10, F64x2Splat = 0x14;
+constexpr uint32_t I8x16ExtractLaneU = 0x16, I8x16ReplaceLane = 0x17, I16x8ExtractLaneU = 0x19,
+                   I16x8ReplaceLane = 0x1a;
+constexpr uint32_t I8x16Eq = 0x23, I8x16GtS = 0x27, I16x8Eq = 0x2d, I16x8GtS = 0x31;
+constexpr uint32_t F32x4Gt = 0x44, F32x4Ge = 0x46, F64x2Gt = 0x4a, F64x2Ge = 0x4c;
+constexpr uint32_t V128AnyTrue = 0x53, V128Load32Zero = 0x5c, V128Load64Zero = 0x5d;
+constexpr uint32_t F32x4DemoteF64x2Zero = 0x5e, F64x2PromoteLowF32x4 = 0x5f;
+constexpr uint32_t I8x16Abs = 0x60, I8x16Bitmask = 0x64, I8x16NarrowI16x8S = 0x65,
+                   I8x16NarrowI16x8U = 0x66;
+constexpr uint32_t F32x4Ceil = 0x67, F32x4Floor = 0x68, F32x4Trunc = 0x69;
+constexpr uint32_t I8x16ShrS = 0x6c, I8x16Add = 0x6e, I8x16AddSatS = 0x6f, I8x16AddSatU = 0x70,
+                   I8x16Sub = 0x71, I8x16SubSatS = 0x72, I8x16SubSatU = 0x73;
+constexpr uint32_t F64x2Ceil = 0x74, F64x2Floor = 0x75;
+constexpr uint32_t I8x16MinS = 0x76, I8x16MinU = 0x77, I8x16MaxS = 0x78, I8x16MaxU = 0x79;
+constexpr uint32_t F64x2Trunc = 0x7a, I8x16AvgrU = 0x7b;
+constexpr uint32_t I16x8Abs = 0x80, I16x8NarrowI32x4S = 0x85, I16x8NarrowI32x4U = 0x86;
+constexpr uint32_t I16x8ExtendLowI8x16S = 0x87, I16x8ExtendHighI8x16S = 0x88,
+                   I16x8ExtendLowI8x16U = 0x89, I16x8ExtendHighI8x16U = 0x8a;
+constexpr uint32_t I16x8Shl = 0x8b, I16x8ShrS = 0x8c, I16x8ShrU = 0x8d, I16x8Add = 0x8e,
+                   I16x8AddSatS = 0x8f, I16x8AddSatU = 0x90, I16x8Sub = 0x91, I16x8SubSatS = 0x92,
+                   I16x8SubSatU = 0x93;
+constexpr uint32_t I16x8Mul = 0x95, I16x8MinS = 0x96, I16x8MinU = 0x97, I16x8MaxS = 0x98,
+                   I16x8MaxU = 0x99, I16x8AvgrU = 0x9b;
+constexpr uint32_t I32x4Abs = 0xa0, I32x4Bitmask = 0xa4;
+constexpr uint32_t I32x4ExtendLowI16x8S = 0xa7, I32x4ExtendHighI16x8S = 0xa8,
+                   I32x4ExtendLowI16x8U = 0xa9, I32x4ExtendHighI16x8U = 0xaa;
+constexpr uint32_t I32x4Mul = 0xb5, I32x4MinS = 0xb6, I32x4MinU = 0xb7, I32x4MaxS = 0xb8,
+                   I32x4MaxU = 0xb9, I32x4DotI16x8S = 0xba;
+constexpr uint32_t I64x2Bitmask = 0xc4, I64x2ExtendLowI32x4S = 0xc7, I64x2ExtendHighI32x4S = 0xc8,
+                   I64x2ExtendLowI32x4U = 0xc9, I64x2ExtendHighI32x4U = 0xca, I64x2ShrS = 0xcc;
+constexpr uint32_t I64x2Mul = 0xd5, I64x2Eq = 0xd6, I64x2GtS = 0xd9;
+constexpr uint32_t F32x4Abs = 0xe0, F32x4Neg = 0xe1, F64x2Abs = 0xec, F64x2Neg = 0xed;
+constexpr uint32_t I32x4TruncSatF64x2SZero = 0xfc, F64x2ConvertLowI32x4S = 0xfe;
 } // namespace Simd
 
 constexpr uint8_t kBlockVoid = 0x40;
