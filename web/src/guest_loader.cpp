@@ -1581,6 +1581,23 @@ emscripten::val TakeDraws() {
 		o.set("stencilClear", d.stencil_clear);
 		o.set("stencilWriteBase", static_cast<double>(d.stencil_write_base));
 		o.set("scissor", emscripten::val(emscripten::typed_memory_view(4, d.scissor)).call<emscripten::val>("slice"));
+		// Primitive (NGG) shader state, as gpu_web.mjs passes it to compileShader's mesh option.
+		auto ngg = emscripten::val::object();
+		ngg.set("stages", d.shader_stages);
+		ngg.set("rsrc1", d.gs_rsrc1);
+		ngg.set("rsrc2", d.gs_rsrc2);
+		ngg.set("primType", d.prim_type);
+		ngg.set("geCntl", d.ge_cntl);
+		ngg.set("maxOutput", d.ge_max_output);
+		ngg.set("subgroups", d.ngg_subgrp_cntl);
+		ngg.set("outPrimType", d.gs_out_prim_type);
+		ngg.set("maxVertOut", d.gs_max_vert_out);
+		ngg.set("primitiveId", d.primitive_id_en);
+		ngg.set("provokingLast", (d.mode_cntl >> 19u) & 1u);
+		ngg.set("userVgprEn", d.ge_user_vgpr_en);
+		ngg.set("vsOutCntl", d.vs_out_cntl);
+		ngg.set("type", d.vs_type);
+		o.set("ngg", ngg);
 		o.set("indirectArgs", static_cast<double>(d.indirect_args));
 		if (d.indirect_args != 0) {
 			o.set("indirectCount", d.indirect_count);

@@ -141,6 +141,12 @@ uint32_t EmitInputComponentU32(EmitterState& state, IR::StageInputKind kind, uin
 	                          TypePointer(state, spv::StorageClassInput, TypeU32(state)), pointer,
 	                          variable, ConstantU32(state, component));
 	state.builder.AddFunction(spv::OpLoad, TypeU32(state), value, pointer);
+	if (kind == IR::StageInputKind::WorkgroupId && component < 2u && state.mesh_compute_draw != 0) {
+		// A mesh program run as compute work in several dispatches: the dispatch's first workgroup.
+		return EmitAddU32(state, value,
+		                  MeshComputeLoad(state, state.mesh_compute_draw,
+		                                  ConstantU32(state, MeshComputeFirstGroupDword + component)));
+	}
 	return value;
 }
 

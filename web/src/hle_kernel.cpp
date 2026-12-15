@@ -2231,6 +2231,9 @@ uint32_t GpuNumInstances() {
 	return std::max<uint32_t>(g_regs->instances, 1);
 }
 
+// Program address -> ShaderBinaryType, for telling primitive shaders' front halves from whole ones.
+std::unordered_map<uint64_t, uint8_t> g_shader_programs;
+
 DrawRecord* GpuRecordDraw(uint32_t vertex_count, uint64_t index_addr, uint32_t instance_count = 0) {
 	namespace P = Libs::Graphics::Pm4;
 	if (g_draws.size() >= 4096) return nullptr;
@@ -2300,6 +2303,18 @@ DrawRecord* GpuRecordDraw(uint32_t vertex_count, uint64_t index_addr, uint32_t i
 	                        (static_cast<uint64_t>(cx[P::DB_STENCIL_WRITE_BASE_HI] & 0xffu) << 40u);
 	const auto scissor = GpuFinalScissor();
 	std::copy(scissor.begin(), scissor.end(), d.scissor);
+	d.shader_stages    = cx[P::VGT_SHADER_STAGES_EN];
+	d.gs_rsrc1         = sh[P::SPI_SHADER_PGM_RSRC1_GS];
+	d.gs_rsrc2         = sh[P::SPI_SHADER_PGM_RSRC2_GS];
+	d.ge_cntl          = g_regs->uc[P::GE_CNTL];
+	d.ge_max_output    = cx[P::GE_MAX_OUTPUT_PER_SUBGROUP];
+	d.ngg_subgrp_cntl  = cx[P::GE_NGG_SUBGRP_CNTL];
+	d.gs_out_prim_type = cx[P::VGT_GS_OUT_PRIM_TYPE];
+	d.gs_max_vert_out  = cx[P::VGT_GS_MAX_VERT_OUT];
+	d.primitive_id_en  = cx[P::VGT_PRIMITIVEID_EN] & 1u;
+	d.ge_user_vgpr_en  = g_regs->uc[P::GE_USER_VGPR_EN];
+	d.vs_out_cntl      = cx[P::PA_CL_VS_OUT_CNTL];
+	if (const auto type = g_shader_programs.find(d.vs_addr); type != g_shader_programs.end()) d.vs_type = type->second;
 	g_draws.push_back(d);
 	return &g_draws.back();
 }
@@ -5162,6 +5177,10 @@ void Reset(const Context& ctx) {
 	ResetPad();
 	ResetVideoDec();
 	ResetIme();
+}
+
+void NoteShaderProgram(uint64_t address, uint8_t type) {
+	if (address != 0) g_shader_programs[address] = type;
 }
 
 void TakeDraws(std::vector<DrawRecord>* out) {

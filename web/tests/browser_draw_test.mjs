@@ -3,9 +3,9 @@
 // and blending work, and draw 4 copies that target into a second one by sampling it as a texture,
 // which is the buffer the program flips to. Then the compute and raster test programs, a depth
 // buffer read as a texture, compute shaders that write textures (storage images), indirect draws
-// and dispatches, shaders that use whole-wave operations (with and without subgroups), the sound
-// test program, and a program that calls a function the browser build doesn't have, with and
-// without skipping it.
+// and dispatches, shaders that use whole-wave operations (with and without subgroups), primitive
+// (NGG) vertex shaders run as compute work, the sound test program, and a program that calls a
+// function the browser build doesn't have, with and without skipping it.
 //
 // Usage (after building _Build/web): node web/tests/browser_draw_test.mjs
 // Needs Playwright and Chromium; set PLAYWRIGHT_CHROMIUM to use another browser binary.
@@ -330,6 +330,63 @@ try {
 	console.log(`OK: whole-wave operations (compute ${wave.compute.singleLane ? 'one lane per wave' : 'on subgroups'}, ` +
 		`pixel ${wave.pixel.singleLane ? 'one lane per wave' : 'on subgroups'}, vertex one lane per wave; ` +
 		`subgroups ${wave.subgroups ? `${wave.subgroups.min}-${wave.subgroups.max}` : 'none'}), and again with one lane per wave everywhere`);
+
+	// Primitive (NGG) vertex shaders (make_ngg_test.py), which KytyPS5 runs as mesh shaders and
+	// the page as compute work plus a draw of the primitives it stored: an auto-indexed draw of two
+	// workgroups, a 16-bit indexed draw whose indices start mid-dword, an instanced draw, and an
+	// ordinary vertex shader with the same flat pixel shader input (which WebGPU only links when
+	// the vertex output is flat too). Then all of it again with records room for one workgroup at
+	// a time, so that each workgroup and instance is a dispatch and a render pass of its own.
+	const nggRun = async () => {
+		await page.waitForFunction(() => /Loaded ngg_test[\s\S]*(exited|Error|crashed)/.test(document.getElementById('log').textContent), null, { timeout: 30000 });
+		await page.waitForTimeout(300);
+		return page.evaluate(async () => {
+			const g = window.kytyGpu, t = g.targets.get(0x800000000 + 0x3000);
+			return { errors: [...g.drawErrors], stats: g.stats, log: document.getElementById('log').textContent,
+				target: t ? { format: t.format, width: t.width, height: t.height, data: [...(await g.readTarget(t)).data] } : null };
+		});
+	};
+	const checkNgg = (ngg, label) => {
+		assert.deepStrictEqual(ngg.errors, [], `${label}: no draw was skipped`);
+		assert.match(ngg.log, /exited with code 77\b/, ngg.log);
+		assert.deepStrictEqual([ngg.stats.primitiveShaderDraws, ngg.stats.linkedVertexShaders, ngg.stats.drawn], [3, 1, 4], label);
+		assert.deepStrictEqual([ngg.target?.format, ngg.target?.width, ngg.target?.height], ['rgba8unorm', 128, 128], label);
+		const names = { '255,0,0': 'red', '0,255,0': 'green', '0,0,255': 'blue', '255,255,0': 'yellow' };
+		const expected = { 0: 'red', 1: 'red', 2: 'red', 6: 'green', 7: 'green', 8: 'blue', 12: 'blue', 15: 'yellow' };
+		for (let cell = 0; cell < 16; cell++) {
+			const cx = 16 + 32 * (cell & 3), cy = 112 - 32 * (cell >> 2);
+			const seen = new Map();
+			for (let y = cy - 16; y < cy + 16; y++) {
+				for (let x = cx - 16; x < cx + 16; x++) {
+					const i = (y * 128 + x) * 4, rgb = ngg.target.data.slice(i, i + 3);
+					if (rgb[0] || rgb[1] || rgb[2]) seen.set(names[rgb.join(',')] ?? rgb.join(','), (seen.get(names[rgb.join(',')] ?? rgb.join(',')) ?? 0) + 1);
+				}
+			}
+			if (!expected[cell]) {
+				assert.strictEqual(seen.size, 0, `${label}: cell ${cell} stays empty: ${JSON.stringify([...seen])}`);
+				continue;
+			}
+			assert.deepStrictEqual([...seen.keys()], [expected[cell]], `${label}: cell ${cell}`);
+			const count = seen.get(expected[cell]);
+			assert.ok(count > 100 && count < 160, `${label}: cell ${cell}: ${count} pixels`);
+		}
+	};
+	await page.evaluate(() => { document.getElementById('log').textContent = ''; });
+	await page.selectOption('#program', 'ngg_test.elf');
+	const ngg = await nggRun();
+	checkNgg(ngg, 'one dispatch per draw');
+	assert.strictEqual(ngg.stats.meshDispatches, 3, 'one dispatch per draw');
+	await page.evaluate(() => {
+		window.kytyGpu.meshRecordsBudget = 52 * 4; // one workgroup's record
+		document.getElementById('log').textContent = '';
+	});
+	await page.click('#restart');
+	const split = await nggRun();
+	await page.evaluate(() => { window.kytyGpu.meshRecordsBudget = 32 << 20; });
+	checkNgg(split, 'a dispatch per workgroup');
+	assert.strictEqual(split.stats.meshDispatches, 5, 'A in two dispatches, B in one, C in one per instance');
+	console.log('OK: primitive (NGG) vertex shaders as compute work and a draw (auto-indexed, 16-bit indices from mid-dword, instanced), ' +
+		'whole and split into a dispatch per workgroup, and an ordinary vertex shader linked to a flat pixel input');
 
 	// Sound: the one-second tone the program outputs through sceAudioOut (188 outputs of 256
 	// frames) is scheduled on the page's AudioContext, and an analyser behind the volume control

@@ -2,8 +2,9 @@
 // WGSL (naga). Run from the build directory: node ../../web/tests/shader_test.mjs
 import createModule from '../../_Build/web/kyty_web.js';
 import { loadSpirvToWgsl } from '../src/spirv_to_wgsl.mjs';
-import { TestShaders } from '../src/gpu_web.mjs';
+import { TestShaders, fragmentInputs, vertexInterface, needsLinking, linkVertexShader, meshVertexShader, interfaceKey } from '../src/gpu_web.mjs';
 import fs from 'fs';
+import { execFileSync } from 'child_process';
 
 const kyty = await createModule({ print: () => {}, printErr: () => {} });
 const toWgsl = await loadSpirvToWgsl(fs.readFileSync(new URL('../../_Build/web/spirv_to_wgsl.wasm', import.meta.url)));
@@ -74,4 +75,44 @@ console.log('resource shaders OK');
 		check(!/subgroup|Barrier/.test(one.wgsl), `${name} wave shader, one lane: ${one.wgsl}`);
 	}
 	console.log('wave shaders OK: on subgroups, and one lane per wave');
+}
+
+// Primitive (NGG) shaders: PS5 vertex shaders compiled for the GE's primitive stage, which KytyPS5
+// runs as mesh shaders. With Profile::mesh_as_compute they become compute shaders that store
+// their vertices and primitives (make_ngg_test.py's shader also takes a high multiply, whose
+// OpUMulExtended naga can't read, and reads 16-bit indices in dwords). The page draws what they
+// store with a generated vertex shader, and links ordinary vertex shaders to flat pixel inputs.
+{
+	const guest = new URL('../guest/', import.meta.url).pathname;
+	const [ngg, pixel, plain] = JSON.parse(execFileSync('python3', ['-c',
+		`import sys, json; sys.path.insert(0, ${JSON.stringify(guest)}); import make_ngg_test as m; print(json.dumps([m.NGG, m.PIXEL, m.PLAIN]))`]));
+	const mesh = { stages: 1 << 13, rsrc1: 0, rsrc2: (5 << 1) | (1 << 19), primType: 4, geCntl: 2 | (6 << 9), maxOutput: 6,
+		subgroups: 1, outPrimType: 2, maxVertOut: 0, primitiveId: 0, provokingLast: 0, userVgprEn: 0, vsOutCntl: 0, type: 0xff };
+	const r = kyty.compileShader(new Uint32Array(ngg), 4, false, { userData: [0, 0, 0, 0, 0], mesh });
+	check(r.ok, `primitive shader: recompiler: ${r.error}`);
+	const m = r.mesh;
+	check(m && m.primitivesPerGroup === 2 && m.maxVertices === 6 && m.maxPrimitives === 2 && m.recordDwords === 52 && m.readsIndices &&
+		m.outputs.map((o) => `${o.kind}${o.location}@${o.offset}`).join() === 'position0@0,parameter0@4', `primitive shader layout ${JSON.stringify(m)}`);
+	const w = toWgsl(r.spirv, 0, '', { singleLaneWaves: true });
+	check(w.ok, `primitive shader: naga: ${w.error}`);
+	check(w.wgsl.includes('@compute @workgroup_size(64, 1, 1)'), `primitive shader WGSL: ${w.wgsl}`);
+	check(w.bindings.map((b) => b.binding).join() === `56,${m.drawBinding},${m.recordsBinding},${m.indicesBinding}`, `bindings ${JSON.stringify(w.bindings)}`);
+	const front = kyty.compileShader(new Uint32Array(ngg), 4, false, { userData: [], mesh: { ...mesh, type: 4 } });
+	check(!front.ok && /two halves/.test(front.error), `a front half alone is refused: ${front.error}`);
+	const p = toWgsl(kyty.compileShader(new Uint32Array(pixel), 2, false, { pixel: { inputNum: 1, settings: [1 << 10], inputAddr: 2 } }).spirv, 500);
+	const inputs = fragmentInputs(p.wgsl);
+	check(interfaceKey(inputs) === '0@interpolate(flat):vec4<f32>', `flat pixel input: ${interfaceKey(inputs)}`);
+	const draw = meshVertexShader(m, inputs, { provokingLast: true });
+	check(draw.includes('@location(0) @interpolate(flat) l0: vec4<f32>') && draw.includes('let corner = (index + 2u) % 3u;') &&
+		draw.includes('* 52u') && draw.includes('bitcast<vec4<f32>>(word4(at + 4u))'), `primitive draw shader: ${draw}`);
+	const v = kyty.compileShader(new Uint32Array(plain), 1, false, { userData: [15] });
+	check(v.ok, `vertex shader: recompiler: ${v.error}`);
+	const vs = toWgsl(v.spirv, 0, '', { singleLaneWaves: true });
+	const iface = vertexInterface(vs.wgsl);
+	check(iface && iface.struct && needsLinking(iface, inputs), `vertex interface ${JSON.stringify(iface)}`);
+	const linked = linkVertexShader(vs.wgsl, iface, inputs);
+	check(linked.includes('fn kyty_vertex_main(param: u32, param_1: u32)') && linked.match(/@vertex/g).length === 1 &&
+		linked.includes('@location(0) @interpolate(flat) l0: vec4<f32>'), `linked vertex shader: ${linked}`);
+	check(!needsLinking(vertexInterface(linked), inputs), 'the linked shader matches');
+	console.log(`primitive shaders OK: ${ngg.length} RDNA dwords -> compute shader (${m.recordDwords}-dword records), its draw shader, and a linked vertex shader`);
 }

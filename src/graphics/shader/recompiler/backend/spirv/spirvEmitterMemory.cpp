@@ -1670,6 +1670,14 @@ void EmitReadConstBuffer(ValueEmitContext& ctx, const IR::Inst& inst) {
 
 uint32_t EmitLoadDeviceAddressU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto& state = ctx.state;
+	if (state.mesh_compute_indices != 0) {
+		// The mesh's indices, bound as a buffer: the address's low DWORD is a byte offset in it.
+		return EmitValueOrZeroIfCondition(state, ctx.Arg(inst, 3), [&]() {
+			const auto byte = EmitAddU32(state, ctx.Arg(inst, 0), ctx.Arg(inst, 2));
+			return MeshComputeLoad(state, state.mesh_compute_indices,
+			                       EmitBinaryU32(state, spv::OpShiftRightLogical, byte, ConstantU32(state, 2)));
+		});
+	}
 	return EmitValueOrZeroIfCondition(state, ctx.Arg(inst, 3), [&]() {
 		const auto address = Binary(
 		    state, spv::OpIAdd, TypeU64(state), PackU64(state, ctx.Arg(inst, 0), ctx.Arg(inst, 1)),

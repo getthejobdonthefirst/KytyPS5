@@ -96,10 +96,13 @@ emscripten::val PrepareBindings(const IR::Program& program, const IR::ResourceSn
 	// userDataRegisters[i]: the user-data register (counted from the stage's first one) that
 	// shader_data[i] holds, so the page can patch one per draw (indirect draws' offsets).
 	auto user_registers = emscripten::val::array();
+	// A mesh program counts its user data from s0 (its first eight registers are the GE's), the
+	// page from the first user SGPR, s8.
+	const uint32_t page_base = stage == ShaderType::Mesh ? 8u : 0u;
 	for (size_t i = 0; i < program.info.user_data_registers.size() && i < shader_data.size(); ++i) {
 		const auto reg = program.info.user_data_registers[i] - program.user_data_base;
 		shader_data[i] = reg < resources.user_data.size() ? resources.user_data[reg] : 0u;
-		user_registers.call<void>("push", reg);
+		user_registers.call<void>("push", static_cast<int>(reg) - static_cast<int>(page_base));
 	}
 	// A dispatch counted in threads (DISPATCH_INITIATOR USE_THREAD_DIMENSIONS): the shader turns
 	// off threads past these extents (renderCompute.cpp fills the same words).
@@ -236,6 +239,119 @@ emscripten::val ReadTextureJs(const emscripten::val& words_js, const emscripten:
 	return out;
 }
 
+// A primitive (NGG) shader's mesh input from its draw's registers, as KytyPS5's PrepareProgram
+// (shader.cpp) reads them ({ stages: VGT_SHADER_STAGES_EN, rsrc1 / rsrc2: SPI_SHADER_PGM_RSRC1/2_GS,
+// primType: VGT_PRIMITIVE_TYPE, geCntl: GE_CNTL, maxOutput: GE_MAX_OUTPUT_PER_SUBGROUP,
+// subgroups: GE_NGG_SUBGRP_CNTL, outPrimType: VGT_GS_OUT_PRIM_TYPE, maxVertOut:
+// VGT_GS_MAX_VERT_OUT, primitiveId: VGT_PRIMITIVEID_EN, provokingLast, userVgprEn:
+// GE_USER_VGPR_EN, vsOutCntl: PA_CL_VS_OUT_CNTL, type: the program's ShaderBinaryType (0xff
+// unknown), hostSubgroupSize }). Throws for what KytyPS5 doesn't run either.
+void PrepareMeshInput(const emscripten::val& mesh_js, ShaderVertexInputInfo& info) {
+	const auto u = [&](const char* name) {
+		const auto v = mesh_js[name];
+		return v.isUndefined() || v.isNull() ? 0u : v.as<uint32_t>();
+	};
+	const uint32_t stages = u("stages"), rsrc1 = u("rsrc1"), rsrc2 = u("rsrc2");
+	const bool     merged     = (stages & 0x20u) != 0;
+	const uint32_t lds_size   = (rsrc2 >> 19u) & 0xffu;
+	const auto     type       = static_cast<Prospero::ShaderBinaryType>(u("type"));
+	// KytyPS5 asks for a GS program (sceAgcCreateShader's type); a program the page saw no type
+	// for counts as one.
+	const bool native_ngg = !merged && lds_size != 0 &&
+	                        (type == Prospero::ShaderBinaryType::kGs || u("type") == 0xffu);
+	// A separately compiled front half runs with its back half (SPI_SHADER_PGM_LO_GS), which the
+	// page does not pass yet.
+	if (type == Prospero::ShaderBinaryType::kGsFront) throw std::runtime_error("primitive shaders in two halves are not supported yet");
+	info.logical_stage     = ShaderType::Mesh;
+	info.pa_cl_vs_out_cntl = u("vsOutCntl");
+	auto& mesh             = info.mesh;
+	const uint32_t gs_vgprs = (rsrc1 >> 29u) & 3u, es_vgprs = (rsrc2 >> 16u) & 3u;
+	mesh.input_primitive       = u("primType");
+	mesh.input_primitive_id    = u("primitiveId") != 0 && gs_vgprs >= 2u;
+	mesh.wave_size             = (stages & 0x00400000u) != 0 ? 32u : 64u;
+	mesh.max_vertices          = u("maxOutput");
+	mesh.lds_size_dwords       = lds_size * 128u;
+	mesh.output_primitive_size = u("outPrimType") + 1u;
+	mesh.provoking_vertex      = u("provokingLast") != 0 ? mesh.output_primitive_size - 1u : 0u;
+	const uint32_t fast_launch = (stages >> 19u) & 3u;
+	if (fast_launch > 1u) throw std::runtime_error("primitive shader fast launch mode " + std::to_string(fast_launch) + " not supported");
+	mesh.fast_launch = fast_launch != 0;
+	const uint32_t ge_cntl = u("geCntl"), user_vgpr = u("userVgprEn"), max_vert_out = u("maxVertOut");
+	const uint32_t prim_group = ge_cntl & 0x1ffu, vert_group = (ge_cntl >> 9u) & 0x1ffu;
+	using Prospero::PrimitiveType;
+	const auto prim = static_cast<PrimitiveType>(mesh.input_primitive);
+	if (mesh.fast_launch &&
+	    (gs_vgprs != 0u || es_vgprs != 1u || prim != PrimitiveType::kPointList || prim_group != 1u || vert_group != 1u ||
+	     (user_vgpr & 7u) != 0u || mesh.max_vertices != max_vert_out))
+		throw std::runtime_error("primitive shader fast launch with this setup not supported");
+	if (!mesh.fast_launch && merged && (gs_vgprs != 3u || es_vgprs != 3u))
+		throw std::runtime_error("merged geometry shader inputs not supported");
+	if ((prim != PrimitiveType::kPointList && prim != PrimitiveType::kLineList && prim != PrimitiveType::kTriFan &&
+	     prim != PrimitiveType::kTriStrip && prim != PrimitiveType::kTriList) ||
+	    u("outPrimType") > 2u || (!native_ngg && max_vert_out < mesh.output_primitive_size) ||
+	    vert_group < mesh.InputPrimitiveSize() || mesh.max_vertices == 0u)
+		throw std::runtime_error("primitive shader assembly not supported: input " + std::to_string(mesh.input_primitive) +
+		                         ", output " + std::to_string(u("outPrimType")) + ", GE_CNTL " + std::to_string(prim_group) +
+		                         "/" + std::to_string(vert_group) + ", max output " + std::to_string(mesh.max_vertices));
+	mesh.primitives_per_group = std::min({prim_group, mesh.InputPrimitiveCount(vert_group),
+	                                      native_ngg ? mesh.InputPrimitiveCount(mesh.max_vertices)
+	                                                 : mesh.max_vertices / std::max(max_vert_out, 1u)});
+	if (mesh.primitives_per_group == 0u) throw std::runtime_error("primitive shader groups hold no primitives");
+	mesh.vertices_per_group = mesh.InputVertexCount(mesh.primitives_per_group);
+	mesh.max_primitives     = mesh.primitives_per_group * (u("subgroups") & 0x1ffu);
+	const auto threads = std::max(native_ngg && !mesh.fast_launch ? mesh.vertices_per_group : mesh.max_vertices,
+	                              mesh.max_primitives);
+	mesh.threads_num[0] = ((threads + mesh.wave_size - 1u) / mesh.wave_size) * mesh.wave_size;
+	mesh.threads_num[1] = mesh.threads_num[2] = 1u;
+	if (u("hostSubgroupSize") != 0) mesh.host_subgroup_size = u("hostSubgroupSize");
+	info.wave_size = mesh.wave_size;
+}
+
+// What the page needs to run a mesh program as compute work and draw its results
+// (Spirv::MeshComputeLayout).
+emscripten::val MeshLayoutJs(const IR::Program& program, const ShaderMeshInputInfo& mesh) {
+	const auto layout = Spirv::GetMeshComputeLayout(program.info.outputs, mesh.max_vertices, mesh.max_primitives,
+	                                                mesh.output_primitive_id);
+	auto out = emscripten::val::object();
+	out.set("drawBinding", Spirv::MeshComputeDrawBinding);
+	out.set("recordsBinding", Spirv::MeshComputeRecordsBinding);
+	out.set("indicesBinding", Spirv::MeshComputeIndicesBinding);
+	out.set("drawDwords", Spirv::MeshComputeDrawDwords);
+	out.set("groupsDword", Spirv::MeshComputeGroupsDword);
+	out.set("firstGroupDword", Spirv::MeshComputeFirstGroupDword);
+	out.set("recordDwords", layout.record_dwords);
+	out.set("primitives", layout.primitives);
+	out.set("primitiveIds", layout.primitive_ids);
+	out.set("vertices", layout.vertices);
+	out.set("vertexDwords", layout.vertex_dwords);
+	out.set("maxVertices", mesh.max_vertices);
+	out.set("maxPrimitives", mesh.max_primitives);
+	out.set("primitivesPerGroup", mesh.primitives_per_group);
+	out.set("inputPrimitiveSize", mesh.InputPrimitiveSize());
+	out.set("inputPrimitiveStep", mesh.InputPrimitiveStep());
+	out.set("outputPrimitiveSize", mesh.output_primitive_size);
+	out.set("threads", mesh.threads_num[0]);
+	out.set("waveSize", mesh.wave_size);
+	out.set("ldsBytes", mesh.lds_size_dwords * 4u);
+	out.set("readsIndices", program.info.uses_device_address);
+	auto outputs = emscripten::val::array();
+	for (size_t i = 0; i < program.info.outputs.size(); ++i) {
+		const auto& o = program.info.outputs[i];
+		if (layout.output_offsets[i] == UINT32_MAX) continue;
+		auto entry = emscripten::val::object();
+		entry.set("kind", o.kind == IR::StageOutputKind::Position       ? "position"
+		                  : o.kind == IR::StageOutputKind::Parameter    ? "parameter"
+		                  : o.kind == IR::StageOutputKind::ClipDistance ? "clip"
+		                                                                : "cull");
+		entry.set("location", o.location);
+		entry.set("index", o.index);
+		entry.set("offset", layout.output_offsets[i]);
+		outputs.call<void>("push", entry);
+	}
+	out.set("outputs", outputs);
+	return out;
+}
+
 // user_data_js: the stage's user SGPRs (up to 64), or undefined.
 // Shaders compiled so far, as KytyPS5's shader cache keeps them: the resource plan is extracted
 // once per shader, then every draw re-materializes resources from its user data, and a new
@@ -280,6 +396,7 @@ emscripten::val CompileShader(const emscripten::val& code_js, int stage, bool wa
 		emscripten::val user_data_js = options_js;
 		emscripten::val pixel_js     = emscripten::val::undefined();
 		emscripten::val compute_js   = emscripten::val::undefined();
+		emscripten::val mesh_js      = emscripten::val::undefined();
 		uint64_t        shader_base  = 0;
 		bool            spirv_if_new = false; // leave out SPIR-V the caller has seen (by variant id)
 		if (!options_js.isUndefined() && !options_js.isNull() && options_js["length"].isUndefined()) {
@@ -287,12 +404,16 @@ emscripten::val CompileShader(const emscripten::val& code_js, int stage, bool wa
 			spirv_if_new = !options_js["spirvIfNew"].isUndefined() && options_js["spirvIfNew"].as<bool>();
 			pixel_js     = options_js["pixel"];
 			compute_js   = options_js["compute"];
+			mesh_js      = options_js["mesh"];
 			if (!options_js["shaderBase"].isUndefined()) shader_base = static_cast<uint64_t>(options_js["shaderBase"].as<double>());
 		}
+		// A mesh program (stage 4) reads its user SGPRs from s8 up with user data counted from s0, as
+		// KytyPS5's GetShaderParams places them.
+		const uint32_t           user_first = stage == static_cast<int>(ShaderType::Mesh) ? 8u : 0u;
 		std::array<uint32_t, 64> user_data {};
 		if (!user_data_js.isUndefined() && !user_data_js.isNull()) {
 			const auto given = emscripten::convertJSArrayToNumberVector<uint32_t>(user_data_js);
-			std::copy_n(given.begin(), std::min(given.size(), user_data.size()), user_data.begin());
+			std::copy_n(given.begin(), std::min(given.size(), user_data.size() - user_first), user_data.begin() + user_first);
 		}
 		uint32_t             input_addr = 0;
 		ShaderPixelInputInfo pixel {};
@@ -371,7 +492,24 @@ emscripten::val CompileShader(const emscripten::val& code_js, int stage, bool wa
 		options.stage     = static_cast<ShaderType>(stage);
 		options.dump_ir   = want_ir;
 		options.user_data = user_data;
+		// WebGPU has no mesh shaders: KytyPS5's emitter makes them compute shaders instead.
+		static constexpr Spirv::Profile kWebProfile {.mesh_as_compute = true};
+		options.profile   = &kWebProfile;
 		ShaderVertexInputInfo vertex {};
+		std::string           mesh_key;
+		if (options.stage == ShaderType::Mesh) {
+			if (mesh_js.isUndefined() || mesh_js.isNull()) throw std::runtime_error("a mesh program needs its draw's registers");
+			PrepareMeshInput(mesh_js, vertex);
+			options.input_info.vertex = &vertex;
+			options.user_data_base    = 0;
+			options.wave_size         = vertex.mesh.wave_size;
+			const auto& m = vertex.mesh;
+			for (const uint32_t v: {m.input_primitive, m.output_primitive_size, m.primitives_per_group, m.vertices_per_group,
+			                        m.max_vertices, m.max_primitives, m.provoking_vertex, static_cast<uint32_t>(m.fast_launch),
+			                        static_cast<uint32_t>(m.input_primitive_id), m.threads_num[0], m.lds_size_dwords,
+			                        m.host_subgroup_size, m.wave_size, vertex.pa_cl_vs_out_cntl})
+				mesh_key += "," + std::to_string(v);
+		}
 		if (options.stage == ShaderType::Pixel) options.input_info.pixel = &pixel;
 		if (options.stage == ShaderType::Vertex) {
 			options.input_info.vertex = &vertex;
@@ -391,7 +529,7 @@ emscripten::val CompileShader(const emscripten::val& code_js, int stage, bool wa
 		const auto compile = [&](TranslateResult translated) {
 			return CompileProgram(std::move(translated), options, specialization, IR::PushData::Window {.begin = 0, .end = 0});
 		};
-		const auto key = ShaderKey(stage, code, options.stage == ShaderType::Pixel ? &pixel : nullptr, input_addr) + compute_key;
+		const auto key = ShaderKey(stage, code, options.stage == ShaderType::Pixel ? &pixel : nullptr, input_addr) + compute_key + mesh_key;
 		auto       it  = want_ir ? g_shader_cache.end() : g_shader_cache.find(key);
 		std::optional<TranslateResult> translated;
 		IR::ResourcePlan               fresh_plan;
@@ -440,6 +578,7 @@ emscripten::val CompileShader(const emscripten::val& code_js, int stage, bool wa
 		for (const auto& buffer: resources.buffers)
 			buffers.call<void>("push", emscripten::val::array(buffer.dwords.begin(), buffer.dwords.begin() + buffer.dword_count));
 		result.set("bufferDescriptors", buffers);
+		if (options.stage == ShaderType::Mesh) result.set("mesh", MeshLayoutJs(compiled.program, vertex.mesh));
 		if (want_ir) {
 			result.set("ir", compiled.ir_dump);
 			result.set("decoded", compiled.decoded_dump);

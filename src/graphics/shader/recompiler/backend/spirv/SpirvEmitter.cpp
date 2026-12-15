@@ -46,8 +46,10 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 	        : 1u;
 	DefineModule(state);
 	EmitProgram(state);
-	state.builder.AddEntryPoint(ExecutionModelForStage(state.program.stage), state.main_func,
-	                            "main", state.interface_variables);
+	const bool mesh_as_compute = program.stage == ShaderType::Mesh && profile.mesh_as_compute;
+	state.builder.AddEntryPoint(mesh_as_compute ? spv::ExecutionModelGLCompute
+	                                            : ExecutionModelForStage(state.program.stage),
+	                            state.main_func, "main", state.interface_variables);
 
 	return state.builder.Build();
 }

@@ -309,6 +309,7 @@ uint32_t PatchProgramAddress(Regs& regs, uint8_t type, uint64_t base) {
 		if (i + 1 >= regs.size() || regs[i + 1].offset != lo + 1u) return kErrInvalidShaderProgram;
 		const uint64_t offset = (static_cast<uint64_t>(regs[i].value) << 8u) | ((static_cast<uint64_t>(regs[i + 1].value) & 0xffu) << 40u);
 		const uint64_t addr   = base + offset;
+		NoteShaderProgram(addr, type);
 		regs[i].value         = static_cast<uint32_t>((addr >> 8u) & 0xffffffffu);
 		regs[i + 1].value     = (regs[i + 1].value & 0xffffff00u) | static_cast<uint32_t>((addr >> 40u) & 0xffu);
 		return kOk;
@@ -353,6 +354,9 @@ HLE(AgcCreateShader) {
 	}
 	h.code = code;
 	WriteStruct(header, h);
+	// Halves have no program address register: their program is the code itself (the fused
+	// shader's ES or LS address, FuseShaderHalves).
+	NoteShaderProgram(code, h.type);
 	Regs sh;
 	ReadRegs(h.sh_registers, h.num_sh_registers, &sh);
 	if (const uint32_t err = PatchProgramAddress(sh, h.type, code); err != kOk) return Ret(r, err);

@@ -82,7 +82,140 @@ fn legalize(spirv: &[u8], single_lane: bool) -> Result<Vec<u8>, String> {
         }
         i += count;
     }
-    Ok(lower_subgroups(split_spirv_resource_arrays(out), single_lane).iter().flat_map(|w| w.to_le_bytes()).collect())
+    Ok(lower_subgroups(lower_mul_extended(split_spirv_resource_arrays(out)), single_lane)
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect())
+}
+
+/// RDNA's high-half multiplies (v_mul_hi_u32, v_mul_hi_i32, v_mad_u64_u32 and the like) become
+/// OpUMulExtended / OpSMulExtended, which naga can't read and WGSL has no 64-bit integers for.
+/// Each 32-bit one becomes the schoolbook product of 16-bit halves: the low word is the wrapping
+/// product, the high word the top partial product plus the carries of the middle ones, and a
+/// signed high word subtracts each operand where the other is negative. The struct both results
+/// sit in is then built from the two words, so its users stay as they are.
+fn lower_mul_extended(words: Vec<u32>) -> Vec<u32> {
+    use std::collections::HashMap;
+    let mut list: Vec<(usize, usize)> = Vec::new();
+    let mut i = 5;
+    while i < words.len() {
+        let count = ((words[i] >> 16) as usize).max(1);
+        if i + count > words.len() {
+            return words;
+        }
+        list.push((i, count));
+        i += count;
+    }
+    let mut ints: HashMap<u32, bool> = HashMap::new(); // 32-bit integer type -> signed
+    let mut structs: HashMap<u32, (u32, u32)> = HashMap::new(); // two-member struct -> members
+    let mut uint_ty = 0u32;
+    let mut uints: HashMap<u32, u32> = HashMap::new(); // value -> an unsigned constant holding it
+    let mut found = false;
+    for &(at, count) in &list {
+        let inst = &words[at..at + count];
+        match inst[0] & 0xffff {
+            21 if count >= 4 && inst[2] == 32 => {
+                ints.insert(inst[1], inst[3] != 0);
+                if inst[3] == 0 && uint_ty == 0 {
+                    uint_ty = inst[1];
+                }
+            }
+            30 if count == 4 => {
+                structs.insert(inst[1], (inst[2], inst[3]));
+            }
+            43 if count == 4 && inst[1] == uint_ty => {
+                uints.entry(inst[3]).or_insert(inst[2]);
+            }
+            151 | 152 => found = true,
+            _ => {}
+        }
+    }
+    if !found || uint_ty == 0 {
+        return words;
+    }
+    let mut bound = words[3];
+    let mut added: Vec<(u32, u32)> = Vec::new();
+    let mut constant = |value: u32, bound: &mut u32| -> u32 {
+        *uints.entry(value).or_insert_with(|| {
+            added.push((*bound, value));
+            *bound += 1;
+            *bound - 1
+        })
+    };
+    let (c0, c16, c31, c_low) = (constant(0, &mut bound), constant(16, &mut bound), constant(31, &mut bound), constant(0xffff, &mut bound));
+    let mut out: Vec<u32> = words[..5].to_vec();
+    let mut declared = false;
+    for &(at, count) in &list {
+        let inst = &words[at..at + count];
+        let op = inst[0] & 0xffff;
+        if op == 54 && !declared {
+            declared = true;
+            for &(id, value) in &added {
+                out.extend_from_slice(&[(4 << 16) | 43, uint_ty, id, value]);
+            }
+        }
+        // Scalar 32-bit operands only (struct of two 32-bit integers).
+        let member = structs.get(&inst.get(1).copied().unwrap_or(0)).filter(|(a, b)| a == b && ints.contains_key(a)).map(|m| m.0);
+        match (op, member) {
+            (151 | 152, Some(ty)) if count == 5 => {
+                let (mut a, mut b) = (inst[3], inst[4]);
+                if ty != uint_ty {
+                    for x in [&mut a, &mut b] {
+                        bound += 1;
+                        out.extend_from_slice(&[(4 << 16) | 124, uint_ty, bound - 1, *x]);
+                        *x = bound - 1;
+                    }
+                }
+                let mut emit = |out: &mut Vec<u32>, opcode: u32, a: u32, b: u32| -> u32 {
+                    bound += 1;
+                    out.extend_from_slice(&[(5 << 16) | opcode, uint_ty, bound - 1, a, b]);
+                    bound - 1
+                };
+                let (and, shr, mul, add, sub) = (199, 194, 132, 128, 130);
+                let a0 = emit(&mut out, and, a, c_low);
+                let a1 = emit(&mut out, shr, a, c16);
+                let b0 = emit(&mut out, and, b, c_low);
+                let b1 = emit(&mut out, shr, b, c16);
+                let p00 = emit(&mut out, mul, a0, b0);
+                let p01 = emit(&mut out, mul, a0, b1);
+                let p10 = emit(&mut out, mul, a1, b0);
+                let p11 = emit(&mut out, mul, a1, b1);
+                let t0 = emit(&mut out, shr, p00, c16);
+                let t1 = emit(&mut out, and, p01, c_low);
+                let t2 = emit(&mut out, and, p10, c_low);
+                let m0 = emit(&mut out, add, t0, t1);
+                let mid = emit(&mut out, add, m0, t2);
+                let lo = emit(&mut out, mul, a, b);
+                let h0 = emit(&mut out, shr, p01, c16);
+                let h1 = emit(&mut out, shr, p10, c16);
+                let h2 = emit(&mut out, shr, mid, c16);
+                let s0 = emit(&mut out, add, p11, h0);
+                let s1 = emit(&mut out, add, s0, h1);
+                let mut hi = emit(&mut out, add, s1, h2);
+                if op == 152 {
+                    // hi -= (a < 0 ? b : 0) + (b < 0 ? a : 0)
+                    for (sign_of, other) in [(a, b), (b, a)] {
+                        let negative = emit(&mut out, shr, sign_of, c31);
+                        let mask = emit(&mut out, sub, c0, negative);
+                        let correction = emit(&mut out, and, other, mask);
+                        hi = emit(&mut out, sub, hi, correction);
+                    }
+                }
+                let (mut lo, mut hi) = (lo, hi);
+                if ty != uint_ty {
+                    for x in [&mut lo, &mut hi] {
+                        bound += 1;
+                        out.extend_from_slice(&[(4 << 16) | 124, ty, bound - 1, *x]);
+                        *x = bound - 1;
+                    }
+                }
+                out.extend_from_slice(&[(5 << 16) | 80, inst[1], inst[2], lo, hi]);
+            }
+            _ => out.extend_from_slice(inst),
+        }
+    }
+    out[3] = bound;
+    out
 }
 
 /// KytyPS5 runs a guest wave as a host subgroup (OpGroupNonUniform*). naga reads most of those

@@ -271,7 +271,8 @@ void DefineDescriptors(EmitterState& state) {
 	    state.push_data.StartFor(bindings.ShaderDataDwords(), state.program.stage);
 	counts[static_cast<size_t>(Kind::ShaderData)] =
 	    bindings.ShaderDataDwords() != 0 && !bindings.UsesPushData();
-	if (state.program.bindings.UsesPushData() || state.program.stage == ShaderType::Mesh ||
+	const bool mesh_push_data = state.program.stage == ShaderType::Mesh && !state.profile.mesh_as_compute;
+	if (state.program.bindings.UsesPushData() || mesh_push_data ||
 	    state.object_primitive_id_variable != 0 || state.user_clip_planes != 0) {
 		const auto type              = PushConstantBlockType(state);
 		state.push_constant_variable = state.builder.DefineGlobalVariable(
@@ -733,7 +734,25 @@ void DefineModule(EmitterState& state) {
 		}
 	}
 	state.main_func = state.builder.AllocateId();
-	if (state.program.stage == ShaderType::Mesh) {
+	if (state.program.stage == ShaderType::Mesh && state.profile.mesh_as_compute) {
+		state.mesh_guest_func = state.builder.AllocateId();
+		EXIT_NOT_IMPLEMENTED(state.input_info.vertex->indirect_draw);
+		const auto buffer = [&](uint32_t binding, const char* name, bool writable) {
+			const auto variable = state.builder.DefineGlobalVariable(
+			    TypePointer(state, spv::StorageClassStorageBuffer, StorageBufferType(state, state.storage_buffers[2])),
+			    spv::StorageClassStorageBuffer);
+			state.builder.AddName(variable, name);
+			state.builder.AddAnnotation(spv::OpDecorate, variable, spv::DecorationDescriptorSet, 0);
+			state.builder.AddAnnotation(spv::OpDecorate, variable, spv::DecorationBinding, binding);
+			if (!writable) state.builder.AddAnnotation(spv::OpDecorate, variable, spv::DecorationNonWritable);
+			return variable;
+		};
+		state.mesh_compute_draw    = buffer(MeshComputeDrawBinding, "mesh_draw", false);
+		state.mesh_compute_records = buffer(MeshComputeRecordsBinding, "mesh_records", true);
+		if (state.program.info.uses_device_address) {
+			state.mesh_compute_indices = buffer(MeshComputeIndicesBinding, "mesh_indices", false);
+		}
+	} else if (state.program.stage == ShaderType::Mesh) {
 		state.mesh_guest_func = state.builder.AllocateId();
 		state.builder.RequireCapability(spv::CapabilityMeshShadingEXT); // MeshShadingEXT
 		state.builder.RequireExtension("SPV_EXT_mesh_shader");
@@ -770,9 +789,11 @@ void DefineModule(EmitterState& state) {
 	if (state.program.info.buffer_u16) {
 		state.builder.RequireCapability(spv::CapabilityStorageBuffer16BitAccess);
 	}
+	// mesh_as_compute reads the guest indices from a buffer, not by device address.
 	const bool physical_addresses =
 	    state.program.info.uses_dma || state.program.info.uses_image_heap ||
-	    state.program.info.uses_device_address || state.program.info.ray_query;
+	    (state.program.info.uses_device_address && state.mesh_compute_indices == 0) ||
+	    state.program.info.ray_query;
 	if (physical_addresses) {
 		state.builder.RequireCapability(spv::CapabilityInt64);
 		state.builder.RequireCapability(spv::CapabilityPhysicalStorageBufferAddresses);

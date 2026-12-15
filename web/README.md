@@ -606,7 +606,8 @@ store. KytyPS5 declares storage images without a format, which WGSL needs, so
 `translate_with` takes a list of `binding element format` entries that the page fills in from
 each image's T#, and sets read, write or read-write access from what the shader does with it.
 Storage buffers a shader never writes are made read-only, since WebGPU vertex shaders can't have
-writable ones. KytyPS5 runs a guest wave on a host subgroup; naga can't read
+writable ones. naga can't read `OpUMulExtended` and `OpSMulExtended` (from `v_mul_hi_u32` and
+friends), which become 16-bit-limb arithmetic. KytyPS5 runs a guest wave on a host subgroup; naga can't read
 `OpGroupNonUniformBallotBitExtract`, which becomes plain bit arithmetic, WGSL that uses subgroups
 gets `enable subgroups;`, and `translate_opts` can lower every subgroup operation to a wave of one
 lane (below). `src/gpu_web.mjs` ties the two together for WebGPU, caches the results and drops clip distances on
@@ -767,6 +768,30 @@ numbers lanes and reads the first lane in a compute shader, takes its vertex ind
 `v_readfirstlane` in the vertex shader, and reads the next pixel's x position in its quad with a
 DPP move in the pixel shader; the browser test checks it on SwiftShader's 4-lane subgroups and
 again with one lane per wave everywhere.
+
+PS5 games compile most vertex shaders for the GE's primitive (NGG) stage: a workgroup takes a
+run of the draw's vertices, asks for output space (`s_sendmsg GS_ALLOC_REQ`), and exports each
+primitive's vertex numbers and each vertex's position and parameters, often after sharing data
+through LDS. KytyPS5 decides as its `PrepareProgram` does (merged stages, or a GS program that
+uses LDS) and runs these as Vulkan mesh shaders, which WebGPU doesn't have. So its SPIR-V emitter
+has a `mesh_as_compute` profile (`SpirvEmitter.h`): the same program becomes a compute shader,
+launched as KytyPS5 launches the mesh shader (a workgroup per group of input primitives, per
+instance), that reads the draw's parameters and the guest's indices (16-, 32- or 8-bit, in whole
+dwords) from storage buffers and stores each workgroup's vertices and primitives in a records
+buffer. `gpu_web.mjs` (`meshWork`) runs it, then draws the records with a vertex shader it
+generates for the pixel shader's inputs (`meshVertexShader`): one triangle, line or point per
+primitive slot, with empty slots, culled primitives and primitives outside a cull distance's plane
+moved off screen, and corners rotated when the provoking vertex is the last. A draw whose records
+would pass 32 MB (or a dispatch's workgroup limit) runs as several dispatches, each followed by its
+own render pass. Primitive shaders compiled in two halves are not supported yet. The page also asks
+for the adapter's own limits (workgroup memory for LDS, storage buffer sizes). Separately, WebGPU
+wants each pixel shader input matched by a vertex output of the same type and interpolation,
+which Vulkan doesn't, and KytyPS5 decorates only pixel shader inputs (flat shading among them):
+where they differ, `linkVertexShader` wraps the vertex shader in an entry point that returns
+exactly what the pixel shader reads (zeros for outputs the vertex shader lacks). The "GPU
+primitive (NGG) vertex shader test" (`guest/make_ngg_test.py`) draws auto-indexed, 16-bit indexed
+(from mid-dword) and instanced primitives, and an ordinary vertex shader into the same flat pixel
+shader; the browser test checks every cell, also with each workgroup in a dispatch of its own.
 
 Not done yet: colour targets of different sizes, separate back-face stencil masks, dual-source
 blending, colour targets with unusual channel orders, shaders that write integer targets,

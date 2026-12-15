@@ -77,7 +77,8 @@ struct ImageDefinition {
 
 struct EmitterState {
 	EmitterState(IR::Program& program_, ShaderStageInputInfo input_info_, const Profile& profile_)
-	    : builder(program_.stage == ShaderType::Mesh ? 0x00010400u : 0x00010300u),
+	    : builder(program_.stage == ShaderType::Mesh && !profile_.mesh_as_compute ? 0x00010400u
+	                                                                             : 0x00010300u),
 	      program(program_), input_info(input_info_), profile(profile_) {
 		if (ShaderWorkgroupInput(program.stage, input_info) != nullptr) {
 			lds_storage_class = spv::StorageClassWorkgroup;
@@ -150,6 +151,10 @@ struct EmitterState {
 	uint32_t                   mesh_primitives                       = 0;
 	uint32_t                   mesh_cull                             = 0;
 	uint32_t                   mesh_payload                          = 0;
+	// Profile::mesh_as_compute's storage buffers.
+	uint32_t                   mesh_compute_draw                     = 0;
+	uint32_t                   mesh_compute_records                  = 0;
+	uint32_t                   mesh_compute_indices                  = 0;
 	uint32_t                   entry_label                           = 0;
 	uint32_t                   current_label                         = 0;
 	const IR::Block*           current_block                         = nullptr;
@@ -375,6 +380,8 @@ void     DefineMeshOutputs(EmitterState& state, uint32_t clip_distance_count,
 void     EmitMeshEntryPoint(EmitterState& state);
 uint32_t MeshOutputPointer(EmitterState& state, IR::StageOutputKind kind, uint32_t index = 0);
 uint32_t MeshPrimitivePointer(EmitterState& state, uint32_t component);
+// Profile::mesh_as_compute: DWORD `index` (an ID) of one of its storage buffers.
+uint32_t MeshComputeLoad(EmitterState& state, uint32_t buffer, uint32_t index);
 
 DppTargetLane EmitDppTargetLane(EmitterState& state, const IR::DppMoveFlags& flags);
 

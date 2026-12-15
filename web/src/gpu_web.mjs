@@ -4,7 +4,9 @@
 
 import { loadSpirvToWgsl } from './spirv_to_wgsl.mjs';
 
-export const ShaderStage = { Vertex: 1, Pixel: 2, Compute: 3 };
+// Mesh: a primitive (NGG) vertex program, which KytyPS5 runs as a mesh shader and this back end
+// as compute work plus a draw (meshWork).
+export const ShaderStage = { Vertex: 1, Pixel: 2, Compute: 3, Mesh: 4 };
 
 export class GpuWeb {
 	static async create(kyty, { wasmUrl = 'spirv_to_wgsl.wasm' } = {}) {
@@ -14,7 +16,16 @@ export class GpuWeb {
 		const wanted = ['clip-distances', 'rg11b10ufloat-renderable', 'depth32float-stencil8', 'float32-filterable',
 			'texture-formats-tier1', 'texture-formats-tier2', 'bgra8unorm-storage', 'subgroups', 'subgroup-size-control']
 			.filter((f) => adapter.features.has(f));
-		const device = await adapter.requestDevice({ requiredFeatures: wanted });
+		// The adapter's own limits where they pass WebGPU's defaults: primitive shaders use up to
+		// 64 KB of workgroup memory (their LDS), and big draws want big storage buffers.
+		const requiredLimits = {};
+		for (const name of ['maxComputeWorkgroupStorageSize', 'maxStorageBufferBindingSize', 'maxBufferSize',
+			'maxStorageBuffersPerShaderStage', 'maxStorageTexturesPerShaderStage', 'maxSampledTexturesPerShaderStage',
+			'maxComputeInvocationsPerWorkgroup', 'maxComputeWorkgroupSizeX', 'maxInterStageShaderVariables',
+			'maxColorAttachmentBytesPerSample']) {
+			if (typeof adapter.limits?.[name] === 'number') requiredLimits[name] = adapter.limits[name];
+		}
+		const device = await adapter.requestDevice({ requiredFeatures: wanted, requiredLimits });
 		const spirvToWgsl = await loadSpirvToWgsl(wasmUrl);
 		const gpu = new GpuWeb(kyty, adapter, device, spirvToWgsl);
 		await gpu.probeFormats();
@@ -61,6 +72,8 @@ export class GpuWeb {
 			? { min: info.subgroupMinSize || 0, max: info.subgroupMaxSize || 0 } : null;
 		// With subgroup-size-control (newer browsers), a compute shader can ask for a size in that range.
 		this.subgroupSizeControl = !!this.subgroups && device.features.has('subgroup-size-control');
+		// The most a primitive shader draw's records take before it is split into several dispatches.
+		this.meshRecordsBudget = MESH_RECORDS_BYTES;
 		this.reset(kyty);
 	}
 
@@ -87,6 +100,9 @@ export class GpuWeb {
 		this.targets = new Map();
 		this.depthTargets = new Map(); // guest depth buffer address -> { texture, width, height, format }
 		this.pipelines = new Map();
+		this.vertexModules = new Map(); // vertex shaders linked to pixel shaders, primitive shaders' draws
+		this.meshRecords?.destroy();
+		this.meshRecords = null; // primitive shaders' outputs (meshWork)
 		this.lastTarget = null;
 		this.drawErrors = new Map(); // message -> count
 		this.stats = { compiled: 0, failed: 0 };
@@ -103,8 +119,12 @@ export class GpuWeb {
 	translate(code, stage, userData) {
 		let o = userData && userData.length === undefined ? userData : { userData };
 		const threads = o.compute ? o.compute.threads.reduce((a, n) => a * Math.max(1, n), 1) : 0;
-		const waves = this.waveMode(stage, o.compute?.waveSize ?? 64, threads);
+		// A primitive shader runs as a compute shader of whole waves (VGT_SHADER_STAGES_EN bit 22: wave32).
+		const meshWave = o.mesh ? ((o.mesh.stages & 0x400000) ? 32 : 64) : 0;
+		const waves = meshWave ? this.waveMode(ShaderStage.Compute, meshWave, meshWave)
+			: this.waveMode(stage, o.compute?.waveSize ?? 64, threads);
 		if (o.compute) o = { ...o, compute: { ...o.compute, hostSubgroupSize: waves.hostSubgroupSize } };
+		if (o.mesh) o = { ...o, mesh: { ...o.mesh, hostSubgroupSize: waves.hostSubgroupSize } };
 		// kyty_web.wasm keeps each shader's resource plan and compiled variants, so this call is
 		// cheap when only constants changed: it returns fresh bindings and the variant id, and
 		// SPIR-V only for a variant it has just compiled.
@@ -132,12 +152,15 @@ export class GpuWeb {
 			const module = this.device.createShaderModule({ code: wgsl });
 			shader = { id: key, wgsl, module, spirvWords: compiled.spirv.length, bindings: out.bindings,
 				slots: bindingKinds(wgsl) };
+			// What WebGPU matches between stages: a pixel shader's inputs, a vertex shader's outputs.
+			if (stage === ShaderStage.Pixel) shader.inputs = fragmentInputs(wgsl);
+			if (stage === ShaderStage.Vertex) shader.vertexInterface = vertexInterface(wgsl);
 			this.cache.set(key, shader);
 			this.stats.compiled++;
 		} else {
 			this.stats.reused = (this.stats.reused || 0) + 1;
 		}
-		return { ...shader, resources: compiled.bindings };
+		return { ...shader, resources: compiled.bindings, mesh: compiled.mesh };
 	}
 
 	// How a shader's waves run here. Pixel shaders use the GPU's subgroups when the device has
@@ -211,7 +234,7 @@ export class GpuWeb {
 		const ps = this.translate(psCode, ShaderStage.Pixel, psUserData);
 		const pipeline = this.device.createRenderPipeline({
 			layout: 'auto',
-			vertex: { module: vs.module, entryPoint: 'main' },
+			vertex: { module: this.linkedVertexModule(vs, ps), entryPoint: 'main' },
 			fragment: { module: ps.module, entryPoint: 'main', targets: [{ format }] },
 			primitive: { topology: 'triangle-list' },
 		});
@@ -222,11 +245,16 @@ export class GpuWeb {
 
 	// One stage's bind group entries: guest buffers copied from memory, shader_data and the
 	// flattened SRT uploaded as storage buffers (bindings as KytyPS5's renderer fills them).
-	bindingEntries(stage) {
+	// `extra`: resources for other bindings (original binding number -> resource).
+	bindingEntries(stage, extra = null) {
 		const r = stage.resources;
 		const entries = [];
 		for (const { binding, element, slot } of stage.bindings) {
 			let words = null, bytes = null;
+			if (extra?.has(binding)) {
+				entries.push({ binding: slot, resource: extra.get(binding) });
+				continue;
+			}
 			if (binding === r.shaderDataBinding) words = r.shaderData;
 			else if (binding === r.flattenedSrtBinding) words = r.flattenedSrt;
 			else if (binding === r.buffersBinding) {
@@ -786,6 +814,8 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 
 	encodeDraw(encoder, d) {
 		if (!d.vsAddr || !d.psAddr) throw new Error('draw without vertex or pixel shader');
+		// A primitive (NGG) shader runs as compute work, then a draw of the primitives it made.
+		const primitiveShader = isPrimitiveShaderDraw(d);
 		if (d.indirectArgs) {
 			const draws = this.indirectRecords(d);
 			if (draws) {
@@ -793,9 +823,10 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 				for (const draw of draws) this.encodeDraw(encoder, draw);
 				return;
 			}
+			if (primitiveShader) throw new Error('indirect primitive shader draws with arguments on the GPU not supported yet');
 		}
-		const topology = { 4: 'triangle-list', 6: 'triangle-strip', 1: 'point-list', 2: 'line-list', 3: 'line-strip' }[d.primType];
-		if (!topology) throw new Error(`primitive type ${d.primType} not supported yet`);
+		let topology = primitiveShader ? null : { 4: 'triangle-list', 6: 'triangle-strip', 1: 'point-list', 2: 'line-list', 3: 'line-strip' }[d.primType];
+		if (!primitiveShader && !topology) throw new Error(`primitive type ${d.primType} not supported yet`);
 		const cull = ((d.modeCntl & 1) ? 1 : 0) | ((d.modeCntl & 2) ? 2 : 0);
 		if (cull === 3) return; // both faces culled: nothing to draw
 
@@ -816,7 +847,10 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 			slots.push({ slot, mask, ...t });
 		}
 		const vsCode = this.kyty.readShaderCode(d.vsAddr), psCode = this.kyty.readShaderCode(d.psAddr);
-		const vs = this.translate(vsCode, ShaderStage.Vertex, { userData: d.vsUserData, shaderBase: d.vsAddr });
+		const vs = primitiveShader
+			? this.translate(vsCode, ShaderStage.Mesh, { userData: d.vsUserData, shaderBase: d.vsAddr, mesh: d.ngg })
+			: this.translate(vsCode, ShaderStage.Vertex, { userData: d.vsUserData, shaderBase: d.vsAddr });
+		if (primitiveShader) topology = ['point-list', 'line-list', 'triangle-list'][vs.mesh.outputPrimitiveSize - 1];
 		const ps = this.translate(psCode, ShaderStage.Pixel, { userData: d.psUserData, shaderBase: d.psAddr,
 			pixel: { inputNum: d.psInControl & 0x3f, settings: d.psInputCntl, inputAddr: d.psInputAddr,
 				shaderMask: d.shaderMask >>> 0, colFormat: d.colFormat >>> 0, uintMask, sintMask } });
@@ -841,7 +875,7 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 		const sw = Math.min(Math.max(r, 0), width) - sx, sh = Math.min(Math.max(b, 0), height) - sy;
 		if (sw <= 0 || sh <= 0) return; // scissored away
 
-		const strip = topology.endsWith('strip') && d.indexAddr ? { stripIndexFormat: d.indexType ? 'uint32' : 'uint16' } : {};
+		const strip = topology.endsWith('strip') && d.indexAddr && !primitiveShader ? { stripIndexFormat: d.indexType ? 'uint32' : 'uint16' } : {};
 		const primitive = { topology, ...strip, frontFace: (d.modeCntl & 4) ? 'cw' : 'ccw',
 			cullMode: cull === 1 ? 'front' : cull === 2 ? 'back' : 'none' };
 		const fragmentTargets = [];
@@ -861,13 +895,16 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 			} : {}),
 			...(stencil ? stencil.pipeline : {}),
 		};
-		const pipeKey = [vs.id, ps.id, topology, strip.stripIndexFormat || '', primitive.frontFace, primitive.cullMode,
-			JSON.stringify(fragmentTargets), JSON.stringify(depthStencil)].join('|');
+		// PA_SU_SC_MODE_CNTL.PROVOKING_VTX_LAST: which vertex flat inputs take (WebGPU's is the first).
+		const provokingLast = primitiveShader && !!d.ngg.provokingLast;
+		const pipeKey = [vs.id, ps.id, primitiveShader ? `mesh${provokingLast ? 1 : 0}` : '', topology, strip.stripIndexFormat || '',
+			primitive.frontFace, primitive.cullMode, JSON.stringify(fragmentTargets), JSON.stringify(depthStencil)].join('|');
 		let pipeline = this.pipelines.get(pipeKey);
 		if (!pipeline) {
+			const vertexModule = primitiveShader ? this.meshVertexModule(vs, ps, provokingLast) : this.linkedVertexModule(vs, ps);
 			pipeline = this.device.createRenderPipeline({
 				layout: 'auto',
-				vertex: { module: vs.module, entryPoint: 'main' },
+				vertex: { module: vertexModule, entryPoint: 'main' },
 				fragment: { module: ps.module, entryPoint: 'main', targets: fragmentTargets },
 				primitive,
 				...(depthStencil ? { depthStencil } : {}),
@@ -875,74 +912,215 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 			this.pipelines.set(pipeKey, pipeline);
 		}
 		this.prepareStorage([vs, ps]);
-		const entries = [...this.bindingEntries(vs), ...this.bindingEntries(ps)];
-		const indirect = d.indirectArgs ? this.prepareIndirect(encoder, d, vs, ps, entries) : null;
-		if (indirect && !indirect.count) {
+		const work = primitiveShader ? this.meshWork(d, vs) : null;
+		const entries = primitiveShader ? this.bindingEntries(ps) : [...this.bindingEntries(vs), ...this.bindingEntries(ps)];
+		const indirect = d.indirectArgs && !primitiveShader ? this.prepareIndirect(encoder, d, vs, ps, entries) : null;
+		if ((indirect && !indirect.count) || (primitiveShader && !work)) {
 			this.finishStorage();
 			this.currentTargets = null;
 			this.currentDepth = null;
 			return;
 		}
-		const colorAttachments = [];
-		for (const c of colors) {
-			const view = c.target.texture.createView({ dimension: '2d', format: c.format, baseMipLevel: 0, mipLevelCount: 1,
-				baseArrayLayer: 0, arrayLayerCount: 1 });
-			colorAttachments[c.slot] = { view, loadOp: c.target.fresh ? 'clear' : 'load', clearValue: { r: 0, g: 0, b: 0, a: 1 }, storeOp: 'store' };
-			c.target.fresh = false;
-		}
-		for (let i = 0; i < colorAttachments.length; i++) colorAttachments[i] ??= null;
-		let depthStencilAttachment;
-		if (depth) {
-			depthStencilAttachment = { view: depth.texture.createView() };
-			if (depth.hasDepth) Object.assign(depthStencilAttachment, {
-				depthLoadOp: (d.renderControl & 1) || depth.fresh ? 'clear' : 'load',
-				depthClearValue: Math.min(1, Math.max(0, d.depthClear)), depthStoreOp: 'store' });
-			if (depth.hasStencil) Object.assign(depthStencilAttachment, {
-				stencilLoadOp: (d.renderControl & 2) || depth.fresh ? 'clear' : 'load',
-				stencilClearValue: d.stencilClear & 0xff, stencilStoreOp: 'store' });
-			depth.fresh = false;
-		}
-		const pass = encoder.beginRenderPass({ colorAttachments, ...(depth ? { depthStencilAttachment } : {}) });
-		if (usesBlendConstant) pass.setBlendConstant([...d.blendConst]);
-		if (stencil) pass.setStencilReference(stencil.reference);
-		pass.setPipeline(pipeline);
-		if (entries.length) pass.setBindGroup(0, this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries }));
-		const [xs, xo, ys, yo] = d.viewport;
-		if (xs !== 0 && ys !== 0) {
-			const x = Math.max(0, xo - Math.abs(xs)), y = Math.max(0, yo - Math.abs(ys));
-			const w = Math.min(width - x, 2 * Math.abs(xs)), h = Math.min(height - y, 2 * Math.abs(ys));
-			const z0 = d.viewport[5], z1 = d.viewport[5] + d.viewport[4];
-			const clamp = (v) => Math.min(1, Math.max(0, Number.isFinite(v) ? v : 0));
-			const minZ = clamp(Math.min(z0, z1)), maxZ = clamp(Math.max(z0, z1));
-			if (w > 0 && h > 0) pass.setViewport(x, y, w, h, minZ, maxZ === minZ && maxZ === 0 ? 1 : maxZ);
-		}
-		pass.setScissorRect(sx, sy, sw, sh);
-		if (d.indexAddr) {
-			const format = d.indexType ? 'uint32' : 'uint16';
-			const bytes = d.vertexCount * (d.indexType ? 4 : 2);
-			// Indices a shader of this batch wrote are read where they are, on the GPU.
-			const onGpu = bytes && this.residentRange(d.indexAddr, bytes);
-			if (onGpu && onGpu.size >= bytes) {
-				pass.setIndexBuffer(onGpu.buffer, format, onGpu.offset, bytes);
-			} else {
-				const data = this.kyty.readShaderMemory(d.indexAddr, bytes);
-				const buffer = this.device.createBuffer({ size: Math.max(4, (bytes + 3) & ~3), usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST, mappedAtCreation: true });
-				new Uint8Array(buffer.getMappedRange()).set(data);
-				buffer.unmap();
-				pass.setIndexBuffer(buffer, format);
+		// A render pass for the draw; a primitive shader draw too big for one dispatch has one per
+		// dispatch (`first` clears what the draw clears).
+		const begin = (first) => {
+			const colorAttachments = [];
+			for (const c of colors) {
+				const view = c.target.texture.createView({ dimension: '2d', format: c.format, baseMipLevel: 0, mipLevelCount: 1,
+					baseArrayLayer: 0, arrayLayerCount: 1 });
+				colorAttachments[c.slot] = { view, loadOp: c.target.fresh ? 'clear' : 'load', clearValue: { r: 0, g: 0, b: 0, a: 1 }, storeOp: 'store' };
+				c.target.fresh = false;
 			}
-			if (indirect) indirect.issue(pass, pipeline.getBindGroupLayout(0));
-			else pass.drawIndexed(d.vertexCount, d.instanceCount);
-		} else if (indirect) {
-			indirect.issue(pass, pipeline.getBindGroupLayout(0));
+			for (let i = 0; i < colorAttachments.length; i++) colorAttachments[i] ??= null;
+			let depthStencilAttachment;
+			if (depth) {
+				depthStencilAttachment = { view: depth.texture.createView() };
+				if (depth.hasDepth) Object.assign(depthStencilAttachment, {
+					depthLoadOp: (first && (d.renderControl & 1)) || depth.fresh ? 'clear' : 'load',
+					depthClearValue: Math.min(1, Math.max(0, d.depthClear)), depthStoreOp: 'store' });
+				if (depth.hasStencil) Object.assign(depthStencilAttachment, {
+					stencilLoadOp: (first && (d.renderControl & 2)) || depth.fresh ? 'clear' : 'load',
+					stencilClearValue: d.stencilClear & 0xff, stencilStoreOp: 'store' });
+				depth.fresh = false;
+			}
+			const pass = encoder.beginRenderPass({ colorAttachments, ...(depth ? { depthStencilAttachment } : {}) });
+			if (usesBlendConstant) pass.setBlendConstant([...d.blendConst]);
+			if (stencil) pass.setStencilReference(stencil.reference);
+			pass.setPipeline(pipeline);
+			const [xs, xo, ys, yo] = d.viewport;
+			if (xs !== 0 && ys !== 0) {
+				const x = Math.max(0, xo - Math.abs(xs)), y = Math.max(0, yo - Math.abs(ys));
+				const w = Math.min(width - x, 2 * Math.abs(xs)), h = Math.min(height - y, 2 * Math.abs(ys));
+				const z0 = d.viewport[5], z1 = d.viewport[5] + d.viewport[4];
+				const clamp = (v) => Math.min(1, Math.max(0, Number.isFinite(v) ? v : 0));
+				const minZ = clamp(Math.min(z0, z1)), maxZ = clamp(Math.max(z0, z1));
+				if (w > 0 && h > 0) pass.setViewport(x, y, w, h, minZ, maxZ === minZ && maxZ === 0 ? 1 : maxZ);
+			}
+			pass.setScissorRect(sx, sy, sw, sh);
+			return pass;
+		};
+		if (work) {
+			// Each dispatch's primitives: slot p of record r is vertices p * size .. p * size + size - 1.
+			const layout = pipeline.getBindGroupLayout(0);
+			const m = vs.mesh;
+			work.chunks.forEach((chunk, i) => {
+				this.encodeMeshDispatch(encoder, work, chunk);
+				const pass = begin(i === 0);
+				pass.setBindGroup(0, this.device.createBindGroup({ layout, entries: [
+					{ binding: 0, resource: { buffer: work.records } },
+					{ binding: 1, resource: { buffer: work.params, offset: chunk.offset, size: m.drawDwords * 4 } },
+					...entries] }));
+				pass.draw(chunk.groups * m.maxPrimitives * m.outputPrimitiveSize, chunk.instances);
+				pass.end();
+			});
+			this.stats.primitiveShaderDraws = (this.stats.primitiveShaderDraws || 0) + 1;
 		} else {
-			pass.draw(d.vertexCount, d.instanceCount);
+			const pass = begin(true);
+			if (entries.length) pass.setBindGroup(0, this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries }));
+			if (d.indexAddr) {
+				const format = d.indexType ? 'uint32' : 'uint16';
+				const bytes = d.vertexCount * (d.indexType ? 4 : 2);
+				// Indices a shader of this batch wrote are read where they are, on the GPU.
+				const onGpu = bytes && this.residentRange(d.indexAddr, bytes);
+				if (onGpu && onGpu.size >= bytes) {
+					pass.setIndexBuffer(onGpu.buffer, format, onGpu.offset, bytes);
+				} else {
+					const data = this.kyty.readShaderMemory(d.indexAddr, bytes);
+					const buffer = this.device.createBuffer({ size: Math.max(4, (bytes + 3) & ~3), usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST, mappedAtCreation: true });
+					new Uint8Array(buffer.getMappedRange()).set(data);
+					buffer.unmap();
+					pass.setIndexBuffer(buffer, format);
+				}
+				if (indirect) indirect.issue(pass, pipeline.getBindGroupLayout(0));
+				else pass.drawIndexed(d.vertexCount, d.instanceCount);
+			} else if (indirect) {
+				indirect.issue(pass, pipeline.getBindGroupLayout(0));
+			} else {
+				pass.draw(d.vertexCount, d.instanceCount);
+			}
+			pass.end();
 		}
-		pass.end();
 		this.finishStorage();
 		this.currentTargets = null;
 		this.currentDepth = null;
 		if (colors.length) this.lastTarget = (colors.find((c) => c.slot === 0) ?? colors[0]).target;
+	}
+
+	// --- Primitive (NGG) shaders ---
+	// KytyPS5 runs a PS5 primitive shader as a Vulkan mesh shader (PrepareProgram), which WebGPU
+	// lacks. Its emitter's mesh_as_compute profile makes it a compute shader instead, launched as
+	// KytyPS5 launches the mesh shader (a workgroup per group of input primitives and instance),
+	// that stores each workgroup's vertices and primitives in a records buffer; a generated vertex
+	// shader then draws them from there (meshVertexShader).
+
+	// The compute half of a primitive shader draw, in dispatches whose records fit
+	// meshRecordsBudget (each followed by its own render pass): { chunks: [{ x, y, groups,
+	// instances, offset }], records, params, pipeline, entries, drawSlot }, or null when the draw
+	// makes no primitives.
+	meshWork(d, vs) {
+		const m = vs.mesh, limits = this.device.limits;
+		const count = d.vertexCount, instances = d.instanceCount;
+		const primitives = count < m.inputPrimitiveSize ? 0 : Math.floor((count - m.inputPrimitiveSize) / m.inputPrimitiveStep) + 1;
+		if (!primitives || !instances) return null;
+		if (m.ldsBytes > limits.maxComputeWorkgroupStorageSize)
+			throw new Error(`a primitive shader uses ${m.ldsBytes} bytes of LDS, more than this GPU's ${limits.maxComputeWorkgroupStorageSize}`);
+		const groups = Math.ceil(primitives / m.primitivesPerGroup), recordBytes = m.recordDwords * 4;
+		const budget = Math.min(this.meshRecordsBudget, limits.maxStorageBufferBindingSize, limits.maxBufferSize);
+		const gx = Math.min(groups, limits.maxComputeWorkgroupsPerDimension, Math.floor(budget / recordBytes));
+		if (gx < 1) throw new Error(`a primitive shader's workgroup outputs ${recordBytes} bytes, more than a buffer here holds`);
+		const gy = Math.min(instances, limits.maxComputeWorkgroupsPerDimension, Math.floor(budget / (recordBytes * gx)));
+		const chunks = [];
+		for (let y = 0; y < instances; y += gy) {
+			for (let x = 0; x < groups; x += gx) chunks.push({ x, y, groups: Math.min(gx, groups - x), instances: Math.min(gy, instances - y) });
+		}
+		// The guest's indices (VGT_INDEX_TYPE: 16-bit, 32-bit, 8-bit), which the program reads in
+		// whole dwords: from where a shader of this batch wrote them, or uploaded from guest memory.
+		const elementSize = d.indexAddr ? [2, 4, 1][d.indexType] ?? 2 : 0;
+		let indices = { buffer: this.zeroWords ??= this.upload(new Uint8Array(16)) }, indexOffset = 0;
+		if (elementSize) {
+			const bytes = count * elementSize, align = limits.minStorageBufferOffsetAlignment;
+			const onGpu = this.residentRange(d.indexAddr, bytes);
+			if (onGpu && onGpu.size >= bytes) {
+				const start = onGpu.offset - (onGpu.offset % align);
+				indices = { buffer: onGpu.buffer, offset: start };
+				indexOffset = onGpu.offset - start;
+			} else {
+				const start = d.indexAddr - (d.indexAddr % 4);
+				indices = { buffer: this.upload(this.kyty.readShaderMemory(start, Math.ceil((d.indexAddr + bytes - start) / 4) * 4)) };
+				indexOffset = d.indexAddr - start;
+			}
+		}
+		// Each dispatch's draw words (MeshDrawParameter 0-4, its workgroups in x, its first workgroup).
+		const stride = Math.max(m.drawDwords * 4, limits.minStorageBufferOffsetAlignment);
+		const words = new Uint32Array(chunks.length * stride / 4);
+		chunks.forEach((c, i) => {
+			c.offset = i * stride;
+			words.set([count, 0, elementSize, indexOffset, 0], c.offset / 4);
+			words[c.offset / 4 + m.groupsDword] = c.groups;
+			words[c.offset / 4 + m.firstGroupDword] = c.x;
+			words[c.offset / 4 + m.firstGroupDword + 1] = c.y;
+		});
+		const params = this.upload(new Uint8Array(words.buffer));
+		const needed = Math.max(...chunks.map((c) => c.groups * c.instances)) * recordBytes;
+		if (!this.meshRecords || this.meshRecords.size < needed) {
+			if (this.meshRecords) this.retire(this.meshRecords);
+			const size = Math.min(budget, Math.max(needed, 2 * (this.meshRecords?.size ?? 0), 1 << 20));
+			this.meshRecords = this.device.createBuffer({ size: Math.ceil(size / 4) * 4, usage: GPUBufferUsage.STORAGE });
+		}
+		const key = `mesh|${vs.id}`;
+		let pipeline = this.pipelines.get(key);
+		if (!pipeline) {
+			pipeline = this.device.createComputePipeline({ layout: 'auto', compute: { module: vs.module, entryPoint: 'main' } });
+			this.pipelines.set(key, pipeline);
+		}
+		const extra = new Map([[m.drawBinding, { buffer: params, offset: 0, size: m.drawDwords * 4 }],
+			[m.recordsBinding, { buffer: this.meshRecords }], [m.indicesBinding, indices]]);
+		const entries = this.bindingEntries(vs, extra);
+		const drawSlot = vs.bindings.find((b) => b.binding === m.drawBinding)?.slot;
+		return { chunks, records: this.meshRecords, params, pipeline, entries, drawSlot };
+	}
+
+	// One dispatch of a primitive shader draw's compute work.
+	encodeMeshDispatch(encoder, work, chunk) {
+		const entries = work.entries.map((e) => (e.binding === work.drawSlot
+			? { binding: e.binding, resource: { ...e.resource, offset: chunk.offset } } : e));
+		const pass = encoder.beginComputePass();
+		pass.setPipeline(work.pipeline);
+		pass.setBindGroup(0, this.device.createBindGroup({ layout: work.pipeline.getBindGroupLayout(0), entries }));
+		pass.dispatchWorkgroups(chunk.groups, chunk.instances, 1);
+		pass.end();
+		this.stats.meshDispatches = (this.stats.meshDispatches || 0) + 1;
+	}
+
+	// The vertex shader that draws a primitive shader's records for a pixel shader.
+	meshVertexModule(vs, ps, provokingLast) {
+		const inputs = ps.inputs ?? fragmentInputs(ps.wgsl);
+		const key = `mesh|${vs.id}|${interfaceKey(inputs)}|${provokingLast ? 1 : 0}`;
+		let module = this.vertexModules.get(key);
+		if (!module) {
+			const code = meshVertexShader(vs.mesh, inputs, { provokingLast, clipDistances: this.clipDistances });
+			module = this.device.createShaderModule({ code });
+			this.vertexModules.set(key, module);
+		}
+		return module;
+	}
+
+	// A vertex shader as WebGPU links it to a pixel shader: each of the pixel shader's inputs needs
+	// a vertex output of the same location, type and interpolation, which Vulkan doesn't ask (and
+	// KytyPS5 decorates only pixel shader inputs, flat ones among them). The vertex shader's own
+	// module when they already match.
+	linkedVertexModule(vs, ps) {
+		const inputs = ps.inputs ?? fragmentInputs(ps.wgsl);
+		const iface = vs.vertexInterface ?? vertexInterface(vs.wgsl);
+		if (!iface || !needsLinking(iface, inputs)) return vs.module;
+		const key = `link|${vs.id}|${interfaceKey(inputs)}`;
+		let module = this.vertexModules.get(key);
+		if (!module) {
+			module = this.device.createShaderModule({ code: linkVertexShader(vs.wgsl, iface, inputs) });
+			this.vertexModules.set(key, module);
+			this.stats.linkedVertexShaders = (this.stats.linkedVertexShaders || 0) + 1;
+		}
+		return module;
 	}
 
 	// Shows a render target on a WebGPU canvas context.
@@ -1179,7 +1357,7 @@ struct Out { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		const ps = this.translate(psCode, ShaderStage.Pixel);
 		return this.device.createRenderPipeline({
 			layout: 'auto',
-			vertex: { module: vs.module, entryPoint: 'main' },
+			vertex: { module: this.linkedVertexModule(vs, ps), entryPoint: 'main' },
 			fragment: { module: ps.module, entryPoint: 'main', targets: [{ format }] },
 			primitive: { topology: 'triangle-list' },
 		});
@@ -1187,6 +1365,225 @@ struct Out { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 }
 
 const COMPARE = ['never', 'less', 'equal', 'less-equal', 'greater', 'not-equal', 'greater-equal', 'always'];
+
+const MESH_RECORDS_BYTES = 32 << 20;
+
+// Whether KytyPS5 runs a draw's vertex program as a mesh shader (PrepareProgram): when
+// VGT_SHADER_STAGES_EN merges stages (bit 5), or when the program is a GS program (as
+// sceAgcCreateShader saw it; 0xff: not seen) that uses LDS (SPI_SHADER_PGM_RSRC2_GS.LDS_SIZE).
+export function isPrimitiveShaderDraw(d) {
+	const n = d.ngg;
+	if (!n) return false;
+	return (n.stages & 0x20) !== 0 || (((n.rsrc2 >>> 19) & 0xff) !== 0 && (n.type === 2 || n.type === 0xff));
+}
+
+// --- Stage interfaces in WGSL (naga's output) ---
+
+// A list's items at its top-level commas.
+function splitTopLevel(text) {
+	const parts = [];
+	let depth = 0, start = 0;
+	for (let i = 0; i < text.length; i++) {
+		const c = text[i];
+		if (c === '(' || c === '<' || c === '[') depth++;
+		else if (c === ')' || c === '>' || c === ']') depth--;
+		else if (c === ',' && depth === 0) { parts.push(text.slice(start, i)); start = i + 1; }
+	}
+	parts.push(text.slice(start));
+	return parts.map((p) => p.trim()).filter(Boolean);
+}
+
+// The text inside the parenthesis at `open` and the index after its match.
+function enclosed(text, open) {
+	let depth = 0;
+	for (let i = open; i < text.length; i++) {
+		if (text[i] === '(') depth++;
+		else if (text[i] === ')' && --depth === 0) return { inner: text.slice(open + 1, i), end: i + 1 };
+	}
+	return { inner: text.slice(open + 1), end: text.length };
+}
+
+// Leading attributes ("@location(0) @interpolate(flat) ...") and the text after them.
+function attributes(text) {
+	const attrs = [];
+	let rest = text.trim();
+	for (let m; (m = /^@\w+\s*/.exec(rest));) {
+		let end = m[0].length;
+		if (rest[end] === '(') end = enclosed(rest, end).end;
+		attrs.push(rest.slice(0, end).replace(/\s+/g, ''));
+		rest = rest.slice(end).trim();
+	}
+	return { attrs, rest };
+}
+
+// "@location(0) @interpolate(flat) name: type" -> { attrs, name, type, location (-1: none), interpolate, builtin }
+function declaration(text) {
+	const { attrs, rest } = attributes(text);
+	const colon = rest.indexOf(':');
+	const location = attrs.find((a) => a.startsWith('@location('));
+	return { attrs, name: rest.slice(0, colon).trim(), type: rest.slice(colon + 1).trim().replace(/\s+/g, ''),
+		location: location ? Number(/\d+/.exec(location)[0]) : -1,
+		interpolate: attrs.find((a) => a.startsWith('@interpolate(')) ?? '',
+		builtin: attrs.find((a) => a.startsWith('@builtin(')) ?? '' };
+}
+
+function structMembers(wgsl, name) {
+	const m = new RegExp(`struct\\s+${name}\\s*\\{([^}]*)\\}`).exec(wgsl);
+	return m ? splitTopLevel(m[1]).map(declaration) : null;
+}
+
+// A pixel shader's inputs from the vertex stage: [{ location, interpolate, type, ... }] by location.
+export function fragmentInputs(wgsl) {
+	const at = /@fragment\s+fn\s+main\s*\(/.exec(wgsl);
+	if (!at) return [];
+	const inputs = [];
+	for (const p of splitTopLevel(enclosed(wgsl, at.index + at[0].length - 1).inner).map(declaration)) {
+		if (p.location >= 0) inputs.push(p);
+		else if (!p.builtin) inputs.push(...(structMembers(wgsl, p.type) ?? []).filter((x) => x.location >= 0));
+	}
+	return inputs.sort((a, b) => a.location - b.location);
+}
+
+// A vertex shader's entry point: { start, bodyStart (its header's span), params, returnType,
+// struct (whether it returns a struct), outputs (that struct's members, or the one returned
+// value as a member without a name) }, or null.
+export function vertexInterface(wgsl) {
+	const at = /@vertex\s+fn\s+main\s*\(/.exec(wgsl);
+	if (!at) return null;
+	const p = enclosed(wgsl, at.index + at[0].length - 1);
+	const arrow = /^\s*->\s*([^{]*)\{/.exec(wgsl.slice(p.end));
+	if (!arrow) return null;
+	const { attrs, rest } = attributes(arrow[1]);
+	const returnType = rest.trim();
+	const members = attrs.length ? null : structMembers(wgsl, returnType);
+	if (!attrs.length && !members) return null;
+	return { start: at.index, bodyStart: p.end + arrow[0].length - 1, params: splitTopLevel(p.inner).map(declaration),
+		returnType, struct: !!members, outputs: members ?? [{ ...declaration(`${attrs.join(' ')} value: ${returnType}`), name: '' }] };
+}
+
+const interpolation = (attr) => attr.replace(/\s+/g, '').replace('@interpolate(perspective,center)', '').replace('@interpolate(perspective)', '');
+export function interfaceKey(inputs) {
+	return inputs.map((i) => `${i.location}${interpolation(i.interpolate)}:${i.type}`).join(';');
+}
+
+// Whether a vertex shader's outputs miss or differ from some of a pixel shader's inputs.
+export function needsLinking(iface, inputs) {
+	return inputs.some((input) => {
+		const out = iface.outputs.find((o) => o.location === input.location);
+		return !out || out.type !== input.type || interpolation(out.interpolate) !== interpolation(input.interpolate);
+	});
+}
+
+// WGSL for `expr` of type `from` as type `to` (scalars and vectors of f32, u32 and i32): the
+// same bits, components past `from`'s zero.
+export function convertValue(expr, from, to) {
+	if (from === to) return expr;
+	const shape = (type) => {
+		const m = /^(?:vec([234])<(f32|u32|i32)>|(f32|u32|i32))$/.exec(type);
+		return m && { n: m[1] ? Number(m[1]) : 1, scalar: m[2] ?? m[3] };
+	};
+	const a = shape(from), b = shape(to);
+	if (!a || !b) return `${to}()`;
+	if (a.n === b.n) return `bitcast<${to}>(${expr})`;
+	const parts = [];
+	for (let i = 0; i < b.n; i++) {
+		const c = a.n === 1 ? expr : `${expr}.${'xyzw'[i]}`;
+		parts.push(i >= a.n ? `${b.scalar}()` : a.scalar === b.scalar ? c : `bitcast<${b.scalar}>(${c})`);
+	}
+	return b.n === 1 ? parts[0] : `vec${b.n}<${b.scalar}>(${parts.join(', ')})`;
+}
+
+// A vertex shader whose outputs match `inputs` (see linkedVertexModule): its entry point becomes
+// an ordinary function, called by a new one that returns its builtins and, for each input, the
+// output of that location (as the input's type) or zero.
+export function linkVertexShader(wgsl, iface, inputs) {
+	const fields = [], values = [];
+	const value = (o) => (iface.struct ? `o.${o.name}` : 'o');
+	iface.outputs.forEach((o, i) => {
+		if (!o.builtin) return;
+		fields.push(`${o.attrs.join(' ')} b${i}: ${o.type}`);
+		values.push(value(o));
+	});
+	for (const input of inputs) {
+		const from = iface.outputs.find((o) => o.location === input.location);
+		fields.push(`@location(${input.location}) ${input.interpolate} l${input.location}: ${input.type}`);
+		values.push(from ? convertValue(value(from), from.type, input.type) : `${input.type}()`);
+	}
+	const inner = `fn kyty_vertex_main(${iface.params.map((p) => `${p.name}: ${p.type}`).join(', ')}) -> ${iface.returnType} `;
+	return `${wgsl.slice(0, iface.start)}${inner}${wgsl.slice(iface.bodyStart)}
+struct KytyLinkedOutput {
+${fields.map((f) => `\t${f},`).join('\n')}
+}
+
+@vertex
+fn main(${iface.params.map((p) => [...p.attrs, `${p.name}: ${p.type}`].join(' ')).join(', ')}) -> KytyLinkedOutput {
+	let o = kyty_vertex_main(${iface.params.map((p) => p.name).join(', ')});
+	return KytyLinkedOutput(${values.join(', ')});
+}
+`;
+}
+
+// The vertex shader that draws a primitive shader's records (MeshComputeLayout, `m` as
+// compileShader describes it) for pixel shader `inputs`. Vertex v is corner v % size of
+// primitive slot v / size, which is slot p % maxPrimitives of record p / maxPrimitives in the
+// instance's row of records. Empty slots, culled primitives (bit 31) and primitives wholly
+// outside a cull distance's plane (or a clip distance's, where WebGPU has no clip distances)
+// get a position outside the clip volume. With the provoking vertex last, corners rotate so that
+// WebGPU's flat inputs (from the first) take the same vertex.
+export function meshVertexShader(m, inputs, { provokingLast = false, clipDistances = false } = {}) {
+	const size = m.outputPrimitiveSize, u = (n) => `${n >>> 0}u`;
+	const position = m.outputs.find((o) => o.kind === 'position' && o.index === 0);
+	const clips = clipDistances ? m.outputs.filter((o) => o.kind === 'clip') : [];
+	const planes = m.outputs.filter((o) => o.kind === 'cull' || (o.kind === 'clip' && !clipDistances));
+	const clipCount = clips.length ? Math.max(...clips.map((o) => o.index)) + 1 : 0;
+	const corners = [...Array(size).keys()];
+	const fields = ['@builtin(position) position: vec4<f32>'];
+	for (const input of inputs) fields.push(`@location(${input.location}) ${input.interpolate} l${input.location}: ${input.type}`);
+	if (clipCount) fields.push(`@builtin(clip_distances) clip: array<f32, ${clipCount}>`);
+	const body = [];
+	if (position) body.push(`out.position = bitcast<vec4<f32>>(word4(at + ${u(position.offset)}));`);
+	for (const input of inputs) {
+		const param = m.outputs.find((o) => o.kind === 'parameter' && o.location === input.location);
+		if (param) body.push(`out.l${input.location} = ${convertValue(`word4(at + ${u(param.offset)})`, 'vec4<u32>', input.type)};`);
+	}
+	for (const c of clips) body.push(`out.clip[${c.index}] = bitcast<f32>(records[at + ${u(c.offset)}]);`);
+	const outside = planes.map((p) => `(${corners.map((k) => `bitcast<f32>(records[v${k} + ${u(p.offset)}]) < 0.0`).join(' && ')})`);
+	return `${clipCount ? 'enable clip_distances;\n' : ''}@group(0) @binding(0) var<storage, read> records: array<u32>;
+@group(0) @binding(1) var<storage, read> draw: array<u32>;
+
+struct Out {
+${fields.map((f) => `\t${f},`).join('\n')}
+}
+
+fn word4(at: u32) -> vec4<u32> {
+	return vec4<u32>(records[at], records[at + 1u], records[at + 2u], records[at + 3u]);
+}
+
+@vertex
+fn main(@builtin(vertex_index) index: u32, @builtin(instance_index) instance: u32) -> Out {
+	var out: Out;
+	out.position = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+	let slot = index / ${u(size)};
+	let base = (slot / ${u(m.maxPrimitives)} + instance * draw[${u(m.groupsDword)}]) * ${u(m.recordDwords)};
+	let primitive = slot % ${u(m.maxPrimitives)};
+	if (primitive >= records[base + 1u]) {
+		return out;
+	}
+	let packed = records[base + ${u(m.primitives)} + primitive];
+	let count = records[base];
+${corners.map((k) => `\tlet c${k} = (packed >> ${u(10 * k)}) & 0x1ffu;`).join('\n')}
+	if ((packed & 0x80000000u) != 0u || ${corners.map((k) => `c${k} >= count`).join(' || ')}) {
+		return out;
+	}
+${corners.map((k) => `\tlet v${k} = base + ${u(m.vertices)} + c${k} * ${u(m.vertexDwords)};`).join('\n')}
+${outside.length ? `\tif (${outside.join(' || ')}) {\n\t\treturn out;\n\t}\n` : ''}\tlet corner = (index + ${u(provokingLast ? size - 1 : 0)}) % ${u(size)};
+	var at = v0;
+${corners.slice(1).map((k) => `\tif (corner == ${u(k)}) {\n\t\tat = v${k};\n\t}`).join('\n')}
+${body.map((l) => `\t${l}`).join('\n')}
+	return out;
+}
+`;
+}
 
 // Indirect draws a frame may make before the rest are dropped (each record is a WebGPU draw).
 const MAX_INDIRECT_DRAWS = 4096;

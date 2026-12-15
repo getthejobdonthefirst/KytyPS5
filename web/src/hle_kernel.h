@@ -156,7 +156,17 @@ struct DrawRecord {
 	uint64_t indirect_args = 0, indirect_count_addr = 0;
 	uint32_t indirect_count = 0, indirect_stride = 0;
 	uint32_t indirect_regs[4] {};
+	// The primitive (NGG) shader state KytyPS5's PrepareProgram reads: VGT_SHADER_STAGES_EN,
+	// SPI_SHADER_PGM_RSRC1/2_GS, GE_CNTL, GE_MAX_OUTPUT_PER_SUBGROUP, GE_NGG_SUBGRP_CNTL,
+	// VGT_GS_OUT_PRIM_TYPE, VGT_GS_MAX_VERT_OUT, VGT_PRIMITIVEID_EN, GE_USER_VGPR_EN and
+	// PA_CL_VS_OUT_CNTL; vs_type: the program's ShaderBinaryType as sceAgcCreateShader saw it
+	// (0xff: not seen).
+	uint32_t shader_stages = 0, gs_rsrc1 = 0, gs_rsrc2 = 0, ge_cntl = 0, ge_max_output = 0;
+	uint32_t ngg_subgrp_cntl = 0, gs_out_prim_type = 0, gs_max_vert_out = 0, primitive_id_en = 0;
+	uint32_t ge_user_vgpr_en = 0, vs_out_cntl = 0, vs_type = 0xff;
 };
+// sceAgcCreateShader and fused halves: the ShaderBinaryType of the program at an address.
+void NoteShaderProgram(uint64_t address, uint8_t type);
 // Draws recorded since the last call (at most 4096 are kept).
 void TakeDraws(std::vector<DrawRecord>* out);
 // With deferral on, GPU fences (label writes and graphics events) behind recorded draws wait for

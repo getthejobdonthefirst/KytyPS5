@@ -40,11 +40,138 @@ uint32_t MeshPrimitiveType(EmitterState& state) {
 	return size == 1u ? TypeU32(state) : TypeU32Vector(state, size);
 }
 
+uint32_t MeshComputeElement(EmitterState& state, uint32_t buffer, uint32_t index) {
+	const auto pointer = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpAccessChain, TypeStorageBufferElementPointer(state), pointer,
+	                          buffer, ConstantU32(state, 0), index);
+	return pointer;
+}
+
+void MeshComputeStore(EmitterState& state, uint32_t index, uint32_t value) {
+	state.builder.AddFunction(spv::OpStore, MeshComputeElement(state, state.mesh_compute_records, index),
+	                          value);
+}
+
+// Profile::mesh_as_compute: after the guest program, each invocation stores the vertices and
+// primitives it exported into its workgroup's record (MeshComputeLayout) instead of mesh outputs.
+void EmitMeshComputeEntryPoint(EmitterState& state) {
+	const auto& mesh   = state.input_info.vertex->mesh;
+	const auto  layout = GetMeshComputeLayout(state.program.info.outputs, mesh.max_vertices,
+	                                          mesh.max_primitives, mesh.output_primitive_id);
+	state.builder.AddFunction(spv::OpFunction, TypeVoid(state), state.main_func,
+	                          spv::FunctionControlMaskNone, TypeFunction(state));
+	EmitLabel(state, state.builder.AllocateId());
+	state.builder.AddFunction(spv::OpFunctionCall, TypeVoid(state), state.builder.AllocateId(),
+	                          state.mesh_guest_func);
+	EmitBarrier(state);
+	const auto count = [&](uint32_t field, uint32_t limit) {
+		const auto value = MeshLoad(state, state.mesh_allocation, spv::StorageClassWorkgroup,
+		                            TypeU32(state), ConstantU32(state, field));
+		return EmitGlsl<GLSLstd450UMin, IR::Type::U32>(state, value, ConstantU32(state, limit));
+	};
+	const auto vertices   = count(0, mesh.max_vertices);
+	const auto primitives = count(1, mesh.max_primitives);
+	// The record of this workgroup within its dispatch (EmitInputComponentU32 adds the dispatch's
+	// first workgroup to WorkgroupId).
+	const auto draw_word = [&](uint32_t index) {
+		return MeshComputeLoad(state, state.mesh_compute_draw, ConstantU32(state, index));
+	};
+	const auto group = [&](uint32_t axis) {
+		return EmitBinaryU32(state, spv::OpISub, EmitInputComponentU32(state, IR::StageInputKind::WorkgroupId, axis),
+		                     draw_word(MeshComputeFirstGroupDword + axis));
+	};
+	const auto record =
+	    EmitAddU32(state, group(0), EmitBinaryU32(state, spv::OpIMul, group(1), draw_word(MeshComputeGroupsDword)));
+	const auto base = EmitBinaryU32(state, spv::OpIMul, record, ConstantU32(state, layout.record_dwords));
+	const auto at   = [&](uint32_t offset, uint32_t index = 0) {
+		const auto first = EmitAddU32(state, base, ConstantU32(state, offset));
+		return index == 0 ? first : EmitAddU32(state, first, index);
+	};
+	const auto first = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpIEqual, TypeBool(state), first, EmitLocalInvocationIndex(state),
+	                          ConstantU32(state, 0));
+	EmitIfCondition(state, first, [&] {
+		MeshComputeStore(state, at(0), vertices);
+		MeshComputeStore(state, at(1), primitives);
+	});
+	for (uint32_t half = 0; half < state.lane_count; half++) {
+		state.lane_half      = half;
+		const auto index     = EmitLocalInvocationIndex(state);
+		const auto is_vertex = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpULessThan, TypeBool(state), is_vertex, index, vertices);
+		EmitIfCondition(state, is_vertex, [&] {
+			const auto vertex = at(layout.vertices, EmitBinaryU32(state, spv::OpIMul, index,
+			                                                      ConstantU32(state, layout.vertex_dwords)));
+			for (size_t i = 0; i < layout.output_offsets.size() && i < state.outputs.size(); i++) {
+				const auto& output = state.outputs[i];
+				if (layout.output_offsets[i] == UINT32_MAX) {
+					continue;
+				}
+				const auto type  = MeshOutputType(state, output.kind);
+				const auto value = MeshLoad(state, output.mesh_data_variable, spv::StorageClassPrivate,
+				                            type, ConstantU32(state, half));
+				const bool vector = type != TypeF32(state);
+				for (uint32_t component = 0; component < (vector ? 4u : 1u); component++) {
+					auto scalar = value;
+					if (vector) {
+						scalar = state.builder.AllocateId();
+						state.builder.AddFunction(spv::OpCompositeExtract, TypeF32(state), scalar, value,
+						                          component);
+					}
+					const auto bits = state.builder.AllocateId();
+					state.builder.AddFunction(spv::OpBitcast, TypeU32(state), bits, scalar);
+					MeshComputeStore(state,
+					                 EmitAddU32(state, vertex,
+					                            ConstantU32(state, layout.output_offsets[i] + component)),
+					                 bits);
+				}
+			}
+		});
+		const auto is_primitive = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpULessThan, TypeBool(state), is_primitive, index, primitives);
+		EmitIfCondition(state, is_primitive, [&] {
+			MeshComputeStore(state, at(layout.primitives, index),
+			                 MeshLoad(state, state.mesh_primitive_data[0], spv::StorageClassPrivate,
+			                          TypeU32(state), ConstantU32(state, half)));
+			if (layout.primitive_ids != 0) {
+				MeshComputeStore(state, at(layout.primitive_ids, index),
+				                 MeshLoad(state, state.mesh_primitive_data[1], spv::StorageClassPrivate,
+				                          TypeU32(state), ConstantU32(state, half)));
+			}
+		});
+	}
+	state.lane_half = 0;
+	state.builder.AddFunction(spv::OpReturn);
+	state.builder.AddFunction(spv::OpFunctionEnd);
+}
+
 } // namespace
+
+uint32_t MeshComputeLoad(EmitterState& state, uint32_t buffer, uint32_t index) {
+	const auto value = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpLoad, TypeU32(state), value, MeshComputeElement(state, buffer, index));
+	return value;
+}
 
 void DefineMeshOutputs(EmitterState& state, uint32_t clip_distance_count,
                        uint32_t cull_distance_count) {
 	const auto& mesh = state.input_info.vertex->mesh;
+	if (state.profile.mesh_as_compute) {
+		// No mesh outputs: the exports stay in the per-lane arrays until EmitMeshComputeEntryPoint
+		// stores them.
+		for (auto& output: state.outputs) {
+			const bool shared = output.kind == IR::StageOutputKind::Layer;
+			output.mesh_data_variable =
+			    MeshArray(state, shared ? spv::StorageClassWorkgroup : spv::StorageClassPrivate,
+			              MeshOutputType(state, output.kind), shared ? mesh.max_vertices : state.lane_count);
+		}
+		state.mesh_allocation = MeshArray(state, spv::StorageClassWorkgroup, TypeU32(state), 2);
+		for (uint32_t component = 0; component < (mesh.output_primitive_id ? 2u : 1u); component++) {
+			state.mesh_primitive_data[component] =
+			    MeshArray(state, spv::StorageClassPrivate, TypeU32(state), state.lane_count);
+		}
+		return;
+	}
 	for (auto& output: state.outputs) {
 		const auto type = MeshOutputType(state, output.kind);
 		const bool clip = output.kind == IR::StageOutputKind::ClipDistance;
@@ -150,6 +277,10 @@ void EmitMeshAllocate(ValueEmitContext& ctx, const IR::Inst& inst) {
 }
 
 void EmitMeshEntryPoint(EmitterState& state) {
+	if (state.profile.mesh_as_compute) {
+		EmitMeshComputeEntryPoint(state);
+		return;
+	}
 	state.builder.AddFunction(spv::OpFunction, TypeVoid(state), state.main_func,
 	                          spv::FunctionControlMaskNone, TypeFunction(state));
 	EmitLabel(state, state.builder.AllocateId());
@@ -252,3 +383,30 @@ void EmitMeshEntryPoint(EmitterState& state) {
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter
+
+namespace Libs::Graphics::ShaderRecompiler::Spirv {
+
+MeshComputeLayout GetMeshComputeLayout(const std::vector<IR::StageOutput>& outputs,
+                                       uint32_t max_vertices, uint32_t max_primitives,
+                                       bool primitive_ids) {
+	MeshComputeLayout layout;
+	for (const auto& output: outputs) {
+		uint32_t size = 0;
+		switch (output.kind) {
+			case IR::StageOutputKind::Position:
+			case IR::StageOutputKind::Parameter: size = 4; break;
+			case IR::StageOutputKind::ClipDistance:
+			case IR::StageOutputKind::CullDistance: size = 1; break;
+			default: break;
+		}
+		layout.output_offsets.push_back(size != 0 ? layout.vertex_dwords : UINT32_MAX);
+		layout.vertex_dwords += size;
+	}
+	layout.primitives    = 2;
+	layout.primitive_ids = primitive_ids ? layout.primitives + max_primitives : 0u;
+	layout.vertices      = layout.primitives + max_primitives * (primitive_ids ? 2u : 1u);
+	layout.record_dwords = layout.vertices + max_vertices * layout.vertex_dwords;
+	return layout;
+}
+
+} // namespace Libs::Graphics::ShaderRecompiler::Spirv

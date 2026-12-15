@@ -742,6 +742,9 @@ uint32_t EmitMeshDrawParameter(ValueEmitContext& ctx, const IR::Inst& inst) {
 	if (state.program.stage != ShaderType::Mesh || index >= count) {
 		ctx.Fail(inst, "invalid mesh draw parameter");
 	}
+	if (state.mesh_compute_draw != 0) {
+		return MeshComputeLoad(state, state.mesh_compute_draw, ConstantU32(state, index));
+	}
 	if (state.mesh_payload == 0) {
 		return EmitPushDataLoad(state, ConstantU32(state, index));
 	}
