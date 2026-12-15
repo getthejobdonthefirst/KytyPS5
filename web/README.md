@@ -349,6 +349,12 @@ each following the KytyPS5 function of the same name and registered under the sa
   open with all of KytyPS5's checks, the game's text goes into its work area and back, and
   `sceImeUpdate` hands the open events to the game's handlers. Nobody can type into it in the
   browser build, so the text stays as the game set it.
+- **Fiber** (`src/hle_fiber.cpp`, from KytyPS5's `Fiber` namespace in `libKernel.cpp`): fibers that
+  a thread runs (`sceFiberRun`) and that switch between each other (`sceFiberSwitch`) or back to
+  the thread (`sceFiberReturnToThread`), which some engines build their job systems on. KytyPS5
+  switches the host registers and stack; here a switch saves the guest registers the caller will
+  have when its call returns and loads the other side's, and a fiber starts at its entry on its
+  own stack, returning through a stub that ends it and goes back to the thread.
 
 `src/hle_ampr.cpp` ports Ampr and the libkernel `sceKernelApr*` functions (`src/libs/libAmpr.cpp`),
 which games use to load data in the background: file ids, command buffers, and the I/O (APR) and
@@ -462,7 +468,10 @@ must come out once, in display order, with the size and picture information ffpr
 `guest/misc_test.c` (290 checks) covers the last libraries in a commercial game's import list:
 Acm batches, AudioIn ports and their pacing, Http2 with its asynchronous events, Share,
 ContentExport, ConvertKeycode, and Ime with every check of opening it, its text and the events
-`sceImeUpdate` hands to the program's handler. `tests/module_test.mjs` also checks that a
+`sceImeUpdate` hands to the program's handler. `guest/fiber_test.c` runs a fiber from a thread,
+switches between two fibers and back to the thread, resumes them, ends one by returning from its
+entry, and checks the values each side gets, their stacks and the states that refuse a call.
+`tests/module_test.mjs` also checks that a
 program can call a function in a module it loads at run time, and that the function's
 `__tls_get_addr` gets the module's own TLS rather than the program's.
 
@@ -484,6 +493,7 @@ node web/tests/kernel_test.mjs videoout_test.elf
 node web/tests/kernel_test.mjs pad_test.elf
 node web/tests/kernel_test.mjs media_test.elf
 node web/tests/kernel_test.mjs misc_test.elf
+node web/tests/kernel_test.mjs fiber_test.elf
 python3 web/guest/make_video_test.py /tmp/videotest && node web/tests/video_test.mjs /tmp/videotest
 python3 web/guest/make_gpu_test.py /tmp/gputest && node web/tests/gpu_test.mjs /tmp/gputest
 python3 web/guest/make_audio_test.py /tmp/audiotest && node web/tests/audio_test.mjs /tmp/audiotest
@@ -830,7 +840,7 @@ What runs in the browser today: loading decrypted PS5 executables and the game's
 linking (including modules loaded at run time), TLS, about 1,480 system functions (all of
 KytyPS5's libkernel and POSIX ones, VideoOut and VideoOutVrrStatus, AGC
 and its command builders, Psml, Pad, Mouse and Keyboard, AudioOut, AudioOut2,
-Ajm, Audiodec, Voice, Acm, AudioIn, the video decoders, Ampr, Json2, Ime, and the services,
+Ajm, Audiodec, Voice, Acm, AudioIn, the video decoders, Ampr, Json2, Ime, Fiber, and the services,
 PlayGo, Rtc, offline network (Http and Http2) and PSN, save data, Share and dialog libraries), threads
 taking turns on one core, game files read on demand, CPU-drawn frames on the canvas, GPU draws and
 compute dispatches through WebGPU, sound through WebAudio and controller input, with x86-64 code

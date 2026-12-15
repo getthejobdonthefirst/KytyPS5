@@ -44,6 +44,7 @@ struct Context {
 	uint64_t proc_param  = 0; // the main program's procparam, or 0
 	uint64_t exit_stub   = 0; // address of the web EXIT stub
 	uint64_t thread_exit_stub = 0; // where a thread's entry function returns to
+	uint64_t fiber_exit_stub = 0;  // where a fiber's entry function returns to
 	uint64_t tls_image = 0, tls_init_size = 0, tls_size = 0; // main program's PT_TLS
 	// Loads and links a module at run time; returns 0 or an SCE error, and the module's
 	// initializer (0 if none or already loaded) and handle.
@@ -65,6 +66,8 @@ bool EnsureRunnable();
 void Rotate();
 // The current thread's entry function returned (or it called pthread_exit).
 void ExitCurrentThread(uint64_t retval);
+// The current fiber's entry function returned (hle_fiber.cpp): back to the thread that ran it.
+void FiberEntryReturned();
 bool CurrentIsMain();
 // The current thread's name and number (1 is the main thread), for crash reports.
 std::string CurrentThreadName();

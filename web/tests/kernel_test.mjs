@@ -6,7 +6,8 @@
 //
 // Usage: node web/tests/kernel_test.mjs [system_test.elf | ampr_test.elf | audio2_test.elf |
 //                                         json_test.elf | np_test.elf | agc_test.elf |
-//                                         videoout_test.elf | pad_test.elf]
+//                                         videoout_test.elf | pad_test.elf | media_test.elf |
+//                                         misc_test.elf | fiber_test.elf]
 //
 // With an argument it runs that program from web/guest instead: system_test.elf checks the system
 // libraries the same way, ampr_test.elf the Ampr command buffers, audio2_test.elf AudioOut2 and

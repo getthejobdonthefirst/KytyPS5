@@ -149,6 +149,11 @@ void                ResetSystem();
 // An integer field of the title's sce_sys/param.json (like "attribute3"), or `fallback`.
 int32_t TitleParamInt(const std::string& key, int32_t fallback);
 
+// --- Fiber (hle_fiber.cpp) ---
+
+const HandlerTable& FiberTable();
+void                ResetFiber();
+
 // --- VideoOut (hle_videoout.cpp) ---
 
 const HandlerTable& VideoOutTable();

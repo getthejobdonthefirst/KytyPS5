@@ -141,6 +141,7 @@ add_executable(kyty_web
 	src/hle_pad.cpp
 	src/hle_videodec.cpp
 	src/hle_ime.cpp
+	src/hle_fiber.cpp
 	src/shader_web.cpp
 	src/texture_web.cpp
 	${KYTY_ROOT}/src/graphics/guest_gpu/tile.cpp

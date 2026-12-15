@@ -5177,6 +5177,7 @@ void Reset(const Context& ctx) {
 	ResetPad();
 	ResetVideoDec();
 	ResetIme();
+	ResetFiber();
 }
 
 void NoteShaderProgram(uint64_t address, uint8_t type) {
@@ -5427,7 +5428,7 @@ Handler Find(const std::string& nid) {
 		return it->second;
 	}
 	for (const HandlerTable* table: {&SystemTable(), &AmprTable(), &AudioTable(), &JsonTable(), &NpTable(), &AgcTable(), &VideoOutTable(),
-	                                  &PadTable(), &VideoDecTable(), &ImeTable()}) {
+	                                  &PadTable(), &VideoDecTable(), &ImeTable(), &FiberTable()}) {
 		if (auto it = table->find(nid); it != table->end()) {
 			return it->second;
 		}

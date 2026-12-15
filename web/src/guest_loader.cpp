@@ -102,7 +102,8 @@ std::vector<WebHle::Handler> g_import_handlers; // per import; nullptr when the 
 // next queued call (module initializers before the entry point), then one per import.
 constexpr uint32_t kNextStub        = KYTY_WEB_HLE_COUNT;
 constexpr uint32_t kThreadExitStub  = KYTY_WEB_HLE_COUNT + 1; // a guest thread's entry returned
-constexpr uint32_t kFirstImportStub = KYTY_WEB_HLE_COUNT + 2;
+constexpr uint32_t kFiberExitStub   = KYTY_WEB_HLE_COUNT + 2; // a fiber's entry returned
+constexpr uint32_t kFirstImportStub = KYTY_WEB_HLE_COUNT + 3;
 constexpr uint64_t kThreadSlice     = 200000; // instructions per turn when several threads run
 
 uint64_t StubAddress(uint64_t index) {
@@ -868,6 +869,7 @@ std::string LoadGuestImpl(const std::string& path) {
 	hle.proc_param = main->proc_param;
 	hle.exit_stub  = StubAddress(KYTY_WEB_HLE_EXIT);
 	hle.thread_exit_stub = StubAddress(kThreadExitStub);
+	hle.fiber_exit_stub  = StubAddress(kFiberExitStub);
 	hle.tls_image        = main->tls_image;
 	hle.tls_init_size    = main->tls_init_size;
 	hle.tls_size         = main->tls_size;
@@ -996,6 +998,10 @@ int RunGuest(double budget) {
 		}
 		if (index == kThreadExitStub) {
 			WebHle::ExitCurrentThread(kyty_cpu_get_rax());
+			continue;
+		}
+		if (index == kFiberExitStub) {
+			WebHle::FiberEntryReturned();
 			continue;
 		}
 		if (index == KYTY_WEB_HLE_RESOLVE) { // a test program asks for a PS5 function by NID
