@@ -41,26 +41,35 @@ uint32_t g_max_block_insns = 64; // lowered by tests to find a bad instruction
 // Set by the lockstep test: compute every flag result, even ones the next instructions overwrite,
 // so the state also matches the interpreter where a block stops early for the interpreter.
 bool g_precise_flags = false;
+// Keep the guest's general registers and flags in WebAssembly locals while a region runs.
+bool g_register_cache = true;
+// Let translated code call the interpreter in place for instructions it doesn't translate.
+bool g_inline_interp = true;
 
 constexpr uint32_t kMaxBlockInsns   = 64;
-constexpr uint32_t kMaxRegionBlocks = 48;
-constexpr uint32_t kMaxRegionInsns  = 1024;
+// Region size limits (see kyty_jit_set_region_limits).
+uint32_t g_max_region_blocks = 48;
+uint32_t g_max_region_insns  = 1024;
 // Instructions after which a region returns to the run loop at its next backward branch.
 constexpr uint32_t kRegionBudget = 20000;
 
 int Install(const std::vector<uint8_t>& bytes);
 
-EM_JS(int, kyty_jit_install_js, (const uint8_t* ptr, uint32_t len, uint32_t translate_fn), {
+EM_JS(int, kyty_jit_install_js, (const uint8_t* ptr, uint32_t len, uint32_t translate_fn, uint32_t interp_fn), {
 	const bytes  = HEAPU8.slice(ptr, ptr + len);
 	const module = new WebAssembly.Module(bytes);
 	const inst   = new WebAssembly.Instance(
-        module, {env : {memory : wasmMemory, translate : wasmTable.get(translate_fn)}});
-	return addFunction(inst.exports.f, 'ii');
+        module, {env : {memory : wasmMemory, translate : wasmTable.get(translate_fn), interp : wasmTable.get(interp_fn)}});
+	return addFunction(inst.exports.f, 'iii');
 });
 
+uint64_t g_code_bytes = 0; // WebAssembly generated so far
+
 int Install(const std::vector<uint8_t>& bytes) {
+	g_code_bytes += bytes.size();
 	return kyty_jit_install_js(bytes.data(), static_cast<uint32_t>(bytes.size()),
-	                           static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&kyty_jit_translate)));
+	                           static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&kyty_jit_translate)),
+	                           static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&kyty_jit_interp)));
 }
 
 // Sign-extends the i64 on the stack from `width` bits.
@@ -75,23 +84,21 @@ void SignExtend(Wasm::Code& c, uint8_t width) {
 
 // Pushes kV on the guest stack.
 void PushValue(Emitter& e, uint64_t at, uint32_t idx) {
-	Wasm::Code&   c = e.Code();
-	const Layout& l = e.GetLayout();
+	Wasm::Code& c = e.Code();
 	e.LoadReg(4), c.I64(8), c.Op(Wasm::Op::I64Sub), c.Set(kEa);
 	e.Translate(8, true, at, idx);
 	e.StoreHost(64, kV);
-	c.Get(kM), c.Get(kEa), c.Mem(Wasm::Op::I64Store, l.regs + 4 * 8);
+	e.StoreReg(4, 64, kEa);
 }
 
 // Pops the top of the guest stack into kV.
 void PopValue(Emitter& e, uint64_t at, uint32_t idx) {
-	Wasm::Code&   c = e.Code();
-	const Layout& l = e.GetLayout();
+	Wasm::Code& c = e.Code();
 	e.LoadReg(4), c.Set(kEa);
 	e.Translate(8, false, at, idx);
 	e.LoadHost(64), c.Set(kV);
-	c.Get(kM), c.Get(kEa), c.I64(8), c.Op(Wasm::Op::I64Add);
-	c.Mem(Wasm::Op::I64Store, l.regs + 4 * 8);
+	c.Get(kEa), c.I64(8), c.Op(Wasm::Op::I64Add), c.Set(kEa);
+	e.StoreReg(4, 64, kEa);
 }
 
 // mul/imul/div/idiv with rdx:rax. Division by zero, a quotient that doesn't fit, and a 64-bit
@@ -684,8 +691,8 @@ void EmitBody(Emitter& e, const X64::Insn& in, uint64_t at, uint32_t idx, bool f
 			e.LoadReg(5), c.Set(kEa);
 			e.Translate(8, false, at, idx);
 			e.LoadHost(64), c.Set(kV);
-			c.Get(kM), c.Get(kEa), c.I64(8), c.Op(Wasm::Op::I64Add);
-			c.Mem(Wasm::Op::I64Store, e.GetLayout().regs + 4 * 8);
+			c.Get(kEa), c.I64(8), c.Op(Wasm::Op::I64Add), c.Set(kEa);
+			e.StoreReg(4, 64, kEa);
 			e.StoreReg(5, 64, kV);
 			break;
 
@@ -834,6 +841,21 @@ void EmitBody(Emitter& e, const X64::Insn& in, uint64_t at, uint32_t idx, bool f
 
 		case X64::Kind::Bmi: EmitBmi(e, in, at, idx, flags); break;
 
+		case X64::Kind::Interp: { // the interpreter runs it in place, then the region goes on
+			const Layout& l = e.GetLayout();
+			e.SpillAll();
+			c.Get(kM), c.I64(static_cast<int64_t>(at)), c.Mem(Wasm::Op::I64Store, l.ip);
+			c.Get(kM), c.Op(Wasm::Op::Call), c.U32(1), c.Op(Wasm::Op::Drop);
+			e.ReloadAll();
+			// It jumped, or didn't finish (a string instruction the interpreter interrupted):
+			// back to the run loop, at the rip the interpreter left.
+			c.Get(kM), c.Mem(Wasm::Op::I64Load, l.ip), c.I64(static_cast<int64_t>(next)), c.Op(Wasm::Op::I64Ne);
+			c.Op(Wasm::Op::If), c.Byte(Wasm::kBlockVoid);
+			e.ReturnExecuted(idx + 1, false);
+			c.Op(Wasm::Op::End);
+			break;
+		}
+
 		default: c.Op(Wasm::Op::Unreachable); break;
 	}
 }
@@ -857,7 +879,15 @@ bool ReadInsn(uint64_t ip, X64::Insn* out) {
 	}
 	X64::Insn in = X64::Decode(buf, ip);
 	if (in.kind == X64::Kind::Unsupported || in.length > n) {
-		return false;
+		// Not translated: translated code can still call the interpreter for it in place, unless
+		// it stops the machine or enters the kernel.
+		const uint32_t length = g_inline_interp ? kyty_cpu_interp_length(ip) : 0;
+		if (length == 0 || length > n) {
+			return false;
+		}
+		in        = X64::Insn{};
+		in.kind   = X64::Kind::Interp;
+		in.length = static_cast<uint8_t>(length);
 	}
 	*out = in;
 	return true;
@@ -898,7 +928,24 @@ extern "C" void kyty_jit_set_precise_flags(int on) {
 	g_precise_flags = on != 0;
 }
 
-extern "C" int kyty_jit_compile(uint64_t start_ip) {
+extern "C" void kyty_jit_set_register_cache(int on) {
+	g_register_cache = on != 0;
+}
+
+extern "C" void kyty_jit_set_inline_interp(int on) {
+	g_inline_interp = on != 0;
+}
+
+extern "C" double kyty_jit_code_bytes(void) {
+	return static_cast<double>(g_code_bytes);
+}
+
+extern "C" void kyty_jit_set_region_limits(uint32_t blocks, uint32_t insns) {
+	g_max_region_blocks = blocks < 1 ? 1 : blocks;
+	g_max_region_insns  = insns < 1 ? 1 : insns;
+}
+
+extern "C" int kyty_jit_compile(uint64_t start_ip, int32_t* entry) {
 	Layout l{};
 	kyty_jit_layout(&l.regs, &l.ip, &l.flags, &l.tlb, &l.xmm, &l.ymmh, &l.fs_base);
 
@@ -909,13 +956,14 @@ extern "C" int kyty_jit_compile(uint64_t start_ip) {
 	std::map<uint64_t, uint32_t> found;
 	std::deque<uint64_t>         work{start_ip};
 	uint32_t                     total = 0;
-	while (!work.empty() && blocks.size() < kMaxRegionBlocks && total < kMaxRegionInsns) {
+	while (!work.empty() && blocks.size() < g_max_region_blocks && total < g_max_region_insns) {
 		const uint64_t a = work.front();
 		work.pop_front();
-		if (found.count(a) != 0) {
+		// Code another region already covers is left to it: branches there leave this region.
+		if (found.count(a) != 0 || (a != start_ip && kyty_jit_has_entry(a))) {
 			continue;
 		}
-		Block b = DecodeBlock(a, found, std::min(g_max_block_insns, kMaxRegionInsns - total));
+		Block b = DecodeBlock(a, found, std::min(g_max_block_insns, g_max_region_insns - total));
 		if (b.insns.empty()) {
 			continue;
 		}
@@ -961,13 +1009,17 @@ extern "C" int kyty_jit_compile(uint64_t start_ip) {
 		}
 	}
 
-	Emitter        e(l);
-	Wasm::Code&    c     = e.Code();
-	const auto     count = static_cast<uint32_t>(order.size());
+	const auto count = static_cast<uint32_t>(order.size());
+	// Emits the region. With the register cache, a region that calls the interpreter in place is
+	// emitted twice: the first pass finds the registers the region uses, so the second only
+	// spills and reloads those around each call.
+	auto emit = [&](Emitter& e) {
+	Wasm::Code& c = e.Code();
+	e.BeginRegion();
 
 	// loop { block { ... block { br_table } code 0 } code 1 ... } with code k after the end of the
 	// k-th innermost block, so `br_table k` starts block k and code k falls through to code k + 1.
-	c.I32(static_cast<int32_t>(pos[start_ip])), c.Set(kPc);
+	// kPc (the second param) says which block to start at.
 	c.Op(Wasm::Op::Loop), c.Byte(Wasm::kBlockVoid);
 	for (uint32_t k = 0; k < count; k++) {
 		c.Op(Wasm::Op::Block), c.Byte(Wasm::kBlockVoid);
@@ -1081,6 +1133,28 @@ extern "C" int kyty_jit_compile(uint64_t start_ip) {
 	c.Op(Wasm::Op::End); // loop
 	// The last block always leaves through a branch or a return.
 	c.Op(Wasm::Op::Unreachable);
+	};
 
-	return Install(Wasm::BuildModule(kLocalTypes, c));
+	Emitter first(l, g_register_cache);
+	emit(first);
+	int fn;
+	if (!first.Spilled()) {
+		fn = Install(Wasm::BuildModule(kLocalTypes, first.EndRegion()));
+	} else {
+		Emitter second(l, g_register_cache);
+		second.SetSpillSets(first);
+		emit(second);
+		fn = Install(Wasm::BuildModule(kLocalTypes, second.EndRegion()));
+	}
+	// Every block of the region can be entered from the run loop (after a return, an indirect
+	// jump or a budget exit lands there), so its code is never translated again elsewhere.
+	if (fn > 0) {
+		for (const Block& b: blocks) {
+			if (b.start != start_ip) {
+				kyty_jit_add_entry(b.start, fn, static_cast<int32_t>(pos[b.start]));
+			}
+		}
+	}
+	*entry = static_cast<int32_t>(pos[start_ip]);
+	return fn;
 }

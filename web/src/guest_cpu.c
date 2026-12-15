@@ -18,8 +18,10 @@
 #include "blink/machine.h"
 #include "blink/map.h"
 #include "blink/signal.h"
+#include "blink/rde.h"
 #include "blink/x86.h"
 
+#include <emscripten.h>
 #include <stddef.h>
 #include <stdio.h>
 
@@ -46,15 +48,27 @@ static uint64_t        g_fault_addr;
 struct JitEntry {
 	uint64_t ip;
 	int32_t  fn;
+	int32_t  entry;       // the block of region `fn` that starts at ip
 	uint32_t hits;
 	uint32_t interpreted; // times the interpreter ran the instruction here (for the profile)
 };
-typedef int (*JitFn)(struct Machine*);
+typedef int (*JitFn)(struct Machine*, int32_t);
 static struct JitEntry g_jit_cache[KYTY_JIT_CACHE_SIZE];
 static int             g_jit_enabled = 1;
 static uint32_t        g_jit_blocks;
 // Instructions run in translated blocks and by the interpreter while the translator was on.
 static uint64_t g_jit_translated, g_jit_interpreted;
+// Time spent translating (building and compiling WebAssembly modules).
+static double g_jit_compile_ms;
+// Instructions translated code handed to the interpreter in place (kyty_jit_interp): counted in
+// g_jit_translated by the region, but run by the interpreter.
+static uint64_t g_jit_inline;
+// The instructions kyty_jit_interp ran most, by address (direct-mapped; a collision restarts the count).
+#define KYTY_JIT_INLINE_PROFILE 1024
+static struct {
+	uint64_t ip;
+	uint32_t count;
+} g_jit_inline_profile[KYTY_JIT_INLINE_PROFILE];
 
 // Guest page -> host page TLB read by translated code. Tags are page number + 1 so a zeroed
 // entry never matches.
@@ -98,8 +112,10 @@ int kyty_cpu_init(void) {
 static void JitFlush(void) {
 	memset(g_jit_tlb, 0, sizeof(g_jit_tlb));
 	memset(g_jit_cache, 0, sizeof(g_jit_cache));
+	memset(g_jit_inline_profile, 0, sizeof(g_jit_inline_profile));
 	g_jit_translated  = 0;
 	g_jit_interpreted = 0;
+	g_jit_inline      = 0;
 }
 
 void kyty_cpu_set_jit(int enabled) {
@@ -111,36 +127,110 @@ uint32_t kyty_cpu_jit_blocks(void) {
 	return g_jit_blocks;
 }
 
+double kyty_cpu_jit_compile_ms(void) {
+	return g_jit_compile_ms;
+}
+
 void kyty_cpu_jit_counts(uint64_t* translated, uint64_t* interpreted) {
-	*translated  = g_jit_translated;
-	*interpreted = g_jit_interpreted;
+	// A region whose instruction faulted inside kyty_jit_interp loses its count; keep the sum sane.
+	const uint64_t inline_ = g_jit_inline < g_jit_translated ? g_jit_inline : g_jit_translated;
+	*translated  = g_jit_translated - inline_;
+	*interpreted = g_jit_interpreted + inline_;
+}
+
+// Adds (ip, count) to the descending top-`max` list in ips/counts holding *n entries.
+static void ProfileInsert(uint64_t* ips, uint32_t* counts, uint32_t* n, uint32_t max, uint64_t ip, uint32_t count) {
+	uint32_t at = *n < max ? (*n)++ : max;
+	if (at == max && (max == 0 || counts[max - 1] >= count)) {
+		return;
+	}
+	if (at == max) {
+		at = max - 1;
+	}
+	while (at > 0 && counts[at - 1] < count) {
+		ips[at]    = ips[at - 1];
+		counts[at] = counts[at - 1];
+		at--;
+	}
+	ips[at]    = ip;
+	counts[at] = count;
 }
 
 uint32_t kyty_cpu_jit_profile(uint64_t* ips, uint32_t* counts, uint32_t max) {
-	// The instructions the translator couldn't start a block with that the interpreter ran most
-	// often, from the translation cache (an entry lost to a collision loses its count).
+	// The instructions the interpreter ran most often while the translator was on: those the
+	// translator couldn't start a region with (from the translation cache, where an entry lost to
+	// a collision loses its count) and those translated code handed to it in place.
 	uint32_t n = 0;
 	for (uint32_t i = 0; i < KYTY_JIT_CACHE_SIZE; i++) {
 		const struct JitEntry* e = &g_jit_cache[i];
-		if (e->fn >= 0 || e->interpreted == 0) {
-			continue;
+		if (e->fn < 0 && e->interpreted != 0) {
+			ProfileInsert(ips, counts, &n, max, e->ip, e->interpreted);
 		}
-		uint32_t at = n < max ? n++ : max;
-		if (at == max && (max == 0 || counts[max - 1] >= e->interpreted)) {
-			continue;
+	}
+	for (uint32_t i = 0; i < KYTY_JIT_INLINE_PROFILE; i++) {
+		if (g_jit_inline_profile[i].count != 0) {
+			ProfileInsert(ips, counts, &n, max, g_jit_inline_profile[i].ip, g_jit_inline_profile[i].count);
 		}
-		if (at == max) {
-			at = max - 1;
-		}
-		while (at > 0 && counts[at - 1] < e->interpreted) {
-			ips[at]    = ips[at - 1];
-			counts[at] = counts[at - 1];
-			at--;
-		}
-		ips[at]    = e->ip;
-		counts[at] = e->interpreted;
 	}
 	return n;
+}
+
+static struct JitEntry* JitSlot(uint64_t ip) {
+	return &g_jit_cache[(ip ^ (ip >> 16)) & (KYTY_JIT_CACHE_SIZE - 1)];
+}
+
+void kyty_jit_add_entry(uint64_t ip, int32_t fn, int32_t entry) {
+	struct JitEntry* e = JitSlot(ip);
+	if (e->fn > 0 && e->ip != ip) {
+		return; // keep another address's region
+	}
+	if (e->ip == ip && e->fn > 0) {
+		return; // already enterable
+	}
+	e->ip          = ip;
+	e->fn          = fn;
+	e->entry       = entry;
+	e->hits        = 0;
+	e->interpreted = 0;
+}
+
+int kyty_jit_has_entry(uint64_t ip) {
+	const struct JitEntry* e = JitSlot(ip);
+	return e->ip == ip && e->fn > 0;
+}
+
+int kyty_jit_interp(struct Machine* m) {
+	const uint64_t ip   = m->ip;
+	const uint32_t slot = (uint32_t)(ip ^ (ip >> 16)) & (KYTY_JIT_INLINE_PROFILE - 1);
+	if (g_jit_inline_profile[slot].ip != ip) {
+		g_jit_inline_profile[slot].ip    = ip;
+		g_jit_inline_profile[slot].count = 0;
+	}
+	g_jit_inline_profile[slot].count++;
+	g_jit_inline++;
+	ExecuteInstruction(m);
+	return 0;
+}
+
+uint32_t kyty_cpu_interp_length(uint64_t ip) {
+	uint8_t  buf[15];
+	uint32_t n = 0;
+	while (n < sizeof(buf) && CopyFromUser(g_cpu, buf + n, (i64)(ip + n), 1) == 0) {
+		n++;
+	}
+	struct XedDecodedInst x;
+	if (n == 0 || DecodeInstruction(&x, buf, n, XED_MODE_LONG) != 0) {
+		return 0;
+	}
+	switch (Mopcode(x.op.rde)) {
+		case 0x0f4:                                     // hlt (HLE stubs trap with it)
+		case 0x0cc: case 0x0cd: case 0x0ce: case 0x0f1: // int3, int, into, int1
+		case 0x09a: case 0x0ea: case 0x0ca: case 0x0cb: case 0x0cf: // far call, jmp, ret; iret
+		case 0x105: case 0x107: case 0x134: case 0x135: // syscall, sysret, sysenter, sysexit
+		case 0x10b: case 0x1b9: case 0x1ff:             // ud2, ud1, ud0
+			return 0;
+		default: return x.length;
+	}
 }
 
 void kyty_cpu_get_state(uint64_t* out) {
@@ -352,10 +442,10 @@ int kyty_cpu_run(uint64_t max_instructions, uint64_t* executed) {
 	while (count < max_instructions) {
 		if (g_jit_enabled) {
 			uint64_t         ip = m->ip;
-			struct JitEntry* e  = &g_jit_cache[(ip ^ (ip >> 16)) & (KYTY_JIT_CACHE_SIZE - 1)];
+			struct JitEntry* e  = JitSlot(ip);
 			if (e->ip == ip) {
 				if (e->fn > 0) {
-					int r = ((JitFn)(uintptr_t)e->fn)(m);
+					int r = ((JitFn)(uintptr_t)e->fn)(m, e->entry);
 					count            = count + (uint64_t)(r >> 1);
 					g_jit_translated += (uint64_t)(r >> 1);
 					if ((r & 1) != 0) {
@@ -368,7 +458,14 @@ int kyty_cpu_run(uint64_t max_instructions, uint64_t* executed) {
 					continue;
 				}
 				if (e->fn == 0 && ++e->hits >= KYTY_JIT_HOT) {
-					e->fn = kyty_jit_compile(ip);
+					const double  t0    = emscripten_get_now();
+					int32_t       entry = 0;
+					const int32_t fn    = kyty_jit_compile(ip, &entry);
+					g_jit_compile_ms += emscripten_get_now() - t0;
+					// The region's other blocks may have taken this slot: the start wins.
+					e->ip    = ip;
+					e->fn    = fn;
+					e->entry = entry;
 					if (e->fn > 0) {
 						g_jit_blocks++;
 						continue;

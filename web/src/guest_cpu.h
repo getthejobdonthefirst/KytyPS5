@@ -88,6 +88,9 @@ void kyty_cpu_get_state(uint64_t* out);
 uint32_t kyty_cpu_jit_blocks(void);
 // Instructions run in translated blocks and by the interpreter since the translator was turned on.
 void     kyty_cpu_jit_counts(uint64_t* translated, uint64_t* interpreted);
+// Milliseconds spent translating code so far, and the bytes of WebAssembly it made.
+double   kyty_cpu_jit_compile_ms(void);
+double   kyty_jit_code_bytes(void);
 // The `max` instructions that the translator could not translate and the interpreter ran most
 // often: their addresses and counts, most frequent first. Returns how many it filled in.
 uint32_t kyty_cpu_jit_profile(uint64_t* ips, uint32_t* counts, uint32_t max);
@@ -96,11 +99,30 @@ uint32_t kyty_cpu_jit_profile(uint64_t* ips, uint32_t* counts, uint32_t max);
 void     kyty_jit_layout(uint32_t* regs, uint32_t* ip, uint32_t* flags, uint32_t* tlb,
                          uint32_t* xmm, uint32_t* ymmh, uint32_t* fs_base);
 uint32_t kyty_jit_translate(uint64_t addr, uint32_t size, uint32_t write);
-int      kyty_jit_compile(uint64_t ip);
+// Translates the code at `ip` into a region; returns its function (0 on failure) and the block
+// to start it at in *entry. The region's other blocks become entries too (kyty_jit_add_entry).
+int      kyty_jit_compile(uint64_t ip, int32_t* entry);
+// Lets the run loop enter region `fn` at block `entry` when it reaches `ip`.
+void     kyty_jit_add_entry(uint64_t ip, int32_t fn, int32_t entry);
+// Whether some region can already be entered at `ip`.
+int      kyty_jit_has_entry(uint64_t ip);
 // Limits translated blocks to n instructions (1..64); for narrowing down translator bugs.
 void     kyty_jit_set_max_block(uint32_t n);
 // Makes translated code compute every flag result (for comparing it with the interpreter).
 void     kyty_jit_set_precise_flags(int on);
+// Keeps guest registers and flags in WebAssembly locals inside translated code (default on).
+void     kyty_jit_set_register_cache(int on);
+// Lets translated code call the interpreter in place for instructions it doesn't translate
+// (default on); off, a region ends before such an instruction.
+void     kyty_jit_set_inline_interp(int on);
+// Limits a translated region to `blocks` basic blocks and `insns` instructions (default 48, 1024).
+void     kyty_jit_set_region_limits(uint32_t blocks, uint32_t insns);
+// Called by translated code to run the instruction at rip with the interpreter, in place.
+struct Machine;
+int      kyty_jit_interp(struct Machine* m);
+// The length of the instruction at `ip` if translated code may hand it to kyty_jit_interp, else 0
+// (instructions that stop the machine or enter the kernel, such as hlt and syscall).
+uint32_t kyty_cpu_interp_length(uint64_t ip);
 // Disassembles the instruction at `vaddr` (Blink's disassembler) into `out`. Returns 0 on success.
 int      kyty_cpu_disasm(uint64_t vaddr, char* out, uint32_t size);
 int      kyty_cpu_fault_code(void);

@@ -1172,6 +1172,215 @@ void EmitSse(Emitter& e, const X64::Insn& in, uint64_t at, uint64_t next, uint32
 
 		case SseOp::Fma: s.Fma(at, idx); break;
 
+		case SseOp::PMulHi: // the high words of the 16 x 16-bit products
+			for (int h = 0; h < halves; h++) {
+				const bool u = in.trunc;
+				s.Src1(h), c.Set(kY), s.Src(h), c.Set(kZ);
+				c.Get(kY), c.Get(kZ), c.Simd(u ? S::I32x4ExtMulLowI16x8U : S::I32x4ExtMulLowI16x8S);
+				c.I32(16), c.Simd(u ? S::I32x4ShrU : S::I32x4ShrS);
+				c.Get(kY), c.Get(kZ), c.Simd(u ? S::I32x4ExtMulHighI16x8U : S::I32x4ExtMulHighI16x8S);
+				c.I32(16), c.Simd(u ? S::I32x4ShrU : S::I32x4ShrS);
+				c.Simd(u ? S::I16x8NarrowI32x4U : S::I16x8NarrowI32x4S); // exact: the values fit
+				s.DstTop(h);
+			}
+			break;
+
+		case SseOp::PMulHrsw: // (a * b + 0x4000) >> 15, where -32768 * -32768 wraps to -32768
+			for (int h = 0; h < halves; h++) {
+				s.Src1(h), c.Set(kY), s.Src(h), c.Set(kZ);
+				c.Get(kY), c.Get(kZ), c.Simd(S::I16x8Q15MulrSatS); // saturates that case to 0x7fff
+				c.Get(kY), c.I32(0x8000), c.Simd(S::I16x8Splat), c.Simd(S::I16x8Eq);
+				c.Get(kZ), c.I32(0x8000), c.Simd(S::I16x8Splat), c.Simd(S::I16x8Eq);
+				c.Simd(S::V128And), c.Simd(S::V128Xor);
+				s.DstTop(h);
+			}
+			break;
+
+		case SseOp::Psadbw: { // per quadword: the sum of the absolute byte differences
+			static const uint8_t low16[16] = {0xff, 0xff, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0, 0, 0};
+			for (int h = 0; h < halves; h++) {
+				s.Src1(h), c.Set(kY), s.Src(h), c.Set(kZ);
+				c.Get(kY), c.Get(kZ), c.Simd(S::I8x16SubSatU);
+				c.Get(kZ), c.Get(kY), c.Simd(S::I8x16SubSatU);
+				c.Simd(S::V128Or);
+				c.Simd(S::I16x8ExtAddPairwiseI8x16U), c.Simd(S::I32x4ExtAddPairwiseI16x8U), c.Tee(kY);
+				c.I32(32), c.Simd(S::I64x2ShrU), c.Get(kY), c.Simd(S::I32x4Add);
+				s.Const(low16), c.Simd(S::V128And);
+				s.DstTop(h);
+			}
+			break;
+		}
+
+		case SseOp::Palignr: { // per half: bytes imm8.. of src1:src (src is the low 16 bytes)
+			const unsigned n = in.imm8;
+			for (int h = 0; h < halves; h++) {
+				uint8_t lanes[16];
+				if (n >= 32) {
+					c.V128Zero();
+				} else if (n >= 16) {
+					for (unsigned i = 0; i < 16; i++) {
+						lanes[i] = static_cast<uint8_t>(n - 16 + i < 16 ? n - 16 + i : 16);
+					}
+					s.Src1(h), c.V128Zero(), c.Shuffle(lanes);
+				} else {
+					for (unsigned i = 0; i < 16; i++) {
+						lanes[i] = static_cast<uint8_t>(n + i);
+					}
+					s.Src(h), s.Src1(h), c.Shuffle(lanes);
+				}
+				s.DstTop(h);
+			}
+			break;
+		}
+
+		case SseOp::PHadd: { // (pairs of src1, pairs of src) added or subtracted, per half
+			const bool w16 = in.fsize == 16, sub = (in.variant & 1) != 0, sat = (in.variant & 2) != 0;
+			uint8_t    even[16], odd[16];
+			const int  size = w16 ? 2 : 4;
+			for (int i = 0; i < 16; i++) {
+				const int lane = i / size, b = i % size;
+				even[i] = static_cast<uint8_t>(lane * 2 * size + b);
+				odd[i]  = static_cast<uint8_t>((lane * 2 + 1) * size + b);
+			}
+			for (int h = 0; h < halves; h++) {
+				s.Src1(h), c.Set(kY), s.Src(h), c.Set(kZ);
+				c.Get(kY), c.Get(kZ), c.Shuffle(even);
+				c.Get(kY), c.Get(kZ), c.Shuffle(odd);
+				if (w16) {
+					c.Simd(sub ? (sat ? S::I16x8SubSatS : S::I16x8Sub) : (sat ? S::I16x8AddSatS : S::I16x8Add));
+				} else {
+					c.Simd(sub ? S::I32x4Sub : S::I32x4Add);
+				}
+				s.DstTop(h);
+			}
+			break;
+		}
+
+		case SseOp::PMaddubsw: { // unsigned bytes of src1 times signed bytes of src, pairs summed
+			uint8_t even[16], odd[16];
+			for (int i = 0; i < 16; i++) {
+				even[i] = static_cast<uint8_t>((i / 2) * 4 + i % 2);
+				odd[i]  = static_cast<uint8_t>((i / 2) * 4 + 2 + i % 2);
+			}
+			for (int h = 0; h < halves; h++) {
+				s.Src1(h), c.Set(kY), s.Src(h), c.Set(kZ);
+				c.Get(kY), c.Simd(S::I16x8ExtendLowI8x16U), c.Get(kZ), c.Simd(S::I16x8ExtendLowI8x16S);
+				c.Simd(S::I16x8Mul), c.Set(kW0); // the products fit in 16 bits
+				c.Get(kY), c.Simd(S::I16x8ExtendHighI8x16U), c.Get(kZ), c.Simd(S::I16x8ExtendHighI8x16S);
+				c.Simd(S::I16x8Mul), c.Set(kW1);
+				c.Get(kW0), c.Get(kW1), c.Shuffle(even);
+				c.Get(kW0), c.Get(kW1), c.Shuffle(odd);
+				c.Simd(S::I16x8AddSatS);
+				s.DstTop(h);
+			}
+			break;
+		}
+
+		case SseOp::PSign: { // src1 lanes negated where src is negative, zeroed where it is zero
+			const uint32_t neg = in.fsize == 8 ? S::I8x16Neg : (in.fsize == 16 ? S::I16x8Neg : S::I32x4Neg);
+			const uint32_t sar = in.fsize == 8 ? S::I8x16ShrS : (in.fsize == 16 ? S::I16x8ShrS : S::I32x4ShrS);
+			const uint32_t eq  = in.fsize == 8 ? S::I8x16Eq : (in.fsize == 16 ? S::I16x8Eq : S::I32x4Eq);
+			for (int h = 0; h < halves; h++) {
+				s.Src1(h), c.Set(kY), s.Src(h), c.Set(kZ);
+				c.Get(kY), c.Simd(neg), c.Get(kY);
+				c.Get(kZ), c.I32(in.fsize - 1), c.Simd(sar); // all ones where src is negative
+				c.Simd(S::V128Bitselect);
+				c.Get(kZ), c.V128Zero(), c.Simd(eq);
+				c.Simd(S::V128AndNot);
+				s.DstTop(h);
+			}
+			break;
+		}
+
+		case SseOp::VarShift: { // each lane of src1 shifted by the matching lane of src
+			const bool q = in.fsize == 64;
+			for (int h = 0; h < halves; h++) {
+				s.Src1(h), c.Set(kY), s.Src(h), c.Set(kZ);
+				c.Get(kY);
+				for (uint8_t lane = 0; lane < (q ? 2 : 4); lane++) {
+					if (q) {
+						c.Get(kZ), c.SimdLane(S::I64x2ExtractLane, lane), c.Set(kS);
+						c.Get(kY), c.SimdLane(S::I64x2ExtractLane, lane), c.Get(kS);
+						c.Op(in.shift == X64::ShiftOp::Shl ? O::I64Shl : O::I64ShrU);
+						c.I64(0), c.Get(kS), c.I64(64), c.Op(O::I64LtU), c.Op(O::Select);
+						c.SimdLane(S::I64x2ReplaceLane, lane);
+						continue;
+					}
+					c.Get(kZ), c.SimdLane(S::I32x4ExtractLane, lane), c.Set(kT);
+					c.Get(kY), c.SimdLane(S::I32x4ExtractLane, lane);
+					if (in.shift == X64::ShiftOp::Sar) { // counts past 31 fill with the sign
+						c.Get(kT), c.I32(31), c.Get(kT), c.I32(32), c.Op(O::I32LtU), c.Op(O::Select);
+						c.Op(O::I32ShrS);
+					} else {
+						c.Get(kT), c.Op(in.shift == X64::ShiftOp::Shl ? O::I32Shl : O::I32ShrU);
+						c.I32(0), c.Get(kT), c.I32(32), c.Op(O::I32LtU), c.Op(O::Select);
+					}
+					c.SimdLane(S::I32x4ReplaceLane, lane);
+				}
+				s.DstTop(h);
+			}
+			break;
+		}
+
+		case SseOp::PMulDq: // the signed low dwords of each quadword, multiplied to 64 bits
+			for (int h = 0; h < halves; h++) {
+				s.Src1(h), c.I32(32), c.Simd(S::I64x2Shl), c.I32(32), c.Simd(S::I64x2ShrS);
+				s.Src(h), c.I32(32), c.Simd(S::I64x2Shl), c.I32(32), c.Simd(S::I64x2ShrS);
+				c.Simd(S::I64x2Mul);
+				s.DstTop(h);
+			}
+			break;
+
+		case SseOp::PermilVar: { // dst lanes = the lanes of src1 that the control lanes in src pick
+			static const uint8_t in32[16] = {0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3};
+			static const uint8_t in64[16] = {0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7};
+			for (int h = 0; h < halves; h++) {
+				s.Src1(h);
+				s.Src(h);
+				if (in.fsize == 32) { // byte index (ctrl & 3) * 4 + 0..3
+					c.I32(3), c.Simd(S::I32x4Splat), c.Simd(S::V128And);
+					c.I32(2), c.Simd(S::I32x4Shl);
+					c.I32(0x01010101), c.Simd(S::I32x4Splat), c.Simd(S::I32x4Mul);
+					s.Const(in32);
+				} else { // byte index ((ctrl >> 1) & 1) * 8 + 0..7
+					c.I32(1), c.Simd(S::I64x2ShrU);
+					c.I64(1), c.Simd(S::I64x2Splat), c.Simd(S::V128And);
+					c.I32(3), c.Simd(S::I64x2Shl);
+					c.I64(0x0101010101010101), c.Simd(S::I64x2Splat), c.Simd(S::I64x2Mul);
+					s.Const(in64);
+				}
+				c.Simd(S::V128Or);
+				c.Simd(S::I8x16Swizzle);
+				s.DstTop(h);
+			}
+			break;
+		}
+
+		case SseOp::Dpp: { // dpps/dppd per half: products masked by imm8[7:4], summed pairwise,
+			                // written to the lanes imm8[3:0] selects (others +0.0)
+			const bool f64v  = in.fsize == 64;
+			const int  lanes = f64v ? 2 : 4;
+			uint8_t    take[16], put[16];
+			for (int i = 0; i < 16; i++) {
+				const int lane = i / (16 / lanes);
+				take[i] = ((in.imm8 >> (4 + lane)) & 1) != 0 ? 0xff : 0;
+				put[i]  = ((in.imm8 >> lane) & 1) != 0 ? 0xff : 0;
+			}
+			for (int h = 0; h < halves; h++) {
+				s.Src1(h), s.Src(h), c.Simd(f64v ? S::F64x2Mul : S::F32x4Mul);
+				s.Const(take), c.Simd(S::V128And), c.Tee(kY);
+				if (f64v) {
+					c.Get(kY), c.Get(kY), s.Shuffle64(1, 0), c.Simd(S::F64x2Add);
+				} else {
+					c.Get(kY), c.Get(kY), s.Shuffle32(1, 0, 3, 2), c.Simd(S::F32x4Add), c.Tee(kZ);
+					c.Get(kZ), c.Get(kZ), s.Shuffle32(2, 3, 0, 1), c.Simd(S::F32x4Add);
+				}
+				s.Const(put), c.Simd(S::V128And);
+				s.DstTop(h);
+			}
+			break;
+		}
+
 		case SseOp::PMulUdq: // the low dwords of each quadword, multiplied to 64 bits
 			for (int h = 0; h < halves; h++) {
 				s.Src1(h), c.I64(0xffffffff), c.Simd(S::I64x2Splat), c.Simd(S::V128And);
@@ -1237,9 +1446,8 @@ void EmitSse(Emitter& e, const X64::Insn& in, uint64_t at, uint64_t next, uint32
 			const uint8_t ne = f64 ? O::F64Ne : O::F32Ne;
 			// unordered -> kT
 			c.Get(a), c.Get(a), c.Op(ne), c.Get(b), c.Get(b), c.Op(ne), c.Op(O::I32Or), c.Set(kT);
-			const Layout& l = e.GetLayout();
-			c.Get(kM);
-			c.Get(kM), c.Mem(O::I32Load, l.flags);
+			e.FlagsStoreBegin();
+			e.LoadFlags();
 			c.I32(static_cast<int32_t>(~(kCF | kPF | kAF | kZF | kSF | kOF | kLazyParity)));
 			c.Op(O::I32And);
 			// CF = unordered | a < b
@@ -1250,7 +1458,7 @@ void EmitSse(Emitter& e, const X64::Insn& in, uint64_t at, uint64_t next, uint32
 			c.I32(6), c.Op(O::I32Shl), c.Op(O::I32Or);
 			// PF = unordered; Blink keeps parity lazily, so store a byte with the right parity.
 			c.I32(1), c.Get(kT), c.Op(O::I32Sub), c.I32(24), c.Op(O::I32Shl), c.Op(O::I32Or);
-			c.Mem(O::I32Store, l.flags);
+			e.FlagsStoreEnd();
 			break;
 		}
 	}

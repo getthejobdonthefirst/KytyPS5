@@ -84,7 +84,8 @@ console.log(rows.join('\n'));
 const p = a.m.jitProfile(topN);
 const total = p.translated + p.interpreted;
 console.log(`translator: ${(a.insns / 1e6).toFixed(1)}M instructions in ${a.ms.toFixed(0)} ms = ${(a.insns / a.ms / 1e3).toFixed(1)} MIPS, ` +
-  `${((100 * p.translated) / Math.max(total, 1)).toFixed(1)}% of them translated, ${a.m.jitBlocks()} blocks`);
+  `${((100 * p.translated) / Math.max(total, 1)).toFixed(1)}% of them translated, ${a.m.jitBlocks()} regions ` +
+  `(${(a.m.jitCodeBytes() / 1024).toFixed(0)} KB of WebAssembly, ${a.m.jitCompileMs().toFixed(1)} ms translating)`);
 if (b) console.log(`interpreter: ${(b.insns / 1e6).toFixed(1)}M instructions in ${b.ms.toFixed(0)} ms = ${(b.insns / b.ms / 1e3).toFixed(1)} MIPS`);
 const byMnemonic = new Map();
 for (const e of p.top) {

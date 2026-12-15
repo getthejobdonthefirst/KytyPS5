@@ -117,9 +117,9 @@ bool IsSseOpcode(uint8_t op2) {
 		case 0x7d: case 0x7e: case 0x7f: case 0xc2: case 0xc4: case 0xc5: case 0xc6:
 		case 0xd1: case 0xd2: case 0xd3: case 0xd4: case 0xd5: case 0xd6: case 0xd7:
 		case 0xd8: case 0xd9: case 0xda: case 0xdb: case 0xdc: case 0xdd: case 0xde: case 0xdf:
-		case 0xe0: case 0xe1: case 0xe2: case 0xe3: case 0xe6: case 0xe7:
+		case 0xe0: case 0xe1: case 0xe2: case 0xe3: case 0xe4: case 0xe5: case 0xe6: case 0xe7:
 		case 0xe8: case 0xe9: case 0xea: case 0xeb: case 0xec: case 0xed: case 0xee: case 0xef:
-		case 0xf0: case 0xf1: case 0xf2: case 0xf3: case 0xf4: case 0xf5:
+		case 0xf0: case 0xf1: case 0xf2: case 0xf3: case 0xf4: case 0xf5: case 0xf6:
 		case 0xf8: case 0xf9: case 0xfa: case 0xfb: case 0xfc: case 0xfd: case 0xfe:
 			return true;
 		default: return false;
@@ -195,6 +195,43 @@ bool DecodeSse(Reader& r, const Prefixes& px, uint8_t map, uint8_t op2, Insn& in
 		switch (op2) {
 			case 0x00:
 				in.sse = SseOp::Pshufb;
+				load_form();
+				return true;
+			case 0x01: case 0x02: case 0x03: case 0x05: case 0x06: case 0x07:
+				// phaddw, phaddd, phaddsw, phsubw, phsubd, phsubsw
+				in.sse     = SseOp::PHadd;
+				in.fsize   = (op2 & 3) == 2 ? 32 : 16;
+				in.variant = static_cast<uint8_t>((op2 >= 5 ? 1 : 0) | ((op2 & 3) == 3 ? 2 : 0));
+				load_form();
+				return true;
+			case 0x04:
+				in.sse = SseOp::PMaddubsw;
+				load_form();
+				return true;
+			case 0x08: case 0x09: case 0x0a: // psignb, psignw, psignd
+				in.sse   = SseOp::PSign;
+				in.fsize = static_cast<uint8_t>(8 << (op2 - 8));
+				load_form();
+				return true;
+			case 0x0b:
+				in.sse = SseOp::PMulHrsw;
+				load_form();
+				return true;
+			case 0x0c: case 0x0d: // vpermilps, vpermilpd with a control vector
+				if (!vex || px.rex_w != 0) return false;
+				in.sse   = SseOp::PermilVar;
+				in.fsize = op2 == 0x0c ? 32 : 64;
+				load_form();
+				return true;
+			case 0x28:
+				in.sse = SseOp::PMulDq;
+				load_form();
+				return true;
+			case 0x45: case 0x46: case 0x47: // vpsrlvd/q, vpsravd, vpsllvd/q
+				if (!vex || (op2 == 0x46 && px.rex_w != 0)) return false;
+				in.sse   = SseOp::VarShift;
+				in.fsize = px.rex_w != 0 ? 64 : 32;
+				in.shift = op2 == 0x45 ? ShiftOp::Shr : (op2 == 0x46 ? ShiftOp::Sar : ShiftOp::Shl);
 				load_form();
 				return true;
 			case 0x10: case 0x14: case 0x15: // pblendvb, blendvps, blendvpd with xmm0
@@ -314,6 +351,18 @@ bool DecodeSse(Reader& r, const Prefixes& px, uint8_t map, uint8_t op2, Insn& in
 				return (in.imm8 & 4) == 0; // not the MXCSR rounding mode
 			case 0x0c: case 0x0d: case 0x0e: // blendps, blendpd, pblendw
 				shuffle2(op2 == 0x0c ? Pattern::Blend32 : (op2 == 0x0d ? Pattern::Blend64 : Pattern::Blend16));
+				in.imm8 = r.U8();
+				return true;
+			case 0x0f: // palignr
+				in.sse = SseOp::Palignr;
+				load_form();
+				in.imm8 = r.U8();
+				return true;
+			case 0x40: case 0x41: // dpps, dppd (dppd has no 256-bit form)
+				if (op2 == 0x41 && no256) return false;
+				in.sse   = SseOp::Dpp;
+				in.fsize = op2 == 0x40 ? 32 : 64;
+				load_form();
 				in.imm8 = r.U8();
 				return true;
 			case 0x14: case 0x15: case 0x16: case 0x17: // pextrb/w/d/q, extractps to r/m
@@ -652,6 +701,17 @@ bool DecodeSse(Reader& r, const Prefixes& px, uint8_t map, uint8_t op2, Insn& in
 		case 0xf4:
 			if (pfx != k66) return false;
 			in.sse = SseOp::PMulUdq;
+			load_form();
+			return true;
+		case 0xe4: case 0xe5: // pmulhuw, pmulhw
+			if (pfx != k66) return false;
+			in.sse   = SseOp::PMulHi;
+			in.trunc = op2 == 0xe4;
+			load_form();
+			return true;
+		case 0xf6:
+			if (pfx != k66) return false;
+			in.sse = SseOp::Psadbw;
 			load_form();
 			return true;
 		default: break;

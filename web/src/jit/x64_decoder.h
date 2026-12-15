@@ -44,6 +44,7 @@ enum class Kind : uint8_t {
 	Bswap,     // dst (register)
 	BitTest,   // bt/bts/btr/btc dst (r/m), src (register or immediate)
 	Bmi,       // BMI1/BMI2: dst (register), src (r/m), src2 (VEX.vvvv register), see BmiOp
+	Interp,    // not translated: translated code calls the interpreter for it in place
 };
 
 enum class Alu : uint8_t { Add, Or, Adc, Sbb, And, Sub, Xor, Cmp, Test };
@@ -104,6 +105,17 @@ enum class SseOp : uint8_t {
 	MovHL, MovLH,       // movhlps/movlhps (register forms)
 	MovHiLoad, MovHiStore, MovLoLoad, MovLoStore, // movhps/movhpd/movlps/movlpd with m64
 	MovDup,       // imm8 0: movsldup, 1: movshdup, 2: movddup
+	PMulHi,       // pmulhw, pmulhuw with `trunc` (unsigned): the high words of the products
+	PMulHrsw,
+	Psadbw,
+	Palignr,      // dst = (src1:src) >> imm8 bytes, per 128-bit half
+	PHadd,        // phadd/phsub w/d/sw: lane size `fsize`, `variant` bit 0 subtracts, bit 1 saturates
+	PMaddubsw,
+	PSign,        // psignb/w/d, lane size `fsize`
+	VarShift,     // vpsllv/vpsrlv/vpsrav: lane size `fsize`, direction `shift` (count per lane in src)
+	PMulDq,       // the signed low dwords of each quadword, multiplied to 64 bits
+	PermilVar,    // vpermilps/vpermilpd with a control vector (src): lane size `fsize`
+	Dpp,          // dpps/dppd: lane size `fsize`, masks in imm8
 };
 
 // The byte shuffles of SseOp::Shuffle2.
@@ -160,6 +172,7 @@ struct Insn {
 	bool     fma_neg_mul = false, fma_neg_add = false;
 	// Bmi: the operation, see BmiOp.
 	uint8_t  bmi = 0;
+	uint8_t  variant = 0; // op-specific (see SseOp)
 };
 
 // Kind::Bmi operations (VEX-encoded general-register instructions).

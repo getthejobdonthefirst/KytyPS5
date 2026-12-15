@@ -11,18 +11,22 @@
 
 namespace Jit {
 
-// Locals (param 0 is the machine pointer).
+// Locals. Params: 0 is the machine pointer, 1 the basic block to start at (then the block to run
+// next, an index into the region).
 enum : uint32_t {
 	kM = 0,
+	kPc,
 	kA, kB, kR, kEa, kHost, kT, kCf, kOf, kAf, kV, kIdx, // integer
 	kX, kY,                                              // v128
 	kF, kG,                                              // f32
 	kDa, kDb,                                            // f64
 	kN,   // i32: twice the instructions completed in earlier basic blocks of this call
-	kPc,  // i32: the basic block to run next (an index into the region)
 	kP, kQ, kS, // i64 scratch for wide products and divisions
 	kZ,         // v128 scratch
 	kW0, kW1, kW2, kW3, kW4, kW5, // v128 scratch for 256-bit and cross-lane AVX operations
+	kG0,                          // i64 x 16: the guest's general registers while the region runs
+	kFl = kG0 + 16,               // i32: the guest's flags while the region runs
+	kRet,                         // i32: the value the region returns (see ReturnExecuted)
 	kLocalCount
 };
 
@@ -30,9 +34,14 @@ inline const std::vector<Wasm::Type> kLocalTypes = {
     Wasm::Type::I64, Wasm::Type::I64, Wasm::Type::I64, Wasm::Type::I64, Wasm::Type::I32,
     Wasm::Type::I32, Wasm::Type::I32, Wasm::Type::I32, Wasm::Type::I32, Wasm::Type::I64,
     Wasm::Type::I32, Wasm::Type::V128, Wasm::Type::V128, Wasm::Type::F32, Wasm::Type::F32,
-    Wasm::Type::F64, Wasm::Type::F64, Wasm::Type::I32, Wasm::Type::I32, Wasm::Type::I64,
+    Wasm::Type::F64, Wasm::Type::F64, Wasm::Type::I32, Wasm::Type::I64,
     Wasm::Type::I64, Wasm::Type::I64, Wasm::Type::V128, Wasm::Type::V128, Wasm::Type::V128,
-    Wasm::Type::V128, Wasm::Type::V128, Wasm::Type::V128, Wasm::Type::V128};
+    Wasm::Type::V128, Wasm::Type::V128, Wasm::Type::V128, Wasm::Type::V128,
+    Wasm::Type::I64, Wasm::Type::I64, Wasm::Type::I64, Wasm::Type::I64, Wasm::Type::I64,
+    Wasm::Type::I64, Wasm::Type::I64, Wasm::Type::I64, Wasm::Type::I64, Wasm::Type::I64,
+    Wasm::Type::I64, Wasm::Type::I64, Wasm::Type::I64, Wasm::Type::I64, Wasm::Type::I64,
+    Wasm::Type::I64, Wasm::Type::I32, Wasm::Type::I32};
+static_assert(kLocalCount == 48, "kLocalTypes lists the kLocalCount - 2 locals after the two params");
 
 // Flag bits in Blink's representation.
 constexpr uint32_t kCF = 1u << 0, kPF = 1u << 2, kAF = 1u << 4, kZF = 1u << 6, kSF = 1u << 7,
@@ -62,6 +71,7 @@ inline bool ReadsFlags(const X64::Insn& in) {
 			       in.shift == X64::ShiftOp::Ror;
 		case X64::Kind::MulDiv: return in.mulop == X64::MulOp::Mul || in.mulop == X64::MulOp::Imul;
 		case X64::Kind::Imul: return true;                // sets only CF and OF
+		case X64::Kind::Interp: return true;              // may read any flag
 		case X64::Kind::Bmi: return in.bmi == X64::kBzhi; // leaves AF and PF
 		default: return false;
 	}
@@ -98,20 +108,32 @@ inline bool EndsBlock(const X64::Insn& in) {
 	}
 }
 
+// Code for a region is emitted inside one outer block: every way out of the region stores its
+// return value in kRet and branches to the end of that block, where the epilogue writes the cached
+// registers back. With the register cache on, the guest's general registers and flags live in
+// locals while the region runs (so the WebAssembly compiler can keep them in host registers):
+// the prologue loads the ones the region uses and the epilogue stores the ones it changed.
 class Emitter {
 public:
-	explicit Emitter(const Layout& l): m_l(l) {}
+	Emitter(const Layout& l, bool cache): m_l(l), m_cache(cache) {}
 
 	Wasm::Code& Code() { return m_c; }
 
 	void LoadReg(uint8_t reg) {
+		if (m_cache) {
+			m_read |= 1u << reg;
+			m_c.Get(kG0 + reg);
+			return;
+		}
 		m_c.Get(kM);
 		m_c.Mem(Wasm::Op::I64Load, m_l.regs + reg * 8u);
 	}
 
 	// Stores local `v` into a register with x86-64 width semantics.
 	void StoreReg(uint8_t reg, uint8_t width, uint32_t v) {
-		m_c.Get(kM);
+		if (!m_cache) {
+			m_c.Get(kM);
+		}
 		if (width == 64) {
 			m_c.Get(v);
 		} else if (width == 32) {
@@ -121,14 +143,117 @@ public:
 			m_c.Get(v), m_c.I64(static_cast<int64_t>(Mask(width))), m_c.Op(Wasm::Op::I64And);
 			m_c.Op(Wasm::Op::I64Or);
 		}
+		if (m_cache) {
+			m_written |= 1u << reg;
+			m_c.Set(kG0 + reg);
+			return;
+		}
 		m_c.Mem(Wasm::Op::I64Store, m_l.regs + reg * 8u);
+	}
+
+	// Pushes the guest flags (an i32 in Blink's layout).
+	void LoadFlags() {
+		if (m_cache) {
+			m_flags = true;
+			m_c.Get(kFl);
+			return;
+		}
+		m_c.Get(kM), m_c.Mem(Wasm::Op::I32Load, m_l.flags);
+	}
+
+	// Writing the flags: FlagsStoreBegin(), push the new i32 value, FlagsStoreEnd().
+	void FlagsStoreBegin() {
+		if (!m_cache) {
+			m_c.Get(kM);
+		}
+	}
+	void FlagsStoreEnd() {
+		if (m_cache) {
+			m_flags = true;
+			m_c.Set(kFl);
+			return;
+		}
+		m_c.Mem(Wasm::Op::I32Store, m_l.flags);
+	}
+
+	// Around a call into C code that reads or writes the guest's registers and flags: SpillAll()
+	// stores the cached registers the region changes, ReloadAll() loads the ones it uses again.
+	// Those sets are only known once the whole region is emitted, so a region that spills is
+	// emitted twice (see SetSpillSets); the first pass's code is thrown away.
+	void SpillAll() {
+		if (!m_cache) {
+			return;
+		}
+		m_spilled = true;
+		for (uint8_t r = 0; r < 16; r++) {
+			if ((m_spill_written & (1u << r)) != 0) {
+				m_c.Get(kM), m_c.Get(kG0 + r), m_c.Mem(Wasm::Op::I64Store, m_l.regs + r * 8u);
+			}
+		}
+		if (m_spill_flags) {
+			m_c.Get(kM), m_c.Get(kFl), m_c.Mem(Wasm::Op::I32Store, m_l.flags);
+		}
+	}
+	void ReloadAll() {
+		if (!m_cache) {
+			return;
+		}
+		for (uint8_t r = 0; r < 16; r++) {
+			if ((m_spill_used & (1u << r)) != 0) {
+				m_c.Get(kM), m_c.Mem(Wasm::Op::I64Load, m_l.regs + r * 8u), m_c.Set(kG0 + r);
+			}
+		}
+		if (m_spill_flags) {
+			m_c.Get(kM), m_c.Mem(Wasm::Op::I32Load, m_l.flags), m_c.Set(kFl);
+		}
+	}
+	// Whether the code called SpillAll (with the register cache on).
+	[[nodiscard]] bool Spilled() const { return m_spilled; }
+	// Takes the register sets of a first pass over the same region.
+	void SetSpillSets(const Emitter& first) {
+		m_spill_written = first.m_written;
+		m_spill_used    = first.m_read | first.m_written;
+		m_spill_flags   = first.m_flags;
+	}
+
+	// Opens the region's outer block. Call before emitting any instruction.
+	void BeginRegion() {
+		m_c.Op(Wasm::Op::Block), m_c.Byte(Wasm::kBlockVoid);
+		m_exit_depth = m_c.Depth();
+	}
+
+	// Closes the outer block and returns the whole function body: prologue, code, epilogue.
+	Wasm::Code EndRegion() {
+		m_c.Op(Wasm::Op::End);
+		Wasm::Code f;
+		const uint32_t used = m_read | m_written;
+		for (uint8_t r = 0; r < 16; r++) {
+			if ((used & (1u << r)) != 0) {
+				f.Get(kM), f.Mem(Wasm::Op::I64Load, m_l.regs + r * 8u), f.Set(kG0 + r);
+			}
+		}
+		if (m_flags) {
+			f.Get(kM), f.Mem(Wasm::Op::I32Load, m_l.flags), f.Set(kFl);
+		}
+		f.Append(m_c);
+		for (uint8_t r = 0; r < 16; r++) {
+			if ((m_written & (1u << r)) != 0) {
+				f.Get(kM), f.Get(kG0 + r), f.Mem(Wasm::Op::I64Store, m_l.regs + r * 8u);
+			}
+		}
+		if (m_flags) {
+			f.Get(kM), f.Get(kFl), f.Mem(Wasm::Op::I32Store, m_l.flags);
+		}
+		f.Get(kRet);
+		return f;
 	}
 
 	// Returns to the run loop, reporting the instructions completed: those of earlier basic blocks
 	// (kN) and `executed` more. `stopped` asks the run loop to interpret the instruction at rip.
 	void ReturnExecuted(uint32_t executed, bool stopped) {
 		m_c.Get(kN), m_c.I32(static_cast<int32_t>(executed * 2 + (stopped ? 1 : 0)));
-		m_c.Op(Wasm::Op::I32Add), m_c.Op(Wasm::Op::Return);
+		m_c.Op(Wasm::Op::I32Add), m_c.Set(kRet);
+		m_c.Op(Wasm::Op::Br), m_c.U32(static_cast<uint32_t>(m_c.Depth() - m_exit_depth));
 	}
 
 	void ExitTo(uint64_t ip, uint32_t executed) {
@@ -293,7 +418,7 @@ public:
 	// Pushes the i32 value of condition code `cond` evaluated on the current flags.
 	void Condition(uint8_t cond) {
 		auto bit = [this](uint32_t n) {
-			m_c.Get(kM), m_c.Mem(Wasm::Op::I32Load, m_l.flags);
+			LoadFlags();
 			m_c.I32(static_cast<int32_t>(n)), m_c.Op(Wasm::Op::I32ShrU);
 			m_c.I32(1), m_c.Op(Wasm::Op::I32And);
 		};
@@ -304,7 +429,7 @@ public:
 			case 3: bit(0), bit(6), m_c.Op(Wasm::Op::I32Or); break;       // BE
 			case 4: bit(7); break;                                        // S
 			case 5:                                                       // P
-				m_c.Get(kM), m_c.Mem(Wasm::Op::I32Load, m_l.flags);
+				LoadFlags();
 				m_c.I32(24), m_c.Op(Wasm::Op::I32ShrU), m_c.Op(Wasm::Op::I32Popcnt);
 				m_c.I32(1), m_c.Op(Wasm::Op::I32And), m_c.Op(Wasm::Op::I32Eqz);
 				break;
@@ -326,8 +451,8 @@ public:
 
 	// Writes flags from kR (result, already masked to `width`) and kCf/kOf/kAf.
 	void StoreFlags(uint8_t width) {
-		m_c.Get(kM);
-		m_c.Get(kM), m_c.Mem(Wasm::Op::I32Load, m_l.flags);
+		FlagsStoreBegin();
+		LoadFlags();
 		m_c.I32(static_cast<int32_t>(~(kCF | kPF | kAF | kZF | kSF | kOF | kLazyParity)));
 		m_c.Op(Wasm::Op::I32And);
 		m_c.Get(kCf), m_c.Op(Wasm::Op::I32Or);
@@ -338,7 +463,7 @@ public:
 		m_c.Get(kOf), m_c.I32(11), m_c.Op(Wasm::Op::I32Shl), m_c.Op(Wasm::Op::I32Or);
 		m_c.Get(kR), m_c.Op(Wasm::Op::I32WrapI64), m_c.I32(24), m_c.Op(Wasm::Op::I32Shl);
 		m_c.Op(Wasm::Op::I32Or);
-		m_c.Mem(Wasm::Op::I32Store, m_l.flags);
+		FlagsStoreEnd();
 	}
 
 	void SetLocalI32Zero(uint32_t l) { m_c.I32(0), m_c.Set(l); }
@@ -346,12 +471,12 @@ public:
 	// flags = (flags & ~clear) | the i32 that `value` pushes.
 	template <typename F>
 	void UpdateFlags(uint32_t clear, F value) {
-		m_c.Get(kM);
-		m_c.Get(kM), m_c.Mem(Wasm::Op::I32Load, m_l.flags);
+		FlagsStoreBegin();
+		LoadFlags();
 		m_c.I32(static_cast<int32_t>(~clear)), m_c.Op(Wasm::Op::I32And);
 		value();
 		m_c.Op(Wasm::Op::I32Or);
-		m_c.Mem(Wasm::Op::I32Store, m_l.flags);
+		FlagsStoreEnd();
 	}
 
 	// Sets CF from kCf and OF from kOf, leaving the other flags (rotates, multiplies).
@@ -362,7 +487,7 @@ public:
 	}
 
 	void OldCarry() {
-		m_c.Get(kM), m_c.Mem(Wasm::Op::I32Load, m_l.flags), m_c.I32(1), m_c.Op(Wasm::Op::I32And);
+		LoadFlags(), m_c.I32(1), m_c.Op(Wasm::Op::I32And);
 		m_c.Set(kCf);
 	}
 
@@ -432,6 +557,14 @@ public:
 private:
 	const Layout& m_l;
 	Wasm::Code    m_c;
+	bool          m_cache;
+	uint32_t      m_read    = 0; // registers the region reads (cache on)
+	uint32_t      m_written = 0; // registers the region writes (cache on)
+	bool          m_flags   = false;
+	int           m_exit_depth = 0;
+	bool          m_spilled = false;
+	uint32_t      m_spill_written = 0, m_spill_used = 0;
+	bool          m_spill_flags = false;
 };
 
 } // namespace Jit

@@ -1694,7 +1694,12 @@ EMSCRIPTEN_BINDINGS(kyty_web_guest) {
 	emscripten::function("completeBackgroundRead", &CompleteBackgroundRead);
 	emscripten::function("setJitMaxBlock", &kyty_jit_set_max_block);
 	emscripten::function("setJitPreciseFlags", &kyty_jit_set_precise_flags);
+	emscripten::function("setJitRegisterCache", &kyty_jit_set_register_cache);
+	emscripten::function("setJitInlineInterp", &kyty_jit_set_inline_interp);
+	emscripten::function("setJitRegionLimits", &kyty_jit_set_region_limits);
 	emscripten::function("jitBlocks", &JitBlocks);
+	emscripten::function("jitCompileMs", &kyty_cpu_jit_compile_ms);
+	emscripten::function("jitCodeBytes", &kyty_jit_code_bytes);
 	emscripten::function("jitProfile", &JitProfile);
 	emscripten::function("guestState", &GuestState);
 	emscripten::function("loadGuest", &LoadGuest);

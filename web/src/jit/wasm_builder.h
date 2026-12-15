@@ -149,6 +149,10 @@ constexpr uint32_t I8x16ShrS = 0x6c, I8x16Add = 0x6e, I8x16AddSatS = 0x6f, I8x16
 constexpr uint32_t F64x2Ceil = 0x74, F64x2Floor = 0x75;
 constexpr uint32_t I8x16MinS = 0x76, I8x16MinU = 0x77, I8x16MaxS = 0x78, I8x16MaxU = 0x79;
 constexpr uint32_t F64x2Trunc = 0x7a, I8x16AvgrU = 0x7b;
+constexpr uint32_t I8x16Neg = 0x61, I16x8ExtAddPairwiseI8x16U = 0x7d, I32x4ExtAddPairwiseI16x8U = 0x7f;
+constexpr uint32_t I16x8Neg = 0x81, I16x8Q15MulrSatS = 0x82, I32x4Neg = 0xa1;
+constexpr uint32_t I32x4ExtMulLowI16x8S = 0xbc, I32x4ExtMulHighI16x8S = 0xbd, I32x4ExtMulLowI16x8U = 0xbe,
+                   I32x4ExtMulHighI16x8U = 0xbf;
 constexpr uint32_t I16x8Abs = 0x80, I16x8NarrowI32x4S = 0x85, I16x8NarrowI32x4U = 0x86;
 constexpr uint32_t I16x8ExtendLowI8x16S = 0x87, I16x8ExtendHighI8x16S = 0x88,
                    I16x8ExtendLowI8x16U = 0x89, I16x8ExtendHighI8x16U = 0x8a;
@@ -174,7 +178,18 @@ constexpr uint8_t kBlockVoid = 0x40;
 class Code {
 public:
 	void Byte(uint8_t b) { m_bytes.push_back(b); }
-	void Op(uint8_t op) { Byte(op); }
+	// Every structured instruction goes through Op(), so Depth() is the number of blocks, loops
+	// and ifs open at this point (for branch depths to an outer label).
+	void Op(uint8_t op) {
+		Byte(op);
+		if (op == Op::Block || op == Op::Loop || op == Op::If) {
+			m_depth++;
+		} else if (op == Op::End) {
+			m_depth--;
+		}
+	}
+	[[nodiscard]] int Depth() const { return m_depth; }
+	void Append(const Code& other) { m_bytes.insert(m_bytes.end(), other.m_bytes.begin(), other.m_bytes.end()); }
 	void U32(uint32_t v) {
 		do {
 			uint8_t b = v & 0x7f;
@@ -237,10 +252,12 @@ public:
 
 private:
 	std::vector<uint8_t> m_bytes;
+	int                  m_depth = 0;
 };
 
-// Builds a module that imports `env.memory` and `env.translate(i64 addr, i32 size, i32 write) ->
-// i32` and exports one function `f(i32 machine) -> i32` with the given locals and body.
+// Builds a module that imports `env.memory`, `env.translate(i64 addr, i32 size, i32 write) -> i32`
+// and `env.interp(i32 machine) -> i32`, and exports one function `f(i32 machine, i32 entry) -> i32`
+// with the given locals (after the two params) and body.
 inline std::vector<uint8_t> BuildModule(const std::vector<Type>& locals, const Code& body) {
 	Code m;
 	auto section = [&m](uint8_t id, const Code& c) {
@@ -265,27 +282,29 @@ inline std::vector<uint8_t> BuildModule(const std::vector<Type>& locals, const C
 		m.Byte(b);
 	}
 
-	Code types; // 0: (i32) -> i32, 1: (i64, i32, i32) -> i32
-	types.U32(2);
+	Code types; // 0: (i32) -> i32, 1: (i64, i32, i32) -> i32, 2: (i32, i32) -> i32
+	types.U32(3);
 	types.Byte(0x60), types.U32(1), types.Byte(0x7f), types.U32(1), types.Byte(0x7f);
 	types.Byte(0x60), types.U32(3), types.Byte(0x7e), types.Byte(0x7f), types.Byte(0x7f);
 	types.U32(1), types.Byte(0x7f);
+	types.Byte(0x60), types.U32(2), types.Byte(0x7f), types.Byte(0x7f), types.U32(1), types.Byte(0x7f);
 	section(1, types);
 
-	Code imports;
-	imports.U32(2);
+	Code imports; // functions: 0 translate, 1 interp; 2 is the module's own
+	imports.U32(3);
 	name(imports, "env"), name(imports, "memory"), imports.Byte(0x02), imports.Byte(0x00),
 	    imports.U32(1);
 	name(imports, "env"), name(imports, "translate"), imports.Byte(0x00), imports.U32(1);
+	name(imports, "env"), name(imports, "interp"), imports.Byte(0x00), imports.U32(0);
 	section(2, imports);
 
 	Code funcs;
-	funcs.U32(1), funcs.U32(0);
+	funcs.U32(1), funcs.U32(2);
 	section(3, funcs);
 
 	Code exports;
 	exports.U32(1);
-	name(exports, "f"), exports.Byte(0x00), exports.U32(1);
+	name(exports, "f"), exports.Byte(0x00), exports.U32(2);
 	section(7, exports);
 
 	Code fn;

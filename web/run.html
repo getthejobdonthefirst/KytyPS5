@@ -521,7 +521,9 @@ function describeTranslator() {
 	try { p = kyty?.jitProfile(12); } catch { return ''; }
 	const total = p ? p.translated + p.interpreted : 0;
 	if (!total) return '';
-	const lines = [`Translator: ${(100 * p.translated / total).toFixed(1)}% of ${(total / 1e6).toFixed(1)}M instructions ran translated.`];
+	let made = '';
+	try { made = ` ${kyty.jitBlocks()} regions, ${(kyty.jitCodeBytes() / 1048576).toFixed(1)} MB of WebAssembly, ${(kyty.jitCompileMs() / 1000).toFixed(1)} s translating.`; } catch {}
+	const lines = [`Translator: ${(100 * p.translated / total).toFixed(1)}% of ${(total / 1e6).toFixed(1)}M instructions ran translated;${made}`];
 	if (p.top.length) lines.push(`  Interpreted most often: ${p.top.map((t) => `${t.text.trim()} at ${t.where} (${t.count})`).join('; ')}`);
 	return lines.join('\n');
 }

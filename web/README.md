@@ -107,9 +107,16 @@ into straight-line blocks that end at control flow, analyze liveness, and emit r
   around a `br_table`, so a guest loop runs inside one WebAssembly call, and a return goes
   straight back to the block after its call when that block is in the region. A region goes back
   to the run loop after about 20,000 instructions, so other guest threads and timers keep running.
-- **Registers** stay in Blink's register file in linear memory (the upper halves of the ymm
-  registers too), so the interpreter and translated code can hand over at any instruction
-  boundary.
+- **Each piece of code is translated once.** The run loop can enter a region at any of its blocks
+  (where a return, an indirect jump or a budget exit lands), and a new region stops where an
+  existing one can be entered. Before this, overlapping regions translated the benchmark below
+  about 20 times over: it now makes 14 times less WebAssembly and spends 8 times less time
+  compiling it.
+- **Registers.** While a region runs, the guest's general registers and flags live in WebAssembly
+  locals, which the browser's compiler can keep in host registers: the region loads the ones it
+  uses when it starts and stores the ones it changed whenever it leaves, so the interpreter and
+  translated code still hand over at any instruction boundary. The vector registers stay in
+  Blink's register file in linear memory (the upper halves of the ymm registers too).
 - **Memory** goes through a 4096-entry TLB (guest page to host page) checked inline. A miss calls
   back into Blink's page tables. An access that would fault or crosses a page leaves the region at
   that instruction, and the interpreter runs it, so faults stay precise.
@@ -126,10 +133,12 @@ into straight-line blocks that end at control flow, analyze liveness, and emit r
 - **Vector coverage** (`web/src/jit/sse.cpp`), using WebAssembly SIMD: SSE to SSE4.1 in legacy
   and VEX (AVX) encodings, and AVX/AVX2 on 256-bit ymm registers as two 128-bit halves. That
   covers moves, loads and stores of every width, float arithmetic, comparisons (all 32 VEX
-  predicates), conversions, packed integer arithmetic, shifts, packs, unpacks, sign and zero
-  extensions, shuffles, `pshufb`, blends including `blendv`, permutes (`vpermq`, `vpermd`,
-  `vperm2f128`, `vpermilps`), broadcasts, 128-bit inserts and extracts, `ptest`, rounding and
-  horizontal adds. FMA3 runs translated in single precision: product and sum are computed in
+  predicates), conversions, packed integer arithmetic including `pmulhw`, `pmulhrsw`, `pmaddwd`,
+  `pmaddubsw`, `pmuldq` and `psadbw`, shifts (AVX2's per-lane `vpsllv`/`vpsrlv`/`vpsrav` too),
+  packs, unpacks, sign and zero extensions, shuffles, `pshufb`, `palignr`, `psign`, blends
+  including `blendv`, permutes (`vpermq`, `vpermd`, `vperm2f128`, `vpermilps` with an immediate
+  or a control vector), broadcasts, 128-bit inserts and extracts, `ptest`, rounding, `dpps`/`dppd`
+  and horizontal adds. FMA3 runs translated in single precision: product and sum are computed in
   double precision and rounded once, and the rare inputs where that could differ from a fused
   result (a sum exactly halfway between two floats, a denormal or a NaN) go to the interpreter.
   Double-precision FMA stays interpreted. Float-to-integer conversions return the x86 "integer
@@ -137,11 +146,15 @@ into straight-line blocks that end at control flow, analyze liveness, and emit r
   the alignment of 16-byte accesses and VEX doesn't (as on the CPU), and 128-bit VEX writes clear
   the upper half of the ymm register. The MXCSR rounding mode is assumed to be the default (round
   to nearest).
-- **Everything else** (x87, string instructions, `fs:`/`gs:` accesses, `syscall`, `cpuid`,
-  `rdtsc`, AES, SHA, F16C and a few rarer vector instructions such as `pmulhw`, `psadbw` and
-  `palignr`) ends the block and runs in the interpreter. The run page's "Copy log" gives the share
-  of instructions that ran translated and the instructions the interpreter ran most often, so a
-  game's log shows what to translate next.
+- **Everything else** (x87, string instructions, `fs:`/`gs:` accesses, `cpuid`, `rdtsc`, AES,
+  SHA, F16C, `crc32`, `pclmulqdq`, the SSE4.2 string compares, masked moves, gathers and
+  double-precision FMA) runs in the interpreter without leaving the region: the region stores the
+  cached registers, calls the interpreter for that one instruction, loads the registers again and
+  goes on, or leaves if the instruction jumped. That is about 25% faster than leaving and
+  re-entering translated code around it. Only instructions that stop the machine or enter the
+  kernel (`hlt`, `syscall`, `int`, `ud2`, far jumps) end a region. The run page's "Copy log"
+  gives the share of instructions that ran translated, the time spent translating, and the
+  instructions the interpreter ran most often, so a game's log shows what to translate next.
 - **Each region is its own WebAssembly module** that imports the main module's memory and a
   translation helper, and is added to the function table.
 - **Not handled yet:** self-modifying code. Writes to code that has already been translated are
@@ -179,34 +192,36 @@ is (`clang -O2 -march=znver2`), so the compiler uses AVX, AVX2, FMA and BMI enco
 the same checksums (which match a native run of the same code), and prints each kernel's speed-up:
 
 ```bash
-node web/tests/jit_bench.mjs --runs=3 web/guest/jit_bench.elf
+node web/tests/jit_bench.mjs --runs=3
 ```
 
-On the shared build machine, where single runs vary by up to two times, the best of three runs:
+On the shared build machine, where single runs vary by up to two times, the best of three runs
+(the translator's times include translating the code):
 
 | Kernel | Translator (ms) | Interpreter (ms) | Speed-up |
 | --- | --- | --- | --- |
-| lz_compress | 18.5 | 68.3 | 3.7x |
-| lz_decompress | 38.6 | 177.6 | 4.6x |
-| xxhash32 | 1.7 | 2.7 | 1.6x |
-| crc32 | 2.9 | 11.8 | 4.1x |
-| particles | 6.8 | 15.8 | 2.3x |
-| transform | 12.6 | 65.4 | 5.2x |
-| sort | 14.4 | 90.0 | 6.3x |
-| strings | 12.5 | 96.5 | 7.7x |
-| hashmap | 14.8 | 55.8 | 3.8x |
-| atomics | 3.2 | 25.0 | 7.9x |
-| bits | 2.7 | 28.9 | 10.9x |
-| vm | 31.6 | 84.9 | 2.7x |
-| virtual | 12.0 | 111.5 | 9.3x |
-| copy | 7.1 | 52.3 | 7.3x |
-| mix | 2.9 | 18.7 | 6.4x |
-| All 23.9 million instructions | 201 | 1,056 | 5.2x |
+| lz_compress | 6.4 | 61.4 | 9.6x |
+| lz_decompress | 17.3 | 169.5 | 9.8x |
+| xxhash32 | 0.1 | 2.1 | 14.3x |
+| crc32 | 3.8 | 10.4 | 2.7x |
+| particles | 3.3 | 11.3 | 3.5x |
+| transform | 5.6 | 42.8 | 7.7x |
+| sort | 7.2 | 51.3 | 7.1x |
+| strings | 5.6 | 64.4 | 11.5x |
+| hashmap | 3.3 | 28.4 | 8.6x |
+| atomics | 0.8 | 17.7 | 21.3x |
+| bits | 0.7 | 22.8 | 35.0x |
+| vm | 13.0 | 45.6 | 3.5x |
+| virtual | 6.3 | 47.9 | 7.6x |
+| copy | 2.8 | 21.6 | 7.7x |
+| mix | 0.3 | 7.2 | 27.2x |
+| All 23.9 million instructions | 88 | 640 | 7.3x |
 
-99.8% of the instructions ran translated (the rest is code run fewer than 32 times, and early
-exits). That is about 119 million instructions per second against 23 million for the interpreter;
-single runs measured between 2x and 5x. The short kernels (`xxhash32`, `particles`) include the
-time to translate their code.
+99.9% of the instructions ran translated; the interpreter ran `vmaskmovps` and one
+double-precision FMA in place, and code run fewer than 32 times. That is about 270 million
+instructions per second against 37 million for the interpreter. Step by step, the total went
+from 201 ms (regions and AVX translation) to 130 ms with registers in locals, and to 88 ms once
+each piece of code was translated only once.
 
 ## Instructions Blink lacked
 
