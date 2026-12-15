@@ -4,11 +4,16 @@ export async function loadSpirvToWgsl(source) {
 		? source : await (await fetch(source)).arrayBuffer();
 	const { instance } = await WebAssembly.instantiate(bytes, {});
 	const x = instance.exports;
-	return function spirvToWgsl(words, bindingBase = 0) {
+	// storageFormats: "binding element format;..." for the storage images (WebGPU format names).
+	return function spirvToWgsl(words, bindingBase = 0, storageFormats = '') {
 		const input = new Uint8Array(words.buffer, words.byteOffset, words.byteLength);
 		const ptr = x.alloc(input.length);
 		new Uint8Array(x.memory.buffer, ptr, input.length).set(input);
-		const ok = x.translate_at(ptr, input.length, bindingBase);
+		const formats = new TextEncoder().encode(storageFormats);
+		const fptr = x.alloc(formats.length);
+		new Uint8Array(x.memory.buffer, fptr, formats.length).set(formats);
+		const ok = x.translate_with(ptr, input.length, bindingBase, fptr, formats.length);
+		x.dealloc(fptr, formats.length);
 		x.dealloc(ptr, input.length);
 		const text = new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.result_ptr(), x.result_len()).slice());
 		if (!ok) return { ok: false, error: text };

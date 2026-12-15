@@ -123,6 +123,15 @@ struct Source {
 
 void SetTextureGuestRead(GuestRead read) { g_read = read; }
 
+std::string TextureFormatName(const uint32_t* words) {
+	ShaderTextureResource t {};
+	std::memcpy(t.fields, words, sizeof(t.fields));
+	if (t.IsNull()) return {};
+	for (const auto& f: kFormats)
+		if (f.format == t.Format()) return f.name;
+	return {};
+}
+
 namespace {
 
 // IEEE half from a float in [-1, 1] (round to nearest even; no infinities or NaNs come in).

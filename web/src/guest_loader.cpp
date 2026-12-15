@@ -1408,6 +1408,13 @@ double FrameAddress() {
 	return static_cast<double>(g_frame.addr);
 }
 
+// A flip that came in while the guest was not running: one held until the browser GPU finished
+// the draws before it (setGpuFenceDeferral) and released by completeDrawBatch after the program
+// exited. runGuest reports the others itself (status PRESENT).
+bool TakePendingFrame() {
+	return WebHle::TakeFrame(&g_frame);
+}
+
 void SetPad(int buttons, int lx, int ly, int rx, int ry, int l2, int r2) {
 	WebHle::PadState p;
 	p.buttons = static_cast<uint32_t>(buttons);
@@ -1598,6 +1605,7 @@ EMSCRIPTEN_BINDINGS(kyty_web_guest) {
 	emscripten::function("threadStats", &ThreadStats);
 	emscripten::function("getFrame", &GetFrame);
 	emscripten::function("frameAddress", &FrameAddress);
+	emscripten::function("takePendingFrame", &TakePendingFrame);
 	emscripten::function("gpuStats", &GpuStats);
 	emscripten::function("takeAudio", &TakeAudio);
 	emscripten::function("audioStats", &AudioStats);

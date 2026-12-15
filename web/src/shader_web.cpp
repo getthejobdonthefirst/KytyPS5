@@ -124,14 +124,34 @@ emscripten::val PrepareBindings(const IR::Program& program, const IR::ResourceSn
 		const auto& image = program.info.images[index];
 		const auto  kind  = IR::DescriptorBindingForImage(image);
 		if (!kind || image.descriptor_index == UINT32_MAX) continue;
-		auto entry = emscripten::val::object();
-		entry.set("binding", IR::NativeBinding(stage, *kind));
-		entry.set("element", image.descriptor_index);
-		entry.set("storage", image.resource_class == IR::ImageResourceClass::Storage);
-		entry.set("dimension", static_cast<int>(image.dimension)); // Decoder::ImageDimension
 		const auto& d = resources.images[index];
-		entry.set("tsharp", emscripten::val::array(d.dwords.begin(), d.dwords.begin() + d.dword_count));
-		images.call<void>("push", entry);
+		std::array<uint32_t, 8> words {};
+		std::copy_n(d.dwords.begin(), std::min<size_t>(d.dword_count, words.size()), words.begin());
+		const bool storage = image.resource_class == IR::ImageResourceClass::Storage;
+		// A shader that picks the mip at run time (IMAGE_LOAD_MIP, IMAGE_STORE_MIP) has one
+		// descriptor per level of the view, as KytyPS5's renderer binds them (mip_views).
+		const bool     dynamic = image.mip_mode == IR::ImageMipMode::Dynamic;
+		const uint32_t mips    = dynamic ? std::max(image.mip_count, 1u) : 1u;
+		for (uint32_t mip = 0; mip < mips; ++mip) {
+			auto entry = emscripten::val::object();
+			entry.set("binding", IR::NativeBinding(stage, *kind));
+			entry.set("element", image.descriptor_index + mip);
+			entry.set("storage", storage);
+			entry.set("dimension", static_cast<int>(image.dimension)); // Decoder::ImageDimension
+			entry.set("tsharp", emscripten::val::array(d.dwords.begin(), d.dwords.begin() + d.dword_count));
+			if (dynamic) {
+				entry.set("mip", mip);
+				entry.set("mipCount", mips);
+			}
+			entry.set("format", KytyWeb::TextureFormatName(words.data())); // "" if not readable
+			if (storage) {
+				entry.set("uint", image.numeric_class == Prospero::TextureNumericClass::Uint);
+				entry.set("read", image.read);
+				entry.set("written", image.written);
+				entry.set("atomic", image.atomic);
+			}
+			images.call<void>("push", entry);
+		}
 	}
 	auto samplers = emscripten::val::array();
 	for (uint32_t index = 0; index < program.info.samplers.size(); ++index) {

@@ -47,6 +47,7 @@
 		<option value="draw_test.elf">GPU command buffer draw test (WebGPU)</option>
 		<option value="compute_test.elf">GPU compute dispatch test (WebGPU)</option>
 		<option value="raster_test.elf">GPU scissor, stencil and two render targets test (WebGPU)</option>
+		<option value="storage_test.elf">GPU compute shaders writing textures test (WebGPU)</option>
 		<option value="audio_test.elf">Sound test (sceAudioOut, a one-second tone)</option>
 	</select>
 	Run your own: <input type="file" id="elf-file">
@@ -290,8 +291,23 @@ function tick(gen) {
 	} finally {
 		try { flushDraws(); } catch (e) { log(`\nGPU error: ${e.message ?? e}\n`); }
 		try { audio.play(kyty.takeAudio()); } catch (e) { log(`\nSound error: ${e.message ?? e}\n`); }
-		if (!running) updateStats(true);
+		if (!running) {
+			updateStats(true);
+			showLastFlip(gen);
+		}
 	}
+}
+
+// A program that flips a frame and then exits: the flip waits for the GPU to finish the draws
+// and dispatches before it, so it is shown once they are done.
+function showLastFlip(gen) {
+	if (!gpu) return;
+	const module = kyty;
+	gpu.writebacks.then(() => {
+		if (gen !== generation || kyty !== module) return;
+		module.completeDrawBatch(module.drawBatch());
+		if (module.takePendingFrame()) presentFrame();
+	}).catch((e) => log(`\nGPU error: ${e.message ?? e}\n`));
 }
 
 function tickGuest(gen) {

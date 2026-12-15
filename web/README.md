@@ -600,7 +600,11 @@ compiled with an empty push window and take that data from a storage buffer inst
 that turns the SPIR-V into WGSL. It first drops the float-controls modes (denormal and rounding
 control) that WebGPU doesn't have. WebGPU also has no arrays of buffers, textures or samplers, so
 each array element becomes its own binding (array indices must be constant), and bindings are
-renumbered with a map back to KytyPS5's.
+renumbered with a map back to KytyPS5's. Arrays of images are split in the SPIR-V itself, one
+variable per element used, since naga can only sample through an array element, not load or
+store. KytyPS5 declares storage images without a format, which WGSL needs, so
+`translate_with` takes a list of `binding element format` entries that the page fills in from
+each image's T#, and sets read, write or read-write access from what the shader does with it.
 `src/gpu_web.mjs` ties the two together for WebGPU, caches the results and drops clip distances on
 devices without the `clip-distances` feature.
 
@@ -633,8 +637,8 @@ reads against the tiler's swizzle, a 256x256 Standard4KB chain of 9 levels and 3
 offsets captured from KytyPS5's tiler, a cube, a linear mip chain, a linear 3D texture, 16-bit
 normalized channels and 32-bit integers.
 
-Not done yet: storage images, 1D arrays, multisampled textures, resource arrays indexed at run
-time, and WebGPU's limit of 8 storage buffers per stage.
+Not done yet: image atomics (WebGPU has none), 1D storage images, 1D arrays, multisampled
+textures, resource arrays indexed at run time, and WebGPU's limit of 8 storage buffers per stage.
 
 ### Game draws
 
@@ -658,7 +662,10 @@ recompiles the shaders read from guest memory, renders into a WebGPU texture per
 target (8, 16 and 32-bit per channel, 10:10:10:2 and 11:11:10 layouts) and depth buffer, and
 caches pipelines by shader and state. When the game flips (`sceVideoOutSubmitFlip`) to a buffer
 the GPU rendered, that texture is shown directly; otherwise the buffer is read from guest memory
-as before. Programs that never flip show the last target drawn. `run.html?gpu-readback` shows frames through the 2D canvas instead, for browsers
+as before. Programs that never flip show the last target drawn, and a flip a program makes
+just before it exits is shown once the GPU work before it is done. sRGB colour targets are
+WebGPU textures of the linear format drawn through an sRGB view, so a flip shows their bytes as
+they are. `run.html?gpu-readback` shows frames through the 2D canvas instead, for browsers
 whose WebGPU canvas does not work (headless test runs).
 
 Textures are cached by T# and re-read (with one bulk read of guest memory, then detiled) only
@@ -692,6 +699,27 @@ compute dispatch test" program (`guest/make_compute_test.py`) stores 64 values w
 that label follows in its command buffer. `tests/compute_test.mjs` checks the deferral and that
 the wait passes while the label is held, and the browser test checks the program exits with 105. Batches complete
 in order, so a later batch with nothing to write back can't release an earlier batch's fence.
+
+Compute and pixel shaders that write textures (`image_store`, `image_store_mip`) bind WebGPU
+storage textures, typed from the T#. When the page starts it checks which formats this device
+can write, read, and read and write as storage (`texture-formats-tier1` and `-tier2`,
+`bgra8unorm-storage`) and can render to. A shader writes the texture directly where the device
+allows it; otherwise a write-only image goes through an `rgba32uint` or `rgba16float` stand-in
+that a small render pass copies into the real texture after the pass. sRGB images are written
+through their UNorm format, and integer shaders may write SInt images, both as KytyPS5's
+`StorageViewFormat` does. Images a shader writes live on the GPU like colour targets: later draws
+and dispatches that sample the same address get the written texture (whole mip chains, array
+layers and 3D slices; the T#'s `BASE_LEVEL` and `BASE_ARRAY` pick what is written, and
+`image_store_mip` gets one view per level from `BASE_LEVEL` to `LAST_LEVEL`, as in KytyPS5), a
+colour target is turned into a storage texture in place when a compute shader first writes it,
+and a flip to an image shows it directly. A shader that
+reads and writes the same image (`image_load` and `image_store`) gets two bindings, as in
+KytyPS5; WebGPU won't let one pass sample a texture and store to it, so such a pass reads a copy
+made just before it. The "GPU compute shaders writing textures test" (`guest/make_storage_test.py`,
+`tests/storage_test.mjs`) writes an RGBA8 gradient, a two-channel half-float image and a 32-bit
+integer image the shader also reads, then flips the gradient; the browser test checks all three
+and the screen, then runs it again with those formats marked unsupported so the stand-ins are
+used. Written textures are not copied back to guest memory yet.
 
 The "GPU scissor, stencil and two render targets test" (`guest/make_raster_test.py`,
 `tests/raster_test.mjs`) draws once with a scissor that writes stencil, then once through the

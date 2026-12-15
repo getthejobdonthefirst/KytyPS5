@@ -2,8 +2,9 @@
 // SwiftShader) and checks what reached the screen: draws 1-3 leave full red only if depth testing
 // and blending work, and draw 4 copies that target into a second one by sampling it as a texture,
 // which is the buffer the program flips to. Then the compute and raster test programs, a depth
-// buffer read as a texture, the sound test program, and a program that calls a function the
-// browser build doesn't have, with and without skipping it.
+// buffer read as a texture, compute shaders that write textures (storage images), the sound test
+// program, and a program that calls a function the browser build doesn't have, with and without
+// skipping it.
 //
 // Usage (after building _Build/web): node web/tests/browser_draw_test.mjs
 // Needs Playwright and Chromium; set PLAYWRIGHT_CHROMIUM to use another browser binary.
@@ -154,6 +155,63 @@ try {
 	assert.strictEqual(depthRead.values[3], 0.25, 'load');
 	assert.strictEqual(depthRead.copies, 1, 'one float copy');
 	console.log(`OK: a rendered depth buffer read as a texture (compare, filtered through ${depthRead.copyFormat}, load)`);
+
+	// Compute shaders writing textures (make_storage_test.py): A (rgba8unorm, then flipped), B
+	// (rg16float) and C (r32uint read through a sampled binding and written back), first bound as
+	// they are, then, as on a GPU without texture-formats-tier1, B and C through stand-ins.
+	const storageRun = async () => {
+		await page.waitForFunction(() => /Loaded storage_test[\s\S]*(exited|Error|crashed)/.test(document.getElementById('log').textContent), null, { timeout: 30000 });
+		await page.waitForTimeout(300);
+		return page.evaluate(async () => {
+			const g = window.kytyGpu, at = 0x800000000 + 0x2000;
+			const read = async (offset) => {
+				const t = g.targets.get(at + offset);
+				return t ? { format: t.format, data: [...(await g.readTarget(t)).data] } : null;
+			};
+			const c = document.getElementById('screen');
+			return { errors: [...g.drawErrors], stats: g.stats, log: document.getElementById('log').textContent,
+				a: await read(0x1000), b: await read(0x2000), c: await read(0xC00), tier1: g.formatCaps.get('rg16float').write,
+				screen: [c.width, c.height, ...c.getContext('2d').getImageData(15, 15, 1, 1).data] };
+		});
+	};
+	const half = (lo, hi) => {
+		const h = lo | (hi << 8), e = (h >> 10) & 0x1f, f = h & 0x3ff;
+		return (h & 0x8000 ? -1 : 1) * (e === 0 ? f * 2 ** -24 : 2 ** (e - 15) * (1 + f / 1024));
+	};
+	const checkStorage = (r, label) => {
+		assert.deepStrictEqual(r.errors, [], `${label}: no dispatch was skipped`);
+		assert.match(r.log, /Guest exited/, r.log);
+		assert.deepStrictEqual([r.a?.format, r.b?.format, r.c?.format], ['rgba8unorm', 'rg16float', 'r32uint'], label);
+		for (let y = 0; y < 16; y++) {
+			for (let x = 0; x < 16; x++) {
+				const i = y * 16 + x;
+				assert.deepStrictEqual(r.a.data.slice(i * 4, i * 4 + 4), [Math.round(x / 16 * 255), Math.round(y / 16 * 255), 0, 255], `${label}: A at ${x},${y}`);
+				const b = r.b.data.slice(i * 4, i * 4 + 4);
+				assert.deepStrictEqual([half(b[0], b[1]), half(b[2], b[3])], [x + 0.5, 2 * y], `${label}: B at ${x},${y}`);
+				if (y >= 4) continue; // C is 16x4
+				const cv = new DataView(new Uint8Array(r.c.data.slice(i * 4, i * 4 + 4)).buffer).getUint32(0, true);
+				assert.strictEqual(cv, 3 * (y * 64 + x) + 1000 + x, `${label}: C at ${x},${y}`);
+			}
+		}
+		assert.deepStrictEqual(r.screen, [16, 16, Math.round(15 / 16 * 255), Math.round(15 / 16 * 255), 0, 255], `${label}: the flipped image A is on screen`);
+	};
+	await page.selectOption('#program', 'storage_test.elf');
+	const direct = await storageRun();
+	checkStorage(direct, 'bound as they are');
+	assert.strictEqual(direct.stats.storageProxies ?? 0, direct.tier1 ? 0 : 1, 'a stand-in for B only without texture-formats-tier1');
+	await page.evaluate(() => {
+		const caps = window.kytyGpu.formatCaps;
+		Object.assign(caps.get('rg16float'), { write: false, read: false, readWrite: false });
+		Object.assign(caps.get('r32uint'), { write: false, read: false, readWrite: false });
+		document.getElementById('log').textContent = '';
+	});
+	await page.click('#restart');
+	const proxied = await storageRun();
+	checkStorage(proxied, 'through stand-ins');
+	assert.strictEqual(proxied.stats.storageProxies, 2, 'B and C through stand-ins');
+	console.log(`OK: compute shaders wrote three textures (${direct.stats.storageSnapshots} read through a copy; ` +
+		`rg16float ${direct.tier1 ? 'stored directly' : 'needs a stand-in'} on this GPU), bound directly and through stand-ins, ` +
+		'and the flipped one is on screen');
 
 	// Sound: the one-second tone the program outputs through sceAudioOut (188 outputs of 256
 	// frames) is scheduled on the page's AudioContext, and an analyser behind the volume control

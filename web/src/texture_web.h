@@ -34,5 +34,7 @@ void SetTextureGuestRead(GuestRead read);
 // words: the eight DWORDs of a T#. shader_dimension: how the shader declares the image, as
 // ShaderRecompiler::Decoder::ImageDimension (0 = unknown: from the T#'s type).
 bool ReadTexture(const uint32_t* words, TextureData& out, int shader_dimension = 0);
+// The WebGPU format ReadTexture gives the T#'s texels, or "" for formats it can't read.
+std::string TextureFormatName(const uint32_t* words);
 
 } // namespace KytyWeb

@@ -5,6 +5,8 @@
 //! plain exports over linear memory, so no bindings generator is needed:
 //!
 //!   ptr = alloc(len); write SPIR-V bytes at ptr; ok = translate_at(ptr, len, binding_base)
+//!   (or translate_with(ptr, len, binding_base, formats_ptr, formats_len) with storage image
+//!   formats as text "binding element format;...")
 //!   result_ptr(), result_len() -> UTF-8 WGSL (ok = 1) or error text (ok = 0)
 //!   dealloc(ptr, len)
 
@@ -31,6 +33,8 @@ fn legalize(spirv: &[u8]) -> Result<Vec<u8>, String> {
     }
     let words: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     let mut out: Vec<u32> = words[..5].to_vec();
+    // Scalar types by id (0 float, 1 unsigned, 2 signed), for storage image stand-in formats.
+    let mut scalars: std::collections::HashMap<u32, u8> = std::collections::HashMap::new();
     let mut i = 5;
     while i < words.len() {
         let count = (words[i] >> 16) as usize;
@@ -38,7 +42,28 @@ fn legalize(spirv: &[u8]) -> Result<Vec<u8>, String> {
         if count == 0 || i + count > words.len() {
             return Err("SPIR-V: truncated instruction".into());
         }
-        let inst = &words[i..i + count];
+        let mut inst = words[i..i + count].to_vec();
+        match op {
+            // OpTypeInt, OpTypeFloat
+            21 if count >= 4 => {
+                scalars.insert(inst[1], if inst[3] != 0 { 2 } else { 1 });
+            }
+            22 if count >= 3 => {
+                scalars.insert(inst[1], 0);
+            }
+            // OpTypeImage of a storage image without a format (Vulkan's
+            // StorageImageWriteWithoutFormat), which naga can't read: a stand-in format of the
+            // texel type (Rgba32f, Rgba32ui or Rgba32i) that type_storage_images() replaces.
+            25 if count >= 9 && inst[7] == 2 && inst[8] == 0 => {
+                inst[8] = match scalars.get(&inst[2]) {
+                    Some(1) => 30,
+                    Some(2) => 21,
+                    _ => 1,
+                };
+            }
+            _ => {}
+        }
+        let inst = inst.as_slice();
         let drop = match op {
             // OpExtension
             10 => {
@@ -57,7 +82,145 @@ fn legalize(spirv: &[u8]) -> Result<Vec<u8>, String> {
         }
         i += count;
     }
-    Ok(out.iter().flat_map(|w| w.to_le_bytes()).collect())
+    Ok(split_spirv_resource_arrays(out).iter().flat_map(|w| w.to_le_bytes()).collect())
+}
+
+/// Bindings of the variables split_spirv_resource_arrays makes: SYNTHETIC | binding << 16 | element.
+const SYNTHETIC: u32 = 0x8000_0000;
+
+/// naga reads image loads, stores and size queries only from image variables, not from elements
+/// of arrays of images (only its sampling path follows those), and KytyPS5 declares each kind of
+/// resource as one array. So each UniformConstant array of images, samplers or sampled images
+/// whose elements are all picked by constant indices becomes one variable per element used, bound
+/// at SYNTHETIC | binding << 16 | element (split_resource_arrays maps these back), and each
+/// OpAccessChain into it an OpCopyObject of that element's variable.
+fn split_spirv_resource_arrays(words: Vec<u32>) -> Vec<u32> {
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    let instructions = |words: &[u32]| -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        let mut i = 5;
+        while i < words.len() {
+            let count = (words[i] >> 16) as usize;
+            out.push((i, count));
+            i += count.max(1);
+        }
+        out
+    };
+    let list = instructions(&words);
+    let mut resources: HashSet<u32> = HashSet::new();
+    let mut arrays: HashMap<u32, u32> = HashMap::new(); // array type -> element type
+    let mut pointers: HashMap<u32, (u32, u32)> = HashMap::new(); // pointer type -> (storage class, pointee)
+    let mut variables: HashMap<u32, u32> = HashMap::new(); // global variable -> pointer type
+    let mut sets: HashMap<u32, u32> = HashMap::new();
+    let mut binds: HashMap<u32, u32> = HashMap::new();
+    let mut constants: HashMap<u32, u32> = HashMap::new();
+    let mut uses: HashMap<u32, Vec<(u32, u32)>> = HashMap::new(); // variable -> (result type, element)
+    let mut dynamic: HashSet<u32> = HashSet::new();
+    let mut in_function = false;
+    for &(at, count) in &list {
+        let inst = &words[at..at + count];
+        match inst[0] & 0xffff {
+            25 | 26 | 27 if count >= 2 => {
+                resources.insert(inst[1]);
+            }
+            28 | 29 if count >= 3 => {
+                arrays.insert(inst[1], inst[2]);
+            }
+            32 if count >= 4 => {
+                pointers.insert(inst[1], (inst[2], inst[3]));
+            }
+            59 if !in_function && count >= 4 => {
+                variables.insert(inst[2], inst[1]);
+            }
+            71 if count >= 4 && inst[2] == 34 => {
+                sets.insert(inst[1], inst[3]);
+            }
+            71 if count >= 4 && inst[2] == 33 => {
+                binds.insert(inst[1], inst[3]);
+            }
+            43 if count >= 4 => {
+                constants.insert(inst[2], inst[3]);
+            }
+            54 => in_function = true,
+            56 => in_function = false,
+            65 | 66 if count >= 4 && variables.contains_key(&inst[3]) => match constants.get(inst.get(4).unwrap_or(&0)) {
+                Some(&element) if count == 5 => uses.entry(inst[3]).or_default().push((inst[1], element)),
+                _ => {
+                    dynamic.insert(inst[3]);
+                }
+            },
+            _ => {}
+        }
+    }
+    let mut bound = words[3];
+    // (variable, element) -> (new variable, pointer type)
+    let mut split: BTreeMap<(u32, u32), (u32, u32)> = BTreeMap::new();
+    let mut by_variable: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut candidates: Vec<_> = uses.keys().copied().collect();
+    candidates.sort();
+    for var in candidates {
+        let Some(&(class, pointee)) = variables.get(&var).and_then(|p| pointers.get(p)) else { continue };
+        let resource_array = arrays.get(&pointee).map_or(false, |e| resources.contains(e));
+        if class != 0 || !resource_array || dynamic.contains(&var) || !sets.contains_key(&var) {
+            continue;
+        }
+        let Some(&binding) = binds.get(&var) else { continue };
+        if binding >= 0x8000 {
+            continue;
+        }
+        for &(pointer, element) in &uses[&var] {
+            if element >= 0x10000 || split.contains_key(&(var, element)) {
+                continue;
+            }
+            split.insert((var, element), (bound, pointer));
+            by_variable.entry(var).or_default().push(bound);
+            bound += 1;
+        }
+    }
+    if split.is_empty() {
+        return words;
+    }
+    let mut out: Vec<u32> = words[..5].to_vec();
+    out[3] = bound;
+    let (mut decorated, mut declared) = (false, false);
+    for &(at, count) in &list {
+        let inst = &words[at..at + count];
+        let op = inst[0] & 0xffff;
+        if op == 71 && !decorated {
+            decorated = true;
+            for (&(var, element), &(new, _)) in &split {
+                out.extend_from_slice(&[(4 << 16) | 71, new, 34, sets[&var]]);
+                out.extend_from_slice(&[(4 << 16) | 71, new, 33, SYNTHETIC | (binds[&var] << 16) | element]);
+            }
+        }
+        if op == 54 && !declared {
+            declared = true;
+            for &(new, pointer) in split.values() {
+                out.extend_from_slice(&[(4 << 16) | 59, pointer, new, 0]);
+            }
+        }
+        match op {
+            // OpEntryPoint: the new variables join the interface wherever their array is listed.
+            15 => {
+                let mut entry = inst.to_vec();
+                for (var, news) in &by_variable {
+                    if inst[3..].contains(var) {
+                        entry.extend_from_slice(news);
+                    }
+                }
+                entry[0] = ((entry.len() as u32) << 16) | 15;
+                out.extend_from_slice(&entry);
+            }
+            // naga follows OpCopyObject of a pointer to an image or sampler (OpLoad of it is then
+            // the variable itself); it can't follow an access chain without indices to one.
+            65 | 66 if count == 5 && split.contains_key(&(inst[3], *constants.get(&inst[4]).unwrap_or(&u32::MAX))) => {
+                let (new, _) = split[&(inst[3], constants[&inst[4]])];
+                out.extend_from_slice(&[(4 << 16) | 83, inst[1], inst[2], new]);
+            }
+            _ => out.extend_from_slice(inst),
+        }
+    }
+    out
 }
 
 /// WebGPU has no arrays of buffers, textures or samplers. KytyPS5 declares each resource kind as
@@ -65,7 +228,11 @@ fn legalize(spirv: &[u8]) -> Result<Vec<u8>, String> {
 /// renumbered densely per group. Indices into those arrays must be constant (or the array has one
 /// element). New bindings start at binding_base, so stages of one pipeline can use separate
 /// ranges of one group. Returns lines "group binding element new_binding" for the page's bind groups.
-fn split_resource_arrays(module: &mut naga::Module, binding_base: u32) -> Result<Vec<String>, String> {
+fn split_resource_arrays(
+    module: &mut naga::Module,
+    binding_base: u32,
+    formats: &std::collections::HashMap<(u32, u32), naga::StorageFormat>,
+) -> Result<Vec<String>, String> {
     use naga::{Expression, Handle, TypeInner};
     use std::collections::{BTreeMap, HashMap};
 
@@ -80,7 +247,12 @@ fn split_resource_arrays(module: &mut naga::Module, binding_base: u32) -> Result
     let mut map = Vec::new();
     // old global -> new globals per element (only for split arrays)
     let mut split: HashMap<Handle<naga::GlobalVariable>, Vec<Handle<naga::GlobalVariable>>> = HashMap::new();
+    // Each resulting global's original (binding, element).
+    let mut origins: HashMap<Handle<naga::GlobalVariable>, (u32, u32)> = HashMap::new();
     for (group, binding, handle) in bound {
+        // A variable split_spirv_resource_arrays made for one array element.
+        let (binding, first_element) =
+            if binding & SYNTHETIC != 0 { ((binding >> 16) & 0x7fff, binding & 0xffff) } else { (binding, 0) };
         let var = module.global_variables[handle].clone();
         let array = match module.types[var.ty].inner {
             TypeInner::Array { base, size: naga::ArraySize::Constant(n), .. } => Some((base, n.get())),
@@ -99,18 +271,22 @@ fn split_resource_arrays(module: &mut naga::Module, binding_base: u32) -> Result
                     new_var.binding = Some(naga::ResourceBinding { group, binding: *slot });
                     map.push(format!("{group} {binding} {element} {}", *slot));
                     *slot += 1;
-                    elements.push(module.global_variables.append(new_var, Default::default()));
+                    let new_handle = module.global_variables.append(new_var, Default::default());
+                    origins.insert(new_handle, (binding, element));
+                    elements.push(new_handle);
                 }
                 split.insert(handle, elements);
             }
             _ => {
-                map.push(format!("{group} {binding} 0 {}", *slot));
+                map.push(format!("{group} {binding} {first_element} {}", *slot));
                 module.global_variables[handle].binding = Some(naga::ResourceBinding { group, binding: *slot });
+                origins.insert(handle, (binding, first_element));
                 *slot += 1;
             }
         }
     }
     if split.is_empty() {
+        type_storage_images(module, &origins, formats)?;
         return Ok(map);
     }
     let constant_index = |exprs: &naga::Arena<Expression>, globals: &naga::Arena<Expression>,
@@ -158,6 +334,7 @@ fn split_resource_arrays(module: &mut naga::Module, binding_base: u32) -> Result
     for entry in module.entry_points.iter_mut() {
         rewrite(&mut entry.function)?;
     }
+    type_storage_images(module, &origins, formats)?;
     // Drops the arrays (whose types WGSL can't express) and elements nothing uses.
     naga::compact::compact(module, naga::compact::KeepUnused::No);
     let live: std::collections::HashSet<(u32, u32)> = module
@@ -170,6 +347,159 @@ fn split_resource_arrays(module: &mut naga::Module, binding_base: u32) -> Result
         live.contains(&(f[0], f[3]))
     });
     Ok(map)
+}
+
+/// WGSL storage textures name a texel format and an access; KytyPS5 declares storage images
+/// without a format (see legalize). Each one takes the format the page binds at its original
+/// (binding, element), as KytyPS5's StorageViewFormat picks it from the T#, and the access its
+/// uses need: read for loads, write for stores, read_write for both. One the page gave no format
+/// for (no T#) is r32float or r32uint, which WebGPU binds with any access. WebGPU has no image
+/// atomics.
+fn type_storage_images(
+    module: &mut naga::Module,
+    origins: &std::collections::HashMap<naga::Handle<naga::GlobalVariable>, (u32, u32)>,
+    formats: &std::collections::HashMap<(u32, u32), naga::StorageFormat>,
+) -> Result<(), String> {
+    use naga::{Expression, ImageClass, StorageAccess, StorageFormat, TypeInner};
+    use std::collections::HashMap;
+    let mut used: HashMap<naga::Handle<naga::GlobalVariable>, StorageAccess> = HashMap::new();
+    fn walk(
+        block: &naga::Block,
+        exprs: &naga::Arena<Expression>,
+        used: &mut HashMap<naga::Handle<naga::GlobalVariable>, StorageAccess>,
+    ) {
+        use naga::Statement;
+        for stmt in block.iter() {
+            let (image, access) = match *stmt {
+                Statement::ImageStore { image, .. } => (image, StorageAccess::STORE),
+                Statement::ImageAtomic { image, .. } => (image, StorageAccess::ATOMIC),
+                Statement::Block(ref child) => {
+                    walk(child, exprs, used);
+                    continue;
+                }
+                Statement::If { ref accept, ref reject, .. } => {
+                    walk(accept, exprs, used);
+                    walk(reject, exprs, used);
+                    continue;
+                }
+                Statement::Switch { ref cases, .. } => {
+                    for case in cases {
+                        walk(&case.body, exprs, used);
+                    }
+                    continue;
+                }
+                Statement::Loop { ref body, ref continuing, .. } => {
+                    walk(body, exprs, used);
+                    walk(continuing, exprs, used);
+                    continue;
+                }
+                _ => continue,
+            };
+            if let Expression::GlobalVariable(g) = exprs[image] {
+                *used.entry(g).or_insert(StorageAccess::empty()) |= access;
+            }
+        }
+    }
+    let functions = module.functions.iter().map(|(_, f)| f).chain(module.entry_points.iter().map(|e| &e.function));
+    for fun in functions {
+        for (_, expr) in fun.expressions.iter() {
+            if let Expression::ImageLoad { image, .. } = *expr {
+                if let Expression::GlobalVariable(g) = fun.expressions[image] {
+                    *used.entry(g).or_insert(StorageAccess::empty()) |= StorageAccess::LOAD;
+                }
+            }
+        }
+        walk(&fun.body, &fun.expressions, &mut used);
+    }
+    let mut handles: Vec<_> = origins.iter().map(|(h, o)| (*h, *o)).collect();
+    handles.sort_by_key(|(h, _)| h.index());
+    for (handle, origin) in handles {
+        let var = &module.global_variables[handle];
+        let TypeInner::Image { dim, arrayed, class: ImageClass::Storage { format: stand_in, .. } } = module.types[var.ty].inner
+        else {
+            continue;
+        };
+        let access = used.get(&handle).copied().unwrap_or(StorageAccess::empty());
+        if access.contains(StorageAccess::ATOMIC) {
+            return Err(format!("{}: image atomics are not supported in WebGPU", var.name.clone().unwrap_or_default()));
+        }
+        let access = if access.is_empty() { StorageAccess::STORE } else { access };
+        let format = formats.get(&origin).copied().unwrap_or(match stand_in {
+            StorageFormat::Rgba32Uint => StorageFormat::R32Uint,
+            StorageFormat::Rgba32Sint => StorageFormat::R32Sint,
+            _ => StorageFormat::R32Float,
+        });
+        let ty = module.types.insert(
+            naga::Type { name: None, inner: TypeInner::Image { dim, arrayed, class: ImageClass::Storage { format, access } } },
+            Default::default(),
+        );
+        module.global_variables[handle].ty = ty;
+    }
+    Ok(())
+}
+
+/// WebGPU texture format names -> naga storage formats.
+fn storage_format(name: &str) -> Option<naga::StorageFormat> {
+    use naga::StorageFormat as F;
+    Some(match name {
+        "r8unorm" => F::R8Unorm,
+        "r8snorm" => F::R8Snorm,
+        "r8uint" => F::R8Uint,
+        "r8sint" => F::R8Sint,
+        "r16uint" => F::R16Uint,
+        "r16sint" => F::R16Sint,
+        "r16float" => F::R16Float,
+        "r16unorm" => F::R16Unorm,
+        "r16snorm" => F::R16Snorm,
+        "rg8unorm" => F::Rg8Unorm,
+        "rg8snorm" => F::Rg8Snorm,
+        "rg8uint" => F::Rg8Uint,
+        "rg8sint" => F::Rg8Sint,
+        "r32uint" => F::R32Uint,
+        "r32sint" => F::R32Sint,
+        "r32float" => F::R32Float,
+        "rg16uint" => F::Rg16Uint,
+        "rg16sint" => F::Rg16Sint,
+        "rg16float" => F::Rg16Float,
+        "rg16unorm" => F::Rg16Unorm,
+        "rg16snorm" => F::Rg16Snorm,
+        "rgba8unorm" => F::Rgba8Unorm,
+        "rgba8snorm" => F::Rgba8Snorm,
+        "rgba8uint" => F::Rgba8Uint,
+        "rgba8sint" => F::Rgba8Sint,
+        "bgra8unorm" => F::Bgra8Unorm,
+        "rgb10a2uint" => F::Rgb10a2Uint,
+        "rgb10a2unorm" => F::Rgb10a2Unorm,
+        "rg11b10ufloat" => F::Rg11b10Ufloat,
+        "rg32uint" => F::Rg32Uint,
+        "rg32sint" => F::Rg32Sint,
+        "rg32float" => F::Rg32Float,
+        "rgba16uint" => F::Rgba16Uint,
+        "rgba16sint" => F::Rgba16Sint,
+        "rgba16float" => F::Rgba16Float,
+        "rgba16unorm" => F::Rgba16Unorm,
+        "rgba16snorm" => F::Rgba16Snorm,
+        "rgba32uint" => F::Rgba32Uint,
+        "rgba32sint" => F::Rgba32Sint,
+        "rgba32float" => F::Rgba32Float,
+        _ => return None,
+    })
+}
+
+/// "binding element format;..." -> formats by (binding, element).
+fn parse_formats(text: &str) -> Result<std::collections::HashMap<(u32, u32), naga::StorageFormat>, String> {
+    let mut out = std::collections::HashMap::new();
+    for entry in text.split(';').filter(|e| !e.trim().is_empty()) {
+        let f: Vec<&str> = entry.split_whitespace().collect();
+        let (Some(b), Some(e), Some(name)) = (f.first(), f.get(1), f.get(2)) else {
+            return Err(format!("bad storage format entry '{entry}'"));
+        };
+        let binding = b.parse().map_err(|_| format!("bad storage format entry '{entry}'"))?;
+        let element = e.parse().map_err(|_| format!("bad storage format entry '{entry}'"))?;
+        let format = storage_format(name).ok_or_else(|| format!("{name} is not a storage texture format"))?;
+        out.insert((binding, element), format);
+    }
+    Ok(out)
 }
 
 /// Emit statements may not cover expressions that need no emitting (such as GlobalVariable),
@@ -221,7 +551,8 @@ fn filter_emits(block: &mut naga::Block, expressions: &naga::Arena<naga::Express
     }
 }
 
-fn run(spirv: &[u8], binding_base: u32) -> Result<String, String> {
+fn run(spirv: &[u8], binding_base: u32, formats: &str) -> Result<String, String> {
+    let formats = parse_formats(formats)?;
     let spirv = legalize(spirv)?;
     let spirv = spirv.as_slice();
     let options = naga::front::spv::Options {
@@ -230,7 +561,7 @@ fn run(spirv: &[u8], binding_base: u32) -> Result<String, String> {
         block_ctx_dump_prefix: None,
     };
     let mut module = naga::front::spv::parse_u8_slice(spirv, &options).map_err(|e| format!("SPIR-V: {e:?}"))?;
-    let bindings = split_resource_arrays(&mut module, binding_base)?;
+    let bindings = split_resource_arrays(&mut module, binding_base, &formats)?;
     let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
         .validate(&module)
         .map_err(|e| format!("validation: {e:?}"))?;
@@ -247,8 +578,20 @@ pub extern "C" fn translate(ptr: *const u8, len: usize) -> u32 {
 
 #[no_mangle]
 pub extern "C" fn translate_at(ptr: *const u8, len: usize, binding_base: u32) -> u32 {
+    translate_with(ptr, len, binding_base, std::ptr::null(), 0)
+}
+
+/// As translate_at, with the storage images' formats as UTF-8 text at formats_ptr:
+/// "binding element format;..." (original SPIR-V bindings, WebGPU format names).
+#[no_mangle]
+pub extern "C" fn translate_with(ptr: *const u8, len: usize, binding_base: u32, formats_ptr: *const u8, formats_len: usize) -> u32 {
     let spirv = unsafe { std::slice::from_raw_parts(ptr, len) };
-    let (ok, text) = match run(spirv, binding_base) {
+    let formats = if formats_len == 0 {
+        String::new()
+    } else {
+        String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(formats_ptr, formats_len) }).into_owned()
+    };
+    let (ok, text) = match run(spirv, binding_base, &formats) {
         Ok(w) => (1, w),
         Err(e) => (0, e),
     };
