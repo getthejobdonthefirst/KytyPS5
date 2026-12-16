@@ -74,23 +74,32 @@ inline uint64_t Mask(uint8_t width) {
 	return width == 64 ? ~0ull : ((1ull << width) - 1);
 }
 
-// Whether the instruction reads the flags, or writes only some of them (so the others pass through).
+// Whether the instruction reads the flags.
 inline bool ReadsFlags(const X64::Insn& in) {
 	switch (in.kind) {
 		case X64::Kind::Jcc:
 		case X64::Kind::Cmov:
-		case X64::Kind::Setcc:
+		case X64::Kind::Setcc: return true;
+		case X64::Kind::Alu: return in.alu == X64::Alu::Adc || in.alu == X64::Alu::Sbb;
+		case X64::Kind::Interp: return true; // may read any flag
+		default: return false;
+	}
+}
+
+// Whether the instruction may leave some flags as they were (without reading them): a later
+// instruction that reads those sees the ones from before it, so they are live before it when
+// they are live after it.
+inline bool KeepsFlags(const X64::Insn& in) {
+	switch (in.kind) {
 		case X64::Kind::Inc: // keep CF
 		case X64::Kind::Dec:
 		case X64::Kind::BitScan:
 		case X64::Kind::BitTest: return true;
-		case X64::Kind::Alu: return in.alu == X64::Alu::Adc || in.alu == X64::Alu::Sbb;
 		case X64::Kind::Shift: // a count of 0 changes no flags; rotates change only CF and OF
 			return in.src.type == X64::Operand::Type::Reg || in.shift == X64::ShiftOp::Rol ||
 			       in.shift == X64::ShiftOp::Ror;
 		case X64::Kind::MulDiv: return in.mulop == X64::MulOp::Mul || in.mulop == X64::MulOp::Imul;
 		case X64::Kind::Imul: return true;                // sets only CF and OF
-		case X64::Kind::Interp: return true;              // may read any flag
 		case X64::Kind::Bmi: return in.bmi == X64::kBzhi; // leaves AF and PF
 		default: return false;
 	}
@@ -112,6 +121,64 @@ inline bool WritesFlags(const X64::Insn& in) {
 		case X64::Kind::Sse: return in.sse == X64::SseOp::Comis || in.sse == X64::SseOp::Ptest;
 		case X64::Kind::Bmi: return in.bmi <= X64::kBlsi; // andn, bextr, bzhi, blsr, blsmsk, blsi
 		default: return false;
+	}
+}
+
+// Whether flags are live before `in` (some later instruction may read them), given whether they
+// are live after it.
+inline bool FlagsLiveBefore(const X64::Insn& in, bool live_after) {
+	if (ReadsFlags(in)) {
+		return true;
+	}
+	if (WritesFlags(in) && !KeepsFlags(in)) {
+		return false;
+	}
+	return live_after;
+}
+
+// How an instruction whose flags only the next instruction reads hands its condition over
+// without computing flags (see Emitter::Fuse): from its operands in kA and kB and its result in kR.
+enum class Fused : uint8_t {
+	None,
+	Sub,   // cmp, sub, dec: r = a - b
+	Add,   // add, inc: r = a + b
+	Logic, // test, and, or, xor: CF = OF = 0
+};
+
+// The way `writer` can hand its condition to `reader`, the next instruction, or Fused::None.
+// The reader must work its condition out before anything that may leave the region, since the
+// interpreter would then run it on flags that weren't computed.
+inline Fused FusedKind(const X64::Insn& writer, const X64::Insn& reader) {
+	switch (reader.kind) {
+		case X64::Kind::Jcc: break;
+		case X64::Kind::Setcc: // a byte register
+		case X64::Kind::Cmov:  // from a register
+			if ((reader.kind == X64::Kind::Setcc ? reader.dst : reader.src).type != X64::Operand::Type::Reg) {
+				return Fused::None;
+			}
+			break;
+		default: return Fused::None;
+	}
+	const uint8_t cond = reader.cond >> 1;
+	switch (writer.kind) {
+		case X64::Kind::Alu:
+			switch (writer.alu) {
+				case X64::Alu::Cmp:
+				case X64::Alu::Sub: return Fused::Sub;
+				case X64::Alu::Add: return Fused::Add;
+				case X64::Alu::And:
+				case X64::Alu::Or:
+				case X64::Alu::Xor:
+				case X64::Alu::Test: return Fused::Logic;
+				default: return Fused::None;
+			}
+		case X64::Kind::Inc: // CF is the one from before: not for b, be, a, ae
+		case X64::Kind::Dec:
+			if (cond == 1 || cond == 3) {
+				return Fused::None;
+			}
+			return writer.kind == X64::Kind::Inc ? Fused::Add : Fused::Sub;
+		default: return Fused::None;
 	}
 }
 
@@ -446,8 +513,21 @@ public:
 		}
 	}
 
+	// The flag-setting instruction just emitted left its operands and result in kA, kB and kR
+	// (`width` bits, zero-extended) instead of computing flags: the next Condition() works its
+	// condition out from them.
+	void Fuse(Fused kind, uint8_t width) {
+		m_fused       = kind;
+		m_fused_width = width;
+	}
+
 	// Pushes the i32 value of condition code `cond` evaluated on the current flags.
 	void Condition(uint8_t cond) {
+		if (m_fused != Fused::None) {
+			FusedCondition(cond);
+			m_fused = Fused::None;
+			return;
+		}
 		auto bit = [this](uint32_t n) {
 			LoadFlags();
 			m_c.I32(static_cast<int32_t>(n)), m_c.Op(Wasm::Op::I32ShrU);
@@ -471,6 +551,79 @@ public:
 		}
 		if ((cond & 1) != 0) {
 			m_c.Op(Wasm::Op::I32Eqz);
+		}
+	}
+
+	// Condition `cond` from a fused instruction's kA, kB and kR (see Fuse).
+	void FusedCondition(uint8_t cond) {
+		namespace O     = Wasm::Op;
+		const uint8_t w = m_fused_width;
+		auto sext       = [&](uint32_t local) { // the local, sign-extended from w bits
+            m_c.Get(local);
+            switch (w) {
+                case 8: m_c.Op(O::I64Extend8S); break;
+                case 16: m_c.Op(O::I64Extend16S); break;
+                case 32: m_c.Op(O::I64Extend32S); break;
+                default: break;
+            }
+		};
+		auto overflow = [&]() { // OF: sub (a ^ b) & (a ^ r), add (a ^ r) & (b ^ r), at the sign bit
+			if (m_fused == Fused::Logic) {
+				m_c.I32(0);
+				return;
+			}
+			m_c.Get(kA), m_c.Get(m_fused == Fused::Sub ? kB : kR), m_c.Op(O::I64Xor);
+			m_c.Get(m_fused == Fused::Sub ? kA : kB), m_c.Get(kR), m_c.Op(O::I64Xor), m_c.Op(O::I64And);
+			m_c.I64(w - 1u), m_c.Op(O::I64ShrU), m_c.Op(O::I32WrapI64), m_c.I32(1), m_c.Op(O::I32And);
+		};
+		auto carry = [&]() { // CF: sub a < b, add r < a (unsigned)
+			if (m_fused == Fused::Logic) {
+				m_c.I32(0);
+			} else if (m_fused == Fused::Sub) {
+				m_c.Get(kA), m_c.Get(kB), m_c.Op(O::I64LtU);
+			} else {
+				m_c.Get(kR), m_c.Get(kA), m_c.Op(O::I64LtU);
+			}
+		};
+		auto zero = [&]() { m_c.Get(kR), m_c.Op(O::I64Eqz); };
+		auto sign = [&]() { Bit64(kR, w - 1u); };
+		switch (cond >> 1) {
+			case 0: overflow(); break; // O
+			case 1: carry(); break;    // B
+			case 2: zero(); break;     // Z
+			case 3:                    // BE
+				if (m_fused == Fused::Sub) {
+					m_c.Get(kA), m_c.Get(kB), m_c.Op(O::I64LeU);
+				} else {
+					carry(), zero(), m_c.Op(O::I32Or);
+				}
+				break;
+			case 4: sign(); break; // S
+			case 5:                // P: even number of bits set in the low byte
+				m_c.Get(kR), m_c.Op(O::I32WrapI64), m_c.I32(255), m_c.Op(O::I32And), m_c.Op(O::I32Popcnt);
+				m_c.I32(1), m_c.Op(O::I32And), m_c.Op(O::I32Eqz);
+				break;
+			case 6: // L: SF != OF
+				if (m_fused == Fused::Sub) {
+					sext(kA), sext(kB), m_c.Op(O::I64LtS);
+				} else if (m_fused == Fused::Logic) {
+					sign();
+				} else {
+					sign(), overflow(), m_c.Op(O::I32Xor);
+				}
+				break;
+			case 7: // LE: ZF or SF != OF
+				if (m_fused == Fused::Sub) {
+					sext(kA), sext(kB), m_c.Op(O::I64LeS);
+				} else if (m_fused == Fused::Logic) {
+					sext(kR), m_c.I64(0), m_c.Op(O::I64LeS);
+				} else {
+					zero(), sign(), overflow(), m_c.Op(O::I32Xor), m_c.Op(O::I32Or);
+				}
+				break;
+		}
+		if ((cond & 1) != 0) {
+			m_c.Op(O::I32Eqz);
 		}
 	}
 
@@ -596,6 +749,8 @@ private:
 	bool          m_spilled = false;
 	uint32_t      m_spill_written = 0, m_spill_used = 0;
 	bool          m_spill_flags = false;
+	Fused         m_fused       = Fused::None;
+	uint8_t       m_fused_width = 64;
 };
 
 } // namespace Jit

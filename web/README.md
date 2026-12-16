@@ -140,8 +140,16 @@ into straight-line blocks that end at control flow, analyze liveness, and emit r
 - **Memory** goes through a 4096-entry TLB (guest page to host page) checked inline. A miss calls
   back into Blink's page tables. An access that would fault or crosses a page leaves the region at
   that instruction, and the interpreter runs it, so faults stay precise.
-- **Flags** are only computed when a later instruction in the block can observe them (backwards
-  liveness), in Blink's format, including lazy parity.
+- **Flags** are only computed when a later instruction can read them, in Blink's format,
+  including lazy parity. Liveness runs backwards over the whole region: flags are live at the end
+  of a block only if a block it may go to next reads them before writing them, and wherever the
+  region may be left (a return, an indirect branch, code elsewhere) they count as live. `inc`,
+  `dec`, rotates and the other instructions that keep some flags pass liveness through instead of
+  making the flags before them live. When the only reader is the next instruction, a `jcc`, a
+  `setcc` to a register or a `cmov` from a register right after `cmp`, `sub`, `add`, `and`, `or`,
+  `xor`, `test`, `inc` or `dec`, no flags are computed at all: the reader compares the operands
+  directly (`jl` after `cmp` is a signed less-than). Together these made the benchmark below 1.2
+  times faster: the hash map and strings 1.5 times, sorting and LZ compression 1.4 times.
 - **Integer coverage.** The general-purpose instructions at 8, 16, 32 and 64 bits (a few forms
   that use `ah`, `bh`, `ch` or `dh` excepted): moves and sign or zero extensions, `lea`, every ALU
   operation including `adc`/`sbb`, `inc`/`dec`/`neg`/`not`, shifts and `rol`/`ror` by an
@@ -176,7 +184,9 @@ into straight-line blocks that end at control flow, analyze liveness, and emit r
   gives the share of instructions that ran translated, the time spent translating, and the
   instructions the interpreter ran most often, so a game's log shows what to translate next.
 - **Each region is its own WebAssembly module** that imports the main module's memory and a
-  translation helper, and is added to the function table.
+  translation helper, and is added to the function table, which the translator grows 256 slots
+  at a time (Emscripten's `addFunction` grows it one slot per call and first reads every slot,
+  which cost about as much as compiling the benchmark's regions).
 - **Not handled yet:** self-modifying code. Writes to code that has already been translated are
   not detected.
 
@@ -184,7 +194,9 @@ into straight-line blocks that end at control flow, analyze liveness, and emit r
 compares every general register, `rip`, all flags and all 16 ymm registers (both halves) after each
 translated region. For this test the translator computes every flag result, even ones a later
 instruction overwrites, so the state also matches where a region stops early for the interpreter.
-`MAX_BLOCK=1` translates one instruction per block to pinpoint a wrong translation. It checks about
+`MAX_BLOCK=1` translates one instruction per block to pinpoint a wrong translation, and
+`LIVE_FLAGS=1` lets the translator skip dead flags as it normally does and compares everything
+but the flags, so a flag skipped wrongly shows up as a branch going the other way. It checks about
 2.5 million instructions of the integer demo, 85 million of the SSE demo, 15 million of the
 instruction tests, 5 million of the AVX test and 23 million of the benchmark below, with no
 differences. A guest that reads `rdtsc` can't be compared this way, because Blink reads the host's
@@ -216,33 +228,36 @@ node web/tests/jit_bench.mjs --runs=3
 ```
 
 On the shared build machine, where single runs vary by up to two times, the best of at least
-eight runs (the translator's times include translating the code, about 30 ms of the total):
+eight runs (the translator's times include translating the code):
 
 | Kernel | Translator (ms) | Interpreter (ms) | Speed-up |
 | --- | --- | --- | --- |
-| lz_compress | 4.3 | 53.2 | 12.4x |
-| lz_decompress | 11.0 | 146.0 | 13.3x |
-| xxhash32 | 0.1 | 2.3 | 20.2x |
-| crc32 | 2.5 | 11.0 | 4.5x |
-| particles | 2.1 | 12.5 | 6.1x |
-| transform | 3.1 | 49.6 | 16.2x |
-| sort | 5.6 | 54.3 | 9.8x |
-| strings | 3.4 | 68.6 | 20.3x |
-| hashmap | 2.4 | 31.5 | 13.2x |
-| atomics | 0.5 | 17.9 | 34.1x |
-| bits | 0.4 | 22.9 | 60.1x |
-| vm | 3.1 | 49.0 | 15.6x |
-| virtual | 2.7 | 49.4 | 18.2x |
-| copy | 1.5 | 21.4 | 14.2x |
-| mix | 0.2 | 7.3 | 46.2x |
-| All 23.9 million instructions | 53 | 648 | 12.2x |
+| lz_compress | 3.1 | 53.2 | 17.2x |
+| lz_decompress | 8.7 | 142.4 | 16.4x |
+| xxhash32 | 0.1 | 2.1 | 19.1x |
+| crc32 | 2.2 | 10.6 | 4.9x |
+| particles | 1.8 | 11.9 | 6.5x |
+| transform | 2.9 | 46.6 | 16.1x |
+| sort | 3.7 | 53.6 | 14.6x |
+| strings | 2.1 | 66.6 | 31.4x |
+| hashmap | 1.5 | 30.0 | 20.3x |
+| atomics | 0.4 | 17.0 | 37.9x |
+| bits | 0.2 | 22.9 | 101.8x |
+| vm | 2.4 | 48.7 | 20.7x |
+| virtual | 2.6 | 49.4 | 19.3x |
+| copy | 1.4 | 21.1 | 15.6x |
+| mix | 0.2 | 7.0 | 45.5x |
+| All 23.9 million instructions | 40 | 626 | 15.6x |
 
 99.9% of the instructions ran translated; the interpreter ran `vmaskmovps` and one
-double-precision FMA in place, and code run fewer than 32 times. That is about 450 million
-instructions per second against 37 million for the interpreter. Step by step, the total went
+double-precision FMA in place, and code run fewer than 32 times. That is about 600 million
+instructions per second against 38 million for the interpreter. Step by step, the total went
 from 201 ms (regions and AVX translation) to 130 ms with registers in locals, to 88 ms once
-each piece of code was translated only once, and to 53 ms once small functions, switch tables
-and virtual calls stayed inside regions.
+each piece of code was translated only once, to 53 ms once small functions, switch tables
+and virtual calls stayed inside regions, and to 40 ms with flag liveness across regions and
+conditions worked out from the operands. Translating the 36 regions takes about 8 ms once the
+JavaScript engine has optimized the translator's own code, as in these best runs, and about 25 ms
+in the first run of a page, while that code is still running unoptimized.
 
 ## Instructions Blink lacked
 
@@ -258,7 +273,7 @@ two immediate bytes, `xrstor` accepts the compacted header `xsavec` writes, `lzc
 count of leading zeros (Blink returned the index of the highest set bit), and `inc` and `neg` set
 AF as the CPU does.
 
-Three tests cover the instruction set, each run with the translator and with the interpreter:
+Four tests cover the instruction set, each run with the translator and with the interpreter:
 
 - `guest/cpu_ext_test.c` runs the added instructions on fixed and random inputs and compares with
   the same program run natively (`tests/cpu_ext_expected.txt`). The AMD-only ones are checked
@@ -269,11 +284,17 @@ Three tests cover the instruction set, each run with the translator and with the
   are `vrcpps`/`vrsqrtps`, whose approximations are the CPU maker's own, and NaN inputs to FMA,
   where Blink returns a different NaN than the CPU.
 - `guest/isa_sweep.c` runs 268 Zen 2 instructions once each and checks none of them faults.
+- `guest/make_flags_test.py` generates `flags_test.c`, which reads all 16 condition codes with
+  `jcc`, `setcc` and `cmov` right after `cmp`, `sub`, `add`, `and`, `or`, `xor`, `test`, `inc` and
+  `dec` at 8, 16, 32 and 64 bits, on edge-case operands, and checks them against flags worked out
+  in C (762,048 checks; the same program built natively finds none wrong on a real CPU). It covers
+  the conditions the translator works out from the operands instead of the flags.
 
 ```bash
 node web/tests/cpu_ext_test.mjs
 node web/tests/avx_test.mjs
 node web/tests/isa_sweep_test.mjs
+node web/tests/flags_test.mjs
 ```
 
 ## Performance
@@ -981,6 +1002,6 @@ it on the host CPU. Running that in a browser needs:
    library function needs a version that copies its arguments in and out of guest memory, the
    way `src/hle_kernel.cpp` does. Games' threads all share one core here.
 
-Possible next steps for the CPU, in rough order of effort: keep hot registers in WebAssembly
-locals within a region, carry flag liveness across blocks, translate whatever a game's "Copy log"
-shows the interpreter running most, and run guest threads in Web Workers for real parallelism.
+Possible next steps for the CPU, in rough order of effort: translate whatever a game's "Copy log"
+shows the interpreter running most, chain regions to each other without going back to the run
+loop, and run guest threads in Web Workers for real parallelism.

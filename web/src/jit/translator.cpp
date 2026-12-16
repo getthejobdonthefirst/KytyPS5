@@ -68,12 +68,25 @@ constexpr uint32_t kRegionBudget = 20000;
 
 int Install(const std::vector<uint8_t>& bytes);
 
+// Compiles a region's module and puts its function in the table, returning its index. The table
+// grows 256 slots at a time, which the translator hands out itself: Emscripten's addFunction
+// grows it by one slot per call and, the first time, reads every slot to build a map of them,
+// which together cost about as much as compiling the regions of the benchmark.
 EM_JS(int, kyty_jit_install_js, (const uint8_t* ptr, uint32_t len, uint32_t translate_fn, uint32_t interp_fn), {
-	const bytes  = HEAPU8.slice(ptr, ptr + len);
-	const module = new WebAssembly.Module(bytes);
-	const inst   = new WebAssembly.Instance(
-        module, {env : {memory : wasmMemory, translate : wasmTable.get(translate_fn), interp : wasmTable.get(interp_fn)}});
-	return addFunction(inst.exports.f, 'iii');
+	const jit = (Module['kytyJit'] ||= {
+		imports : {env : {memory : wasmMemory, translate : wasmTable.get(translate_fn), interp : wasmTable.get(interp_fn)}},
+		next : 0,
+		end : 0
+	});
+	const module = new WebAssembly.Module(HEAPU8.slice(ptr, ptr + len));
+	const inst   = new WebAssembly.Instance(module, jit.imports);
+	if (jit.next == jit.end) {
+		jit.next = wasmTable.grow(256);
+		jit.end  = jit.next + 256;
+	}
+	const index = jit.next++;
+	wasmTable.set(index, inst.exports.f);
+	return index;
 });
 
 uint64_t g_code_bytes = 0; // WebAssembly generated so far
@@ -895,10 +908,14 @@ struct Block {
 
 bool ReadInsn(uint64_t ip, X64::Insn* out) {
 	uint8_t buf[16] = {};
-	// Read as many of the next 15 bytes as are mapped.
-	uint32_t n = 0;
-	while (n < 15 && kyty_cpu_read(ip + n, buf + n, 1) == 0) {
-		n++;
+	// Read as many of the next 15 bytes as are mapped: those on this page, then the next page's.
+	uint32_t       n     = 0;
+	const uint32_t first = std::min<uint32_t>(15, 4096 - static_cast<uint32_t>(ip & 4095));
+	if (kyty_cpu_read(ip, buf, first) == 0) {
+		n = first;
+		if (n < 15 && kyty_cpu_read(ip + n, buf + n, 15 - n) == 0) {
+			n = 15;
+		}
 	}
 	if (n == 0) {
 		return false;
@@ -1165,6 +1182,46 @@ int Compile(uint64_t start_ip, int32_t replace, int32_t* entry) {
 		}
 	}
 
+	// Flag liveness across the region's blocks: flags are live at the end of a block if a block it
+	// may go to next reads them before writing them. Wherever it may leave the region (a return,
+	// an indirect branch, code elsewhere), they are taken to be live.
+	std::vector<bool> live_out(blocks.size(), true);
+	if (!g_precise_flags) {
+		std::vector<bool> live_in(blocks.size(), false);
+		auto              live_at = [&](uint64_t a) {
+            const auto it = by_start.find(a);
+            return it == by_start.end() || live_in[it->second];
+		};
+		auto out_of = [&](const Block& b) {
+			const X64::Insn& last = b.insns.back();
+			switch (EndsBlock(last) ? last.kind : X64::Kind::Nop) {
+				case X64::Kind::Jcc: return live_at(last.target) || live_at(b.next);
+				case X64::Kind::Jmp:
+				case X64::Kind::Call: return live_at(last.target);
+				case X64::Kind::Ret:
+				case X64::Kind::JmpInd:
+				case X64::Kind::CallInd: return true;
+				default: return live_at(b.next);
+			}
+		};
+		for (bool changed = true; changed;) {
+			changed = false;
+			for (uint32_t k = static_cast<uint32_t>(order.size()); k-- > 0;) {
+				const uint32_t i    = order[k];
+				const Block&   b    = blocks[i];
+				bool           live = out_of(b);
+				live_out[i]         = live;
+				for (uint32_t j = static_cast<uint32_t>(b.insns.size()); j-- > 0;) {
+					live = FlagsLiveBefore(b.insns[j], live);
+				}
+				if (live && !live_in[i]) {
+					live_in[i] = true;
+					changed    = true;
+				}
+			}
+		}
+	}
+
 	const auto count = static_cast<uint32_t>(order.size());
 	// Emits the region. With the register cache, a region that calls the interpreter in place is
 	// emitted twice: the first pass finds the registers the region uses, so the second only
@@ -1213,22 +1270,26 @@ int Compile(uint64_t start_ip, int32_t replace, int32_t* entry) {
 			c.Get(kN), c.I32(static_cast<int32_t>(n * 2)), c.Op(Wasm::Op::I32Add), c.Set(kN);
 		};
 
-		// Flag liveness, backwards. Flags are live at the end of the block.
+		// Flag liveness, backwards from the end of the block.
 		std::vector<bool> flags_needed(n, false);
-		bool              live = true;
+		bool              live = live_out[order[k]];
 		for (uint32_t i = n; i-- > 0;) {
 			flags_needed[i] = live || g_precise_flags;
-			if (WritesFlags(b.insns[i])) {
-				live = ReadsFlags(b.insns[i]);
-			} else if (ReadsFlags(b.insns[i])) {
-				live = true;
-			}
+			live            = FlagsLiveBefore(b.insns[i], live);
 		}
 
 		const X64::Insn& last     = b.insns.back();
 		const bool       transfer = EndsBlock(last);
 		for (uint32_t i = 0; i < (transfer ? n - 1 : n); i++) {
-			EmitBody(e, b.insns[i], b.addrs[i], i, flags_needed[i]);
+			// Flags only the next instruction reads (a cmp before a jcc, say): it works its
+			// condition out from this one's operands instead.
+			const Fused fused = i + 1 < n && flags_needed[i] && !flags_needed[i + 1] && !g_precise_flags
+			                        ? FusedKind(b.insns[i], b.insns[i + 1])
+			                        : Fused::None;
+			EmitBody(e, b.insns[i], b.addrs[i], i, flags_needed[i] && fused == Fused::None);
+			if (fused != Fused::None) {
+				e.Fuse(fused, b.insns[i].width);
+			}
 		}
 		const uint64_t at = b.addrs[n - 1];
 		switch (transfer ? last.kind : X64::Kind::Nop) {

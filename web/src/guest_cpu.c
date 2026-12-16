@@ -334,8 +334,14 @@ int kyty_jit_interp(struct Machine* m) {
 uint32_t kyty_cpu_interp_length(uint64_t ip) {
 	uint8_t  buf[15];
 	uint32_t n = 0;
-	while (n < sizeof(buf) && CopyFromUser(g_cpu, buf + n, (i64)(ip + n), 1) == 0) {
-		n++;
+	// As many of the next 15 bytes as are mapped: those on this page, then the next page's.
+	const uint32_t left  = 4096 - (uint32_t)(ip & 4095);
+	const uint32_t first = left < sizeof(buf) ? left : (uint32_t)sizeof(buf);
+	if (CopyFromUser(g_cpu, buf, (i64)ip, first) == 0) {
+		n = first;
+		if (n < sizeof(buf) && CopyFromUser(g_cpu, buf + n, (i64)(ip + n), sizeof(buf) - n) == 0) {
+			n = sizeof(buf);
+		}
 	}
 	struct XedDecodedInst x;
 	if (n == 0 || DecodeInstruction(&x, buf, n, XED_MODE_LONG) != 0) {

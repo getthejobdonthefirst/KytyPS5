@@ -1,2 +1,3 @@
 __pycache__/
 avx_test.c
+flags_test.c

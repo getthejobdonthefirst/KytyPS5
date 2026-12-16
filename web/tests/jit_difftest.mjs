@@ -13,9 +13,12 @@ const elf = fs.readFileSync(process.argv[2] || here + '../guest/demo.elf');
 // Flag bits to compare (all by default). Translated code is told to compute every flag result,
 // also ones it would skip because a later instruction overwrites them, since a block can stop
 // before that instruction for the interpreter to run one. rdtsc reads the host clock, so guests
-// that use it can't be compared.
-const FLAG_MASK = BigInt(process.argv[3] || '0xffffffff');
-async function make(jit) { const m = await factory(); m.FS.writeFile('/g.elf', elf); const r = JSON.parse(m.loadGuest('/g.elf')); if (!r.ok) throw r.error; m.setJit(jit); m.setJitPreciseFlags(1); if (process.env.MAX_BLOCK) m.setJitMaxBlock(+process.env.MAX_BLOCK); return m; }
+// that use it can't be compared. LIVE_FLAGS=1 lets translated code skip the flags no later
+// instruction reads, as it normally does, and compares no flags: a flag it skipped wrongly shows
+// up as a branch going the other way.
+const LIVE_FLAGS = !!process.env.LIVE_FLAGS;
+const FLAG_MASK = LIVE_FLAGS ? 0n : BigInt(process.argv[3] || '0xffffffff');
+async function make(jit) { const m = await factory(); m.FS.writeFile('/g.elf', elf); const r = JSON.parse(m.loadGuest('/g.elf')); if (!r.ok) throw r.error; m.setJit(jit); m.setJitPreciseFlags(LIVE_FLAGS ? 0 : 1); if (process.env.MAX_BLOCK) m.setJitMaxBlock(+process.env.MAX_BLOCK); return m; }
 const A = await make(true), B = await make(false);
 let hleCalls = 0, steps = 0, frames = 0;
 function hle(m, isA) {
