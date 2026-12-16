@@ -54,6 +54,10 @@ bool               g_inline_calls  = true;
 constexpr uint32_t kInlineInsns    = 48; // at most this many instructions
 constexpr uint32_t kInlineBlocks   = 12; // in at most this many basic blocks
 constexpr uint32_t kMaxReturnGuess = 16; // return addresses a ret checks before leaving
+// Indirect jumps and calls branch straight to the targets they went to before when those are in
+// the region (kyty_jit_set_indirect_dispatch), and a region they keep leaving is translated again.
+bool               g_indirect_dispatch = true;
+constexpr uint32_t kMaxIndirectTargets = 16;
 
 constexpr uint32_t kMaxBlockInsns   = 64;
 // Region size limits (see kyty_jit_set_region_limits).
@@ -997,6 +1001,10 @@ extern "C" double kyty_jit_code_bytes(void) {
 	return static_cast<double>(g_code_bytes);
 }
 
+extern "C" void kyty_jit_set_indirect_dispatch(int on) {
+	g_indirect_dispatch = on != 0;
+}
+
 extern "C" void kyty_jit_set_inline_calls(int on) {
 	g_inline_calls = on != 0;
 }
@@ -1010,11 +1018,16 @@ extern "C" void kyty_jit_set_region_limits(uint32_t blocks, uint32_t insns) {
 	g_max_region_insns  = insns < 1 ? 1 : insns;
 }
 
-extern "C" int kyty_jit_compile(uint64_t start_ip, int32_t* entry) {
+namespace {
+
+// Translates the region at start_ip. With `replace` (a region translated before), that region's
+// blocks are free to take, and the run loop enters the new region at the blocks it took.
+int Compile(uint64_t start_ip, int32_t replace, int32_t* entry) {
 	Layout l{};
 	kyty_jit_layout(&l.regs, &l.ip, &l.flags, &l.tlb, &l.xmm, &l.ymmh, &l.fs_base);
 	l.exit_stats = g_exit_stats ? static_cast<uint32_t>(reinterpret_cast<uintptr_t>(kyty_jit_exit_stats())) : 0;
 	l.pause      = kyty_jit_pause_address();
+	l.ind_exit   = kyty_jit_ind_exit_address();
 
 	// Find the region: blocks reachable from start_ip, breadth first. A test that limits blocks
 	// to fewer instructions gets single blocks.
@@ -1023,15 +1036,47 @@ extern "C" int kyty_jit_compile(uint64_t start_ip, int32_t* entry) {
 	std::map<uint64_t, uint32_t> found;
 	std::deque<uint64_t>         work{start_ip};
 	uint32_t                     total = 0;
-	// Blocks of small functions this region copies although another region holds them.
+	// Blocks this region copies although another region holds them: small functions it calls,
+	// and where its indirect jumps and calls went.
 	std::set<uint64_t> copied;
+	// Code another region holds (not the one this translation takes over from).
+	auto elsewhere = [&](uint64_t a) {
+		const int32_t fn = kyty_jit_entry_fn(a);
+		return fn != 0 && fn != replace;
+	};
+	auto copy_small = [&](uint64_t target) {
+		if (g_inline_calls && found.count(target) == 0 && elsewhere(target)) {
+			for (uint64_t s: SmallLeaf(target)) {
+				copied.insert(s);
+			}
+		}
+	};
+	// The targets each indirect jump or call went to (most frequent first), by its address.
+	std::map<uint64_t, std::vector<uint64_t>> indirect;
+	auto add_indirect = [&](uint64_t site, bool call) {
+		uint64_t       t[kMaxIndirectTargets];
+		const uint32_t n = g_indirect_dispatch ? kyty_jit_indirect_targets(site, t, kMaxIndirectTargets) : 0;
+		auto&          v = indirect[site];
+		for (uint32_t i = 0; i < n; i++) {
+			if (call) {
+				copy_small(t[i]);
+			} else if (elsewhere(t[i])) {
+				copied.insert(t[i]); // a case of a switch: its first block
+			}
+			v.push_back(t[i]);
+		}
+		// Next, before the rest: they ran (more often than most of the region, likely).
+		for (uint32_t i = n; i-- > 0;) {
+			work.push_front(t[i]);
+		}
+	};
 	while (!work.empty() && blocks.size() < g_max_region_blocks && total < g_max_region_insns) {
 		const uint64_t a = work.front();
 		work.pop_front();
 		// Code another region already covers is left to it: branches there leave this region.
 		// Small functions it calls are the exception: they are copied, so the call and the
 		// return stay here.
-		if (found.count(a) != 0 || (a != start_ip && kyty_jit_has_entry(a) && copied.count(a) == 0)) {
+		if (found.count(a) != 0 || (a != start_ip && elsewhere(a) && copied.count(a) == 0)) {
 			continue;
 		}
 		Block b = DecodeBlock(a, found, std::min(g_max_block_insns, g_max_region_insns - total));
@@ -1045,16 +1090,12 @@ extern "C" int kyty_jit_compile(uint64_t start_ip, int32_t* entry) {
 			case X64::Kind::Jcc: work.push_back(last.target), work.push_back(b.next); break;
 			case X64::Kind::Jmp: work.push_back(last.target); break;
 			case X64::Kind::Call:
-				if (g_inline_calls && found.count(last.target) == 0 && kyty_jit_has_entry(last.target)) {
-					for (uint64_t s: SmallLeaf(last.target)) {
-						copied.insert(s);
-					}
-				}
+				copy_small(last.target);
 				work.push_back(last.target), work.push_back(b.next);
 				break;
-			case X64::Kind::CallInd: work.push_back(b.next); break;
-			case X64::Kind::Ret:
-			case X64::Kind::JmpInd: break;
+			case X64::Kind::CallInd: work.push_back(b.next), add_indirect(b.addrs.back(), true); break;
+			case X64::Kind::JmpInd: add_indirect(b.addrs.back(), false); break;
+			case X64::Kind::Ret: break;
 			default: work.push_back(b.next); break;
 		}
 		blocks.push_back(std::move(b));
@@ -1086,12 +1127,19 @@ extern "C" int kyty_jit_compile(uint64_t start_ip, int32_t* entry) {
 	}
 	std::map<uint32_t, std::vector<uint64_t>> returns; // ret block index -> return addresses
 	for (const Block& call: blocks) {
-		const X64::Insn& c = call.insns.back();
-		if (c.kind != X64::Kind::Call || pos.count(c.target) == 0 || pos.count(call.next) == 0) {
+		const X64::Insn&      c = call.insns.back();
+		std::vector<uint64_t> stack;
+		if (c.kind == X64::Kind::Call) {
+			stack.push_back(c.target);
+		} else if (c.kind == X64::Kind::CallInd) {
+			if (auto it = indirect.find(call.addrs.back()); it != indirect.end()) {
+				stack = it->second;
+			}
+		}
+		if (stack.empty() || pos.count(call.next) == 0) {
 			continue;
 		}
-		std::set<uint32_t>    seen;
-		std::vector<uint64_t> stack{c.target};
+		std::set<uint32_t> seen;
 		while (!stack.empty()) {
 			const uint64_t a = stack.back();
 			stack.pop_back();
@@ -1228,6 +1276,23 @@ extern "C" int kyty_jit_compile(uint64_t start_ip, int32_t* entry) {
 					PushValue(e, at, n - 1);
 				}
 				complete_block();
+				// Targets it went to before that are in the region: straight there.
+				if (auto it = indirect.find(at); it != indirect.end()) {
+					for (uint64_t t: it->second) {
+						if (pos.count(t) != 0) {
+							c.Get(kS), c.I64(static_cast<int64_t>(t)), c.Op(Wasm::Op::I64Eq);
+							c.Op(Wasm::Op::If), c.Byte(Wasm::kBlockVoid);
+							go_to(t, 1);
+							c.Op(Wasm::Op::End);
+						}
+					}
+				}
+				// Elsewhere: the run loop notes where it went (kyty_jit_retranslate).
+				c.I32(static_cast<int32_t>(l.ind_exit)), c.I64(static_cast<int64_t>(at));
+				c.Mem(Wasm::Op::I64Store, 0);
+				c.I32(static_cast<int32_t>(l.ind_exit));
+				c.I64(last.kind == X64::Kind::CallInd ? static_cast<int64_t>(b.next) : 0);
+				c.Mem(Wasm::Op::I64Store, 8);
 				e.CountExit(last.kind == X64::Kind::CallInd ? ExitKind::CallInd : ExitKind::JmpInd);
 				c.Get(kM), c.Get(kS), c.Mem(Wasm::Op::I64Store, l.ip);
 				e.ReturnExecuted(0, false);
@@ -1260,11 +1325,27 @@ extern "C" int kyty_jit_compile(uint64_t start_ip, int32_t* entry) {
 	// jump or a budget exit lands there), so its code is never translated again elsewhere.
 	if (fn > 0) {
 		for (const Block& b: blocks) {
-			if (b.start != start_ip) {
+			if (replace != 0) {
+				// The start, and the blocks taken over: the run loop enters them here now.
+				if (const int32_t cur = kyty_jit_entry_fn(b.start); b.start == start_ip || cur == 0 || cur == replace) {
+					kyty_jit_replace_entry(b.start, cur, fn, static_cast<int32_t>(pos[b.start]));
+				}
+			} else if (b.start != start_ip) {
 				kyty_jit_add_entry(b.start, fn, static_cast<int32_t>(pos[b.start]));
 			}
 		}
 	}
 	*entry = static_cast<int32_t>(pos[start_ip]);
 	return fn;
+}
+
+} // namespace
+
+extern "C" int kyty_jit_compile(uint64_t start_ip, int32_t* entry) {
+	return Compile(start_ip, 0, entry);
+}
+
+extern "C" int32_t kyty_jit_retranslate(int32_t fn, uint64_t start) {
+	int32_t entry = 0;
+	return g_indirect_dispatch ? Compile(start, fn, &entry) : 0;
 }

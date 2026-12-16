@@ -1541,6 +1541,10 @@ void SetJitInlineCalls(bool on) {
 	kyty_jit_set_inline_calls(on ? 1 : 0);
 }
 
+void SetJitIndirectDispatch(bool on) {
+	kyty_jit_set_indirect_dispatch(on ? 1 : 0);
+}
+
 // How much of the guest's code ran translated, and the instructions the translator left to the
 // interpreter that ran most often: {translated, interpreted, top: [{ip, where, count, text}]}.
 emscripten::val JitProfile(int max) {
@@ -1745,6 +1749,7 @@ EMSCRIPTEN_BINDINGS(kyty_web_guest) {
 	emscripten::function("jitExitStats", &JitExitStats);
 	emscripten::function("setJitExitStats", &SetJitExitStats);
 	emscripten::function("setJitInlineCalls", &SetJitInlineCalls);
+	emscripten::function("setJitIndirectDispatch", &SetJitIndirectDispatch);
 	emscripten::function("jitProfile", &JitProfile);
 	emscripten::function("guestState", &GuestState);
 	emscripten::function("loadGuest", &LoadGuest);

@@ -80,6 +80,75 @@ static struct {
 	uint32_t count;
 } g_jit_inline_profile[KYTY_JIT_INLINE_PROFILE];
 
+// Indirect jumps and calls (jmp/call r/m64), by the branch's address: where they went, while
+// the interpreter ran them or when they left a region. The translator puts targets seen in the
+// branch's region and branches to them there (a switch's jump table, a virtual call); a region
+// whose branch keeps leaving for targets it lacks is translated again with them
+// (kyty_jit_retranslate). Direct-mapped; a collision starts the site afresh. Targets past the first
+// KYTY_JIT_IND_TARGETS aren't kept.
+#define KYTY_JIT_IND_SITES     2048
+#define KYTY_JIT_IND_TARGETS   16
+#define KYTY_JIT_IND_RETRANSLATE 64 // exits from one branch that get its region translated again
+#define KYTY_JIT_IND_REBUILDS    2  // regions translated for one branch at most
+struct JitIndirect {
+	uint64_t site;
+	uint64_t targets[KYTY_JIT_IND_TARGETS];
+	uint32_t counts[KYTY_JIT_IND_TARGETS];
+	uint32_t exits;    // times it left its region since the region was translated
+	uint32_t rebuilds; // regions translated for it
+};
+static struct JitIndirect g_jit_ind[KYTY_JIT_IND_SITES];
+// Set by translated code when an indirect jump or call leaves the region: the branch's address,
+// and for a call its return address (0 for a jump).
+static struct {
+	uint64_t site;
+	uint64_t ret;
+} g_jit_ind_exit;
+
+static struct JitIndirect* IndirectSlot(uint64_t site) {
+	return &g_jit_ind[(site ^ (site >> 11)) & (KYTY_JIT_IND_SITES - 1)];
+}
+
+static struct JitIndirect* RecordIndirect(uint64_t site, uint64_t target) {
+	struct JitIndirect* s = IndirectSlot(site);
+	if (s->site != site) {
+		memset(s, 0, sizeof(*s));
+		s->site = site;
+	}
+	for (int i = 0; i < KYTY_JIT_IND_TARGETS; i++) {
+		if (s->counts[i] != 0 && s->targets[i] == target) {
+			s->counts[i]++;
+			break;
+		}
+		if (s->counts[i] == 0) {
+			s->targets[i] = target;
+			s->counts[i]  = 1;
+			break;
+		}
+	}
+	return s;
+}
+
+static void ProfileInsert(uint64_t* ips, uint32_t* counts, uint32_t* n, uint32_t max, uint64_t ip, uint32_t count);
+
+uint32_t kyty_jit_indirect_targets(uint64_t site, uint64_t* out, uint32_t max) {
+	const struct JitIndirect* s = IndirectSlot(site);
+	if (s->site != site) {
+		return 0;
+	}
+	uint32_t counts[KYTY_JIT_IND_TARGETS];
+	uint32_t n = 0;
+	for (int i = 0; i < KYTY_JIT_IND_TARGETS && s->counts[i] != 0; i++) {
+		ProfileInsert(out, counts, &n, max < KYTY_JIT_IND_TARGETS ? max : KYTY_JIT_IND_TARGETS, s->targets[i],
+		              s->counts[i]); // most frequent first
+	}
+	return n;
+}
+
+uint32_t kyty_jit_ind_exit_address(void) {
+	return (uint32_t)(uintptr_t)&g_jit_ind_exit;
+}
+
 // Guest page -> host page TLB read by translated code. Tags are page number + 1 so a zeroed
 // entry never matches.
 struct JitTlbEntry {
@@ -123,6 +192,8 @@ static void JitFlush(void) {
 	memset(g_jit_tlb, 0, sizeof(g_jit_tlb));
 	memset(g_jit_cache, 0, sizeof(g_jit_cache));
 	memset(g_jit_inline_profile, 0, sizeof(g_jit_inline_profile));
+	memset(g_jit_ind, 0, sizeof(g_jit_ind));
+	g_jit_ind_exit.site = 0;
 	g_jit_translated  = 0;
 	g_jit_interpreted = 0;
 	g_jit_inline      = 0;
@@ -228,6 +299,23 @@ void kyty_jit_add_entry(uint64_t ip, int32_t fn, int32_t entry) {
 int kyty_jit_has_entry(uint64_t ip) {
 	const struct JitEntry* e = JitSlot(ip);
 	return e->ip == ip && e->fn > 0;
+}
+
+int32_t kyty_jit_entry_fn(uint64_t ip) {
+	const struct JitEntry* e = JitSlot(ip);
+	return e->ip == ip && e->fn > 0 ? e->fn : 0;
+}
+
+void kyty_jit_replace_entry(uint64_t ip, int32_t old_fn, int32_t fn, int32_t entry) {
+	struct JitEntry* e = JitSlot(ip);
+	if (e->fn > 0 && !(e->ip == ip && e->fn == old_fn)) {
+		return; // another region's
+	}
+	e->ip          = ip;
+	e->fn          = fn;
+	e->entry       = entry;
+	e->hits        = 0;
+	e->interpreted = 0;
 }
 
 int kyty_jit_interp(struct Machine* m) {
@@ -490,10 +578,29 @@ int kyty_cpu_run(uint64_t max_instructions, uint64_t* executed) {
 			struct JitEntry* e  = JitSlot(ip);
 			if (e->ip == ip) {
 				if (e->fn > 0) {
-					int r = ((JitFn)(uintptr_t)e->fn)(m, e->entry);
+					const int32_t fn = e->fn;
+					int           r  = ((JitFn)(uintptr_t)fn)(m, e->entry);
 					g_jit_calls++;
 					count            = count + (uint64_t)(r >> 1);
 					g_jit_translated += (uint64_t)(r >> 1);
+					if (g_jit_ind_exit.site != 0) {
+						// An indirect jump or call left the region: remember where it went. Once
+						// it keeps leaving, translate a new region around it with the targets it
+						// went to, from where it continues (the call's return address, or the
+						// jump's target), taking over this region's blocks there.
+						struct JitIndirect* s = RecordIndirect(g_jit_ind_exit.site, m->ip);
+						const uint64_t      from = g_jit_ind_exit.ret != 0 ? g_jit_ind_exit.ret : m->ip;
+						g_jit_ind_exit.site      = 0;
+						if (++s->exits == KYTY_JIT_IND_RETRANSLATE && s->rebuilds < KYTY_JIT_IND_REBUILDS) {
+							s->exits = 0;
+							s->rebuilds++;
+							const double t0 = emscripten_get_now();
+							if (kyty_jit_retranslate(fn, from)) {
+								g_jit_blocks++;
+							}
+							g_jit_compile_ms += emscripten_get_now() - t0;
+						}
+					}
 					if (g_pause.hit) { // a spin-wait: another thread's turn
 						g_pause.hit = 0;
 						break;
@@ -531,9 +638,13 @@ int kyty_cpu_run(uint64_t max_instructions, uint64_t* executed) {
 			}
 			g_jit_interpreted++;
 		}
+		const uint64_t at = m->ip;
 		ExecuteInstruction(m);
 		count = count + 1;
-		if (g_pause.yield && IsPause(m->xedd->op.rde)) {
+		const uint64_t rde = m->xedd->op.rde;
+		if (Mopcode(rde) == 0x0FF && (ModrmReg(rde) == 2 || ModrmReg(rde) == 4)) {
+			RecordIndirect(at, m->ip); // jmp/call r/m64: for the region that will hold it
+		} else if (g_pause.yield && IsPause(rde)) {
 			break; // a spin-wait: another thread's turn
 		}
 	}

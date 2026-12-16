@@ -110,8 +110,8 @@ into straight-line blocks that end at control flow, analyze liveness, and emit r
 - **Regions.** A region holds up to 48 blocks (1,024 instructions), found by following direct
   jumps, branches and calls from the hot address. Its blocks branch to each other through a loop
   around a `br_table`, so a guest loop runs inside one WebAssembly call. A `ret` compares the
-  address it pops with the return addresses of the region's calls whose function reaches that
-  `ret`, and goes straight to the block after the call that matches. A region goes back
+  address it pops with the return addresses of the region's calls (indirect ones too, see below)
+  whose function reaches that `ret`, and goes straight to the block after the call that matches. A region goes back
   to the run loop after about 20,000 instructions, so other guest threads and timers keep running.
 - **Each piece of code is translated once.** The run loop can enter a region at any of its blocks
   (where a return, an indirect jump or a budget exit lands), and a new region stops where an
@@ -121,6 +121,17 @@ into straight-line blocks that end at control flow, analyze liveness, and emit r
   already holds copies it in when it makes no calls and has at most 48 instructions in 12 blocks,
   so the call and its return stay in the caller's region. Going from one region to another costs
   about 11 ns on a desktop; a loop calling such a function ran 2.4 times faster.
+- **Indirect jumps and calls** (through a register or memory: switch tables, virtual calls,
+  function pointers). The run loop records up to 16 targets for each one, both when the
+  interpreter runs it and when it leaves a region. A region translated after that compares the
+  target with the recorded ones and goes straight to the matching block; it takes in those
+  targets' code, and copies small functions an indirect call reaches the way it does for direct
+  calls. When a branch has left its region 64 times, a new region is translated from where it went
+  on (the call's return address, or the jump's target) with the targets seen so far, and it takes
+  over the old region's blocks; each branch gets at most two such rebuilds. Run side by side with
+  the build before, the bytecode interpreter kernel below (a `switch` in a loop) ran 3.3 times
+  faster, the virtual calls 2.3 times, and the benchmark went back to the run loop 5 times less
+  often (0.14 million times instead of 0.68 million).
 - **Registers.** While a region runs, the guest's general registers and flags live in WebAssembly
   locals, which the browser's compiler can keep in host registers: the region loads the ones it
   uses when it starts and stores the ones it changed whenever it leaves, so the interpreter and
@@ -204,33 +215,34 @@ the same checksums (which match a native run of the same code), and prints each 
 node web/tests/jit_bench.mjs --runs=3
 ```
 
-On the shared build machine, where single runs vary by up to two times, the best of three runs
-(the translator's times include translating the code):
+On the shared build machine, where single runs vary by up to two times, the best of at least
+eight runs (the translator's times include translating the code, about 30 ms of the total):
 
 | Kernel | Translator (ms) | Interpreter (ms) | Speed-up |
 | --- | --- | --- | --- |
-| lz_compress | 6.4 | 61.4 | 9.6x |
-| lz_decompress | 17.3 | 169.5 | 9.8x |
-| xxhash32 | 0.1 | 2.1 | 14.3x |
-| crc32 | 3.8 | 10.4 | 2.7x |
-| particles | 3.3 | 11.3 | 3.5x |
-| transform | 5.6 | 42.8 | 7.7x |
-| sort | 7.2 | 51.3 | 7.1x |
-| strings | 5.6 | 64.4 | 11.5x |
-| hashmap | 3.3 | 28.4 | 8.6x |
-| atomics | 0.8 | 17.7 | 21.3x |
-| bits | 0.7 | 22.8 | 35.0x |
-| vm | 13.0 | 45.6 | 3.5x |
-| virtual | 6.3 | 47.9 | 7.6x |
-| copy | 2.8 | 21.6 | 7.7x |
-| mix | 0.3 | 7.2 | 27.2x |
-| All 23.9 million instructions | 88 | 640 | 7.3x |
+| lz_compress | 4.3 | 53.2 | 12.4x |
+| lz_decompress | 11.0 | 146.0 | 13.3x |
+| xxhash32 | 0.1 | 2.3 | 20.2x |
+| crc32 | 2.5 | 11.0 | 4.5x |
+| particles | 2.1 | 12.5 | 6.1x |
+| transform | 3.1 | 49.6 | 16.2x |
+| sort | 5.6 | 54.3 | 9.8x |
+| strings | 3.4 | 68.6 | 20.3x |
+| hashmap | 2.4 | 31.5 | 13.2x |
+| atomics | 0.5 | 17.9 | 34.1x |
+| bits | 0.4 | 22.9 | 60.1x |
+| vm | 3.1 | 49.0 | 15.6x |
+| virtual | 2.7 | 49.4 | 18.2x |
+| copy | 1.5 | 21.4 | 14.2x |
+| mix | 0.2 | 7.3 | 46.2x |
+| All 23.9 million instructions | 53 | 648 | 12.2x |
 
 99.9% of the instructions ran translated; the interpreter ran `vmaskmovps` and one
-double-precision FMA in place, and code run fewer than 32 times. That is about 270 million
+double-precision FMA in place, and code run fewer than 32 times. That is about 450 million
 instructions per second against 37 million for the interpreter. Step by step, the total went
-from 201 ms (regions and AVX translation) to 130 ms with registers in locals, and to 88 ms once
-each piece of code was translated only once.
+from 201 ms (regions and AVX translation) to 130 ms with registers in locals, to 88 ms once
+each piece of code was translated only once, and to 53 ms once small functions, switch tables
+and virtual calls stayed inside regions.
 
 ## Instructions Blink lacked
 

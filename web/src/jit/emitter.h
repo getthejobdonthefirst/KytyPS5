@@ -53,6 +53,8 @@ struct Layout {
 	uint32_t exit_stats;
 	// Address of the spin-wait flags: i32 yield (read), i32 hit (set when a pause ends a turn).
 	uint32_t pause;
+	// Where an indirect jump or call that leaves the region writes its own address (i64).
+	uint32_t ind_exit;
 };
 
 // Why a region returned to the run loop, for kyty_jit_set_exit_stats.

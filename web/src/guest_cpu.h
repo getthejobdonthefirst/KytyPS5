@@ -104,6 +104,9 @@ void      kyty_cpu_set_pause_yield(int on);
 uint32_t  kyty_jit_pause_address(void);
 // Whether regions copy in small functions they call that another region holds (default on).
 void      kyty_jit_set_inline_calls(int on);
+// Whether indirect jumps and calls branch inside their region to the targets they went to before,
+// and regions are translated again to take in targets they lacked (default on).
+void      kyty_jit_set_indirect_dispatch(int on);
 // The `max` instructions that the translator could not translate and the interpreter ran most
 // often: their addresses and counts, most frequent first. Returns how many it filled in.
 uint32_t kyty_cpu_jit_profile(uint64_t* ips, uint32_t* counts, uint32_t max);
@@ -119,6 +122,21 @@ int      kyty_jit_compile(uint64_t ip, int32_t* entry);
 void     kyty_jit_add_entry(uint64_t ip, int32_t fn, int32_t entry);
 // Whether some region can already be entered at `ip`.
 int      kyty_jit_has_entry(uint64_t ip);
+// The region that can be entered at `ip`, or 0.
+int32_t  kyty_jit_entry_fn(uint64_t ip);
+// Lets the run loop enter region `fn` at block `entry` at `ip` in place of region `old_fn` (or
+// where no region can be entered yet).
+void     kyty_jit_replace_entry(uint64_t ip, int32_t old_fn, int32_t fn, int32_t entry);
+// Translates a new region at `start` that may take over blocks of region `fn` (whose indirect
+// jump or call keeps leaving it), with the targets the region's indirect jumps and calls went to
+// (kyty_jit_indirect_targets). The run loop then enters the new region at `start` and where it
+// entered `fn` at the blocks the new region took. Returns the new region, or 0.
+int32_t  kyty_jit_retranslate(int32_t fn, uint64_t start);
+// Up to `max` targets the indirect jump or call at `site` went to, most frequent first. Returns
+// how many it filled in.
+uint32_t kyty_jit_indirect_targets(uint64_t site, uint64_t* out, uint32_t max);
+// Where translated code writes the address of an indirect jump or call that leaves its region.
+uint32_t kyty_jit_ind_exit_address(void);
 // Limits translated blocks to n instructions (1..64); for narrowing down translator bugs.
 void     kyty_jit_set_max_block(uint32_t n);
 // Makes translated code compute every flag result (for comparing it with the interpreter).
