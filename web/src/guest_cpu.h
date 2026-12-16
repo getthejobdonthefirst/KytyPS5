@@ -91,6 +91,12 @@ void     kyty_cpu_jit_counts(uint64_t* translated, uint64_t* interpreted);
 // Milliseconds spent translating code so far, and the bytes of WebAssembly it made.
 double   kyty_cpu_jit_compile_ms(void);
 double   kyty_jit_code_bytes(void);
+// Calls from the run loop into translated regions so far.
+double   kyty_cpu_jit_calls(void);
+// Counters of why regions returned (Jit::ExitKind order), kept while kyty_jit_set_exit_stats(1)
+// was on when they were translated.
+uint64_t* kyty_jit_exit_stats(void);
+void      kyty_jit_set_exit_stats(int on);
 // The `max` instructions that the translator could not translate and the interpreter ran most
 // often: their addresses and counts, most frequent first. Returns how many it filled in.
 uint32_t kyty_cpu_jit_profile(uint64_t* ips, uint32_t* counts, uint32_t max);

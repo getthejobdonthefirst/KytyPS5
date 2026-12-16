@@ -76,6 +76,8 @@ struct ThreadStats {
 	int running = 0, blocked = 0, sleeping = 0, finished = 0;
 };
 ThreadStats GetThreadStats();
+// Threads that haven't finished (running, waiting or sleeping).
+int LiveThreads();
 // The current thread's index (0 is the main thread).
 size_t CurrentThreadIndex();
 // Each thread's state, for the page's report of what the program is doing.

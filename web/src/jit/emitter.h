@@ -49,6 +49,20 @@ constexpr uint32_t kCF = 1u << 0, kPF = 1u << 2, kAF = 1u << 4, kZF = 1u << 6, k
 
 struct Layout {
 	uint32_t regs, ip, flags, tlb, xmm, ymmh, fs_base;
+	// Address of the exit counters (see ExitKind), or 0 to not count exits.
+	uint32_t exit_stats;
+};
+
+// Why a region returned to the run loop, for kyty_jit_set_exit_stats.
+enum class ExitKind : uint32_t {
+	Direct,   // a branch, call or fall-through to code outside the region
+	Budget,   // a backward branch after the region ran its budget of instructions
+	Ret,      // a return the region didn't predict
+	JmpInd,   // an indirect jump
+	CallInd,  // an indirect call
+	Stop,     // an instruction left to the interpreter (TLB miss, alignment, a hard case)
+	Interp,   // an instruction the interpreter ran in place changed rip
+	Count
 };
 
 inline uint64_t Mask(uint8_t width) {
@@ -256,14 +270,26 @@ public:
 		m_c.Op(Wasm::Op::Br), m_c.U32(static_cast<uint32_t>(m_c.Depth() - m_exit_depth));
 	}
 
-	void ExitTo(uint64_t ip, uint32_t executed) {
+	void ExitTo(uint64_t ip, uint32_t executed, ExitKind kind = ExitKind::Direct) {
+		CountExit(kind);
 		m_c.Get(kM), m_c.I64(static_cast<int64_t>(ip)), m_c.Mem(Wasm::Op::I64Store, m_l.ip);
 		ReturnExecuted(executed, false);
+	}
+
+	// Counts an exit of the given kind, when exit statistics are on.
+	void CountExit(ExitKind kind) {
+		if (m_l.exit_stats == 0) {
+			return;
+		}
+		const auto at = static_cast<int32_t>(m_l.exit_stats + static_cast<uint32_t>(kind) * 8u);
+		m_c.I32(at), m_c.I32(at), m_c.Mem(Wasm::Op::I64Load, 0);
+		m_c.I64(1), m_c.Op(Wasm::Op::I64Add), m_c.Mem(Wasm::Op::I64Store, 0);
 	}
 
 	// Leaves the block before the instruction at `insn_ip` (its `index` in the basic block), for
 	// the interpreter to run it.
 	void StopAt(uint64_t insn_ip, uint32_t index) {
+		CountExit(ExitKind::Stop);
 		m_c.Get(kM), m_c.I64(static_cast<int64_t>(insn_ip)), m_c.Mem(Wasm::Op::I64Store, m_l.ip);
 		ReturnExecuted(index, true);
 	}

@@ -40,6 +40,11 @@ constexpr uint32_t kElfFlagX   = 1;
 
 std::vector<uint8_t> g_scratch;
 uint64_t             g_total_instructions = 0;
+// The thread whose turn it is, and how much of its turn it has used: instructions, plus kCallCost
+// for each system call. A turn spans system calls, so a thread that keeps calling the system
+// (polling a flag another thread sets, say) still hands the CPU on after kThreadSlice.
+size_t   g_turn_thread = ~size_t{0};
+uint64_t g_turn_used   = 0;
 
 uint64_t AlignDown(uint64_t v) {
 	return v & ~(kPageSize - 1);
@@ -105,6 +110,8 @@ constexpr uint32_t kThreadExitStub  = KYTY_WEB_HLE_COUNT + 1; // a guest thread'
 constexpr uint32_t kFiberExitStub   = KYTY_WEB_HLE_COUNT + 2; // a fiber's entry returned
 constexpr uint32_t kFirstImportStub = KYTY_WEB_HLE_COUNT + 3;
 constexpr uint64_t kThreadSlice     = 200000; // instructions per turn when several threads run
+// What a system call counts for in a thread's turn, in instructions (it costs about as much time).
+constexpr uint64_t kCallCost        = 200;
 
 uint64_t StubAddress(uint64_t index) {
 	return KYTY_WEB_STUB_BASE + index * KYTY_WEB_STUB_STRIDE;
@@ -902,6 +909,8 @@ std::string LoadGuestImpl(const std::string& path) {
 		StartNext();
 	}
 	g_total_instructions = 0;
+	g_turn_thread        = ~size_t{0};
+	g_turn_used          = 0;
 
 	std::string mods = "[";
 	for (const auto& m: linker.modules) {
@@ -974,24 +983,35 @@ int RunGuest(double budget) {
 		if (!WebHle::EnsureRunnable()) {
 			return KYTY_CPU_BUDGET_USED; // every thread sleeps or waits: try again next frame
 		}
-		const auto     stats    = WebHle::GetThreadStats();
-		const bool     several  = stats.running + stats.blocked > 1;
-		const uint64_t slice    = several ? std::min<uint64_t>(kThreadSlice, budget) : budget;
+		if (const size_t cur = WebHle::CurrentThreadIndex(); cur != g_turn_thread) {
+			g_turn_thread = cur;
+			g_turn_used   = 0;
+		}
+		const bool several = WebHle::LiveThreads() > 1;
+		if (several && g_turn_used >= kThreadSlice) {
+			g_turn_used = 0;
+			WebHle::Rotate();
+			continue;
+		}
+		const uint64_t slice    = several ? std::min<uint64_t>(kThreadSlice - g_turn_used, budget) : budget;
 		uint64_t       executed = 0;
 		const int      status   = kyty_cpu_run(std::max<uint64_t>(slice, 1), &executed);
 		g_total_instructions += executed;
+		g_turn_used += executed;
 		budget = std::max(0.0, budget - static_cast<double>(executed));
 		if (status == KYTY_CPU_BUDGET_USED) {
 			if (budget < 1) {
-				return status;
+				return status; // the turn goes on in the next call
 			}
 			idle_blocks = 0;
+			g_turn_used = 0;
 			WebHle::Rotate();
 			continue;
 		}
 		if (status != KYTY_CPU_HLE_CALL) {
 			return status;
 		}
+		g_turn_used += kCallCost;
 		const uint32_t index = kyty_cpu_hle_index();
 		if (index == kNextStub && StartNext()) {
 			continue;
@@ -1500,6 +1520,22 @@ int JitBlocks() {
 	return static_cast<int>(kyty_cpu_jit_blocks());
 }
 
+// Why regions returned to the run loop (counted only for code translated after
+// setJitExitStats(true)): {direct, budget, ret, jmpInd, callInd, stop, interp}.
+emscripten::val JitExitStats() {
+	static const char* const kNames[] = {"direct", "budget", "ret", "jmpInd", "callInd", "stop", "interp"};
+	const uint64_t*          s        = kyty_jit_exit_stats();
+	emscripten::val          o        = emscripten::val::object();
+	for (int i = 0; i < 7; i++) {
+		o.set(kNames[i], static_cast<double>(s[i]));
+	}
+	return o;
+}
+
+void SetJitExitStats(bool on) {
+	kyty_jit_set_exit_stats(on ? 1 : 0);
+}
+
 // How much of the guest's code ran translated, and the instructions the translator left to the
 // interpreter that ran most often: {translated, interpreted, top: [{ip, where, count, text}]}.
 emscripten::val JitProfile(int max) {
@@ -1700,6 +1736,9 @@ EMSCRIPTEN_BINDINGS(kyty_web_guest) {
 	emscripten::function("jitBlocks", &JitBlocks);
 	emscripten::function("jitCompileMs", &kyty_cpu_jit_compile_ms);
 	emscripten::function("jitCodeBytes", &kyty_jit_code_bytes);
+	emscripten::function("jitCalls", &kyty_cpu_jit_calls);
+	emscripten::function("jitExitStats", &JitExitStats);
+	emscripten::function("setJitExitStats", &SetJitExitStats);
 	emscripten::function("jitProfile", &JitProfile);
 	emscripten::function("guestState", &GuestState);
 	emscripten::function("loadGuest", &LoadGuest);

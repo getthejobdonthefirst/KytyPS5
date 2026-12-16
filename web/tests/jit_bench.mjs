@@ -5,7 +5,7 @@
 // interpreter that ran most often. Timings on a shared machine vary from run to run: --runs=N
 // runs each mode N times and keeps each kernel's best time.
 //
-// Usage: node web/tests/jit_bench.mjs [--jit-only] [--runs=N] [top N]
+// Usage: node web/tests/jit_bench.mjs [--jit-only] [--exits] [--runs=N] [top N]
 
 import fs from 'fs';
 import assert from 'assert';
@@ -13,6 +13,7 @@ const here = new URL('.', import.meta.url).pathname;
 const { default: factory } = await import(process.env.KYTY_WEB_JS || here + '../../_Build/web/kyty_web.js');
 const elf = fs.readFileSync(here + '../guest/jit_bench.elf');
 const jitOnly = process.argv.includes('--jit-only');
+const exits = process.argv.includes('--exits'); // count why translated code returns to the run loop
 const topN = +(process.argv.filter((a) => !a.startsWith('--'))[2] || 25);
 const runsArg = process.argv.find((a) => a.startsWith('--runs='));
 const runs = Math.max(1, runsArg ? +runsArg.slice(7) || 1 : 1);
@@ -33,6 +34,7 @@ async function run(jit) {
   const r = JSON.parse(m.loadGuest('/t.elf'));
   assert.ok(r.ok, r.error);
   m.setJit(jit);
+  m.setJitExitStats(exits);
   let out = '', done = false;
   const t0 = process.hrtime.bigint();
   while (!done) {
@@ -85,7 +87,9 @@ const p = a.m.jitProfile(topN);
 const total = p.translated + p.interpreted;
 console.log(`translator: ${(a.insns / 1e6).toFixed(1)}M instructions in ${a.ms.toFixed(0)} ms = ${(a.insns / a.ms / 1e3).toFixed(1)} MIPS, ` +
   `${((100 * p.translated) / Math.max(total, 1)).toFixed(1)}% of them translated, ${a.m.jitBlocks()} regions ` +
-  `(${(a.m.jitCodeBytes() / 1024).toFixed(0)} KB of WebAssembly, ${a.m.jitCompileMs().toFixed(1)} ms translating)`);
+  `(${(a.m.jitCodeBytes() / 1024).toFixed(0)} KB of WebAssembly, ${a.m.jitCompileMs().toFixed(1)} ms translating), ` +
+  `${(a.m.jitCalls() / 1e6).toFixed(2)}M calls into them (${(p.translated / Math.max(a.m.jitCalls(), 1)).toFixed(0)} instructions per call)`);
+if (exits) console.log('returns to the run loop: ' + Object.entries(a.m.jitExitStats()).map(([k, v]) => `${k} ${v}`).join(', '));
 if (b) console.log(`interpreter: ${(b.insns / 1e6).toFixed(1)}M instructions in ${b.ms.toFixed(0)} ms = ${(b.insns / b.ms / 1e3).toFixed(1)} MIPS`);
 const byMnemonic = new Map();
 for (const e of p.top) {

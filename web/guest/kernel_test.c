@@ -1,7 +1,8 @@
 // libkernel test for the KytyPS5 web proof of concept. It calls the web build's libkernel
 // functions by NID (through the test-only resolve() call in hle_abi.h) and checks what they do:
-// thread attributes, per-thread keys, read/write locks, semaphores, waiting on an address,
-// _umtx_op, timer events, time zones, files and directories, mmap and a few others.
+// thread attributes, per-thread keys, threads taking turns while one polls with system calls,
+// read/write locks, semaphores, waiting on an address, _umtx_op, timer events, time zones, files
+// and directories, mmap and a few others.
 //
 // Every check prints a line only when it fails; the program ends with "N checks, F failed" and
 // "done". tests/kernel_test.mjs runs it with the translator and with the interpreter.
@@ -361,6 +362,32 @@ static void*        CondWaiter(void* arg) {
 	C1(MUTEX_UNLOCK, &g_mutex);
 	return 0;
 }
+// A thread that polls a flag and calls the system on every turn of its loop (here
+// sceKernelGetProcessTime, which returns at once) must still let the thread that sets the flag
+// run. Each system call used to start the poller's turn afresh, so it kept the CPU for good.
+#define GET_PROCESS_TIME "4J2sUJmuHZQ"
+static volatile u64 g_flag;
+
+static void* FlagSetter(void* arg) {
+	volatile u64 work = 0;
+	for (u64 i = 0; i < 1000; i++) {
+		work += i;
+	}
+	g_flag = (u64)arg;
+	return 0;
+}
+
+static void TestFairTurns(void) {
+	g_flag      = 0;
+	const u64 t = Spawn(FlagSetter, 5, "setter");
+	u64       polls;
+	for (polls = 0; g_flag == 0 && polls < 200000; polls++) {
+		C0(GET_PROCESS_TIME);
+	}
+	EXPECT_EQ("a thread that polls with system calls lets the others run", g_flag, 5);
+	Join(t);
+}
+
 static void TestCancelAndSignalto(void) {
 	const u64 t = Spawn(Sleeper, 0, "sleeper");
 	C1(USLEEP, 1000);
@@ -768,6 +795,7 @@ static void TestAio(void) {
 
 static void RunAll(void) {
 	TestThreads();
+	TestFairTurns();
 	TestCancelAndSignalto();
 	TestRwlock();
 	TestSemaphores();

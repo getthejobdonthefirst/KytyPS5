@@ -45,6 +45,8 @@ bool g_precise_flags = false;
 bool g_register_cache = true;
 // Let translated code call the interpreter in place for instructions it doesn't translate.
 bool g_inline_interp = true;
+// Count why regions return to the run loop (kyty_jit_exit_stats), for measurements.
+bool g_exit_stats = false;
 
 constexpr uint32_t kMaxBlockInsns   = 64;
 // Region size limits (see kyty_jit_set_region_limits).
@@ -851,6 +853,7 @@ void EmitBody(Emitter& e, const X64::Insn& in, uint64_t at, uint32_t idx, bool f
 			// back to the run loop, at the rip the interpreter left.
 			c.Get(kM), c.Mem(Wasm::Op::I64Load, l.ip), c.I64(static_cast<int64_t>(next)), c.Op(Wasm::Op::I64Ne);
 			c.Op(Wasm::Op::If), c.Byte(Wasm::kBlockVoid);
+			e.CountExit(ExitKind::Interp);
 			e.ReturnExecuted(idx + 1, false);
 			c.Op(Wasm::Op::End);
 			break;
@@ -940,6 +943,10 @@ extern "C" double kyty_jit_code_bytes(void) {
 	return static_cast<double>(g_code_bytes);
 }
 
+extern "C" void kyty_jit_set_exit_stats(int on) {
+	g_exit_stats = on != 0;
+}
+
 extern "C" void kyty_jit_set_region_limits(uint32_t blocks, uint32_t insns) {
 	g_max_region_blocks = blocks < 1 ? 1 : blocks;
 	g_max_region_insns  = insns < 1 ? 1 : insns;
@@ -948,6 +955,7 @@ extern "C" void kyty_jit_set_region_limits(uint32_t blocks, uint32_t insns) {
 extern "C" int kyty_jit_compile(uint64_t start_ip, int32_t* entry) {
 	Layout l{};
 	kyty_jit_layout(&l.regs, &l.ip, &l.flags, &l.tlb, &l.xmm, &l.ymmh, &l.fs_base);
+	l.exit_stats = g_exit_stats ? static_cast<uint32_t>(reinterpret_cast<uintptr_t>(kyty_jit_exit_stats())) : 0;
 
 	// Find the region: blocks reachable from start_ip, breadth first. A test that limits blocks
 	// to fewer instructions gets single blocks.
@@ -1047,7 +1055,7 @@ extern "C" int kyty_jit_compile(uint64_t start_ip, int32_t* entry) {
 			if (it->second <= k) {
 				c.Get(kN), c.I32(static_cast<int32_t>(kRegionBudget * 2)), c.Op(Wasm::Op::I32GeU);
 				c.Op(Wasm::Op::If), c.Byte(Wasm::kBlockVoid);
-				e.ExitTo(target, 0);
+				e.ExitTo(target, 0, ExitKind::Budget);
 				c.Op(Wasm::Op::End);
 			}
 			c.I32(static_cast<int32_t>(it->second)), c.Set(kPc);
@@ -1105,6 +1113,7 @@ extern "C" int kyty_jit_compile(uint64_t start_ip, int32_t* entry) {
 					go_to(r, 1);
 					c.Op(Wasm::Op::End);
 				}
+				e.CountExit(ExitKind::Ret);
 				c.Get(kM), c.Get(kV), c.Mem(Wasm::Op::I64Store, l.ip);
 				e.ReturnExecuted(0, false);
 				break;
@@ -1119,6 +1128,7 @@ extern "C" int kyty_jit_compile(uint64_t start_ip, int32_t* entry) {
 					PushValue(e, at, n - 1);
 				}
 				complete_block();
+				e.CountExit(last.kind == X64::Kind::CallInd ? ExitKind::CallInd : ExitKind::JmpInd);
 				c.Get(kM), c.Get(kS), c.Mem(Wasm::Op::I64Store, l.ip);
 				e.ReturnExecuted(0, false);
 				break;

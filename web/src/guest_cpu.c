@@ -37,6 +37,7 @@ static struct Machine* g_cpu;
 static uint64_t        g_stub_base;
 static uint64_t        g_stub_stride;
 static uint32_t        g_stub_count;
+static uint64_t        g_stub_span; // g_stub_stride * g_stub_count: ip - g_stub_base below it may be a stub
 static uint32_t        g_hle_index;
 static int             g_fault_signal;
 static uint64_t        g_fault_addr;
@@ -58,8 +59,11 @@ static int             g_jit_enabled = 1;
 static uint32_t        g_jit_blocks;
 // Instructions run in translated blocks and by the interpreter while the translator was on.
 static uint64_t g_jit_translated, g_jit_interpreted;
-// Time spent translating (building and compiling WebAssembly modules).
-static double g_jit_compile_ms;
+// Time spent translating (building and compiling WebAssembly modules), and calls into regions.
+static double   g_jit_compile_ms;
+static uint64_t g_jit_calls;
+// Why regions returned, by kind, counted by translated code when kyty_jit_set_exit_stats is on.
+static uint64_t g_jit_exit_stats[8];
 // Instructions translated code handed to the interpreter in place (kyty_jit_interp): counted in
 // g_jit_translated by the region, but run by the interpreter.
 static uint64_t g_jit_inline;
@@ -129,6 +133,14 @@ uint32_t kyty_cpu_jit_blocks(void) {
 
 double kyty_cpu_jit_compile_ms(void) {
 	return g_jit_compile_ms;
+}
+
+double kyty_cpu_jit_calls(void) {
+	return (double)g_jit_calls;
+}
+
+uint64_t* kyty_jit_exit_stats(void) {
+	return g_jit_exit_stats;
 }
 
 void kyty_cpu_jit_counts(uint64_t* translated, uint64_t* interpreted) {
@@ -321,6 +333,7 @@ int kyty_cpu_read(uint64_t vaddr, void* dst, uint64_t size) {
 
 void kyty_cpu_set_stubs(uint64_t base, uint64_t stride, uint32_t count) {
 	g_stub_base   = base;
+	g_stub_span   = stride * count;
 	g_stub_stride = stride;
 	g_stub_count  = count;
 }
@@ -440,12 +453,26 @@ int kyty_cpu_run(uint64_t max_instructions, uint64_t* executed) {
 	}
 	m->canhalt = true;
 	while (count < max_instructions) {
+		// A call into a system function lands on its stub: hand it to the caller right away,
+		// instead of executing the stub's hlt and unwinding from the fault it raises.
+		if (m->ip - g_stub_base < g_stub_span) {
+			uint32_t index;
+			if (IsStub(m->ip, &index)) {
+				g_hle_index = index;
+				m->canhalt  = false;
+				if (executed != NULL) {
+					*executed = count;
+				}
+				return KYTY_CPU_HLE_CALL;
+			}
+		}
 		if (g_jit_enabled) {
 			uint64_t         ip = m->ip;
 			struct JitEntry* e  = JitSlot(ip);
 			if (e->ip == ip) {
 				if (e->fn > 0) {
 					int r = ((JitFn)(uintptr_t)e->fn)(m, e->entry);
+					g_jit_calls++;
 					count            = count + (uint64_t)(r >> 1);
 					g_jit_translated += (uint64_t)(r >> 1);
 					if ((r & 1) != 0) {

@@ -80,9 +80,14 @@ page no storage, a picked game folder's files are kept only for the visit.
    (`resolve`), which gets a stub like a real import. This stands in for KytyPS5's runtime linker, which resolves real
    PS5 imports by NID and needs the real system modules.
 3. `web/src/guest_cpu.c` runs Blink for a budget of instructions. Each stub holds a `hlt`
-   instruction, which faults in user mode; the fault handler recognizes the stub address and stops,
-   and the page runs the matching JavaScript function (print, present a framebuffer, time, buttons,
-   exit), then returns to the guest. The hot loop needs no per-instruction checks.
+   instruction. The run loop stops when the guest reaches a stub (a range check before it
+   interprets an instruction or enters translated code), and the loader runs the matching
+   function: C++ for the system libraries, JavaScript on the page for print, present a
+   framebuffer, time, buttons and exit. Then it returns to the guest. Stopping there, rather than
+   letting the `hlt` fault and unwinding from the fault, made a system call about 4x cheaper:
+   about 0.3 µs with the translator on a desktop (`web/tests/jit_bench.mjs` measures code; a
+   polling loop around `sceKernelGetProcessTime` measured the calls). Games that poll call the
+   system millions of times a second.
 4. Blink uses software page tables, so guest addresses never need to match WebAssembly addresses.
    A guest crash stops the run instead of killing the page. `crashReport()` describes it: the
    module and offset, the instruction's bytes and disassembly (Blink's disassembler), registers,
@@ -362,6 +367,11 @@ guest's call, and the run loop carries on. Imports without a handler still stop 
 program and are reported.
 
 **Threads.** Guest threads take turns on the one emulated CPU, 200,000 instructions at a time.
+A turn spans the system calls the thread makes, each counting as 200 instructions, so a thread
+that polls a flag and calls the system on every pass (as NHL's main thread did, about once
+every 35 instructions) still hands the CPU on. Before, each call started its turn afresh: such a
+thread kept the CPU for good, and the threads it waited for never ran (the kernel test checks
+this case).
 `scePthreadCreate` gives each thread its own registers (`kyty_cpu_save`/`kyty_cpu_load`), a stack
 (4 MiB, or the attribute's size) and its own copy of the static TLS block with `fs` pointing at its
 TCB, or runs on a stack the program allocated itself (`scePthreadAttrSetstack`). Thread

@@ -367,12 +367,23 @@ void SwitchTo(size_t i) {
 
 // Next runnable thread after the current one (round robin), or the current one, or -1.
 int64_t PickNext(bool include_current) {
-	const double now = NowMs();
+	double now = -1; // read once, and only if a thread sleeps
 	for (size_t k = 1; k <= g_threads.size(); k++) {
 		const size_t i = (g_cur + k) % g_threads.size();
-		if ((i != g_cur || include_current) && Runnable(g_threads[i], now)) {
-			return static_cast<int64_t>(i);
+		Thread&      t = g_threads[i];
+		if ((i == g_cur && !include_current) || t.finished) {
+			continue;
 		}
+		if (t.wake_ms != 0) {
+			if (now < 0) {
+				now = NowMs();
+			}
+			if (t.wake_ms > now) {
+				continue;
+			}
+			t.wake_ms = 0; // its sleep is over
+		}
+		return static_cast<int64_t>(i);
 	}
 	return -1;
 }
@@ -5239,6 +5250,10 @@ AudioStats GetAudioStats() {
 }
 
 bool EnsureRunnable() {
+	// The common case, without reading the clock: the current thread isn't sleeping.
+	if (const Thread& t = Cur(); !t.finished && t.wake_ms == 0) {
+		return true;
+	}
 	const int64_t next = PickNext(true);
 	if (next < 0) {
 		return false;
@@ -5325,6 +5340,14 @@ std::vector<ThreadInfo> GetThreadInfo() {
 		out.push_back(std::move(info));
 	}
 	return out;
+}
+
+int LiveThreads() {
+	int n = 0;
+	for (const auto& t: g_threads) {
+		n += t.finished ? 0 : 1;
+	}
+	return n;
 }
 
 ThreadStats GetThreadStats() {
