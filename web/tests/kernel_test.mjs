@@ -7,7 +7,7 @@
 // Usage: node web/tests/kernel_test.mjs [system_test.elf | ampr_test.elf | audio2_test.elf |
 //                                         json_test.elf | np_test.elf | agc_test.elf |
 //                                         videoout_test.elf | pad_test.elf | media_test.elf |
-//                                         misc_test.elf | fiber_test.elf]
+//                                         misc_test.elf | fiber_test.elf | big_memory_test.elf]
 //
 // With an argument it runs that program from web/guest instead: system_test.elf checks the system
 // libraries the same way, ampr_test.elf the Ampr command buffers, audio2_test.elf AudioOut2 and
@@ -75,9 +75,11 @@ for (const jit of [true, false]) {
     }
     if (status !== 1) continue;
     const index = m.hleIndex();
+    let ret = 0;
     if (index === 0) {
       const text = m.readGuestString(m.hleArg(0));
       if (text.startsWith('@pad ')) m.setPad(...text.slice(5).split(' ').map(Number));
+      else if (text === '@jit-regions') ret = m.jitBlocks();
       else out += text;
     } else if (index === 4) {
       code = m.hleArg(0) | 0;
@@ -87,7 +89,7 @@ for (const jit of [true, false]) {
     } else {
       assert.fail(`unexpected call ${index}`);
     }
-    m.hleReturn(0);
+    m.hleReturn(ret);
   }
   const mode = jit ? 'translator' : 'interpreter';
   assert.ok(out.endsWith('done\n'), `no "done" (${mode}):\n${out}`);

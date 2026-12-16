@@ -73,6 +73,7 @@ int Install(const std::vector<uint8_t>& bytes);
 // grows it by one slot per call and, the first time, reads every slot to build a map of them,
 // which together cost about as much as compiling the regions of the benchmark.
 EM_JS(int, kyty_jit_install_js, (const uint8_t* ptr, uint32_t len, uint32_t translate_fn, uint32_t interp_fn), {
+	ptr >>>= 0; // above 2 GB it arrives negative
 	const jit = (Module['kytyJit'] ||= {
 		imports : {env : {memory : wasmMemory, translate : wasmTable.get(translate_fn), interp : wasmTable.get(interp_fn)}},
 		next : 0,
@@ -899,6 +900,9 @@ void EmitBody(Emitter& e, const X64::Insn& in, uint64_t at, uint32_t idx, bool f
 	}
 }
 
+// The 64 KiB pieces of guest memory that translated code was made from (kyty_jit_code_in).
+std::set<uint64_t> g_code_chunks;
+
 struct Block {
 	uint64_t               start = 0;
 	std::vector<X64::Insn> insns;
@@ -1386,6 +1390,9 @@ int Compile(uint64_t start_ip, int32_t replace, int32_t* entry) {
 	// jump or a budget exit lands there), so its code is never translated again elsewhere.
 	if (fn > 0) {
 		for (const Block& b: blocks) {
+			for (uint64_t c = b.start >> 16; b.next > b.start && c <= (b.next - 1) >> 16; c++) {
+				g_code_chunks.insert(c);
+			}
 			if (replace != 0) {
 				// The start, and the blocks taken over: the run loop enters them here now.
 				if (const int32_t cur = kyty_jit_entry_fn(b.start); b.start == start_ip || cur == 0 || cur == replace) {
@@ -1404,6 +1411,19 @@ int Compile(uint64_t start_ip, int32_t replace, int32_t* entry) {
 
 extern "C" int kyty_jit_compile(uint64_t start_ip, int32_t* entry) {
 	return Compile(start_ip, 0, entry);
+}
+
+extern "C" int kyty_jit_code_in(uint64_t addr, uint64_t size) {
+	if (size == 0 || g_code_chunks.empty()) {
+		return 0;
+	}
+	const uint64_t last = addr + size - 1 < addr ? UINT64_MAX >> 16 : (addr + size - 1) >> 16;
+	auto           it   = g_code_chunks.lower_bound(addr >> 16);
+	return it != g_code_chunks.end() && *it <= last ? 1 : 0;
+}
+
+extern "C" void kyty_jit_forget_code(void) {
+	g_code_chunks.clear();
 }
 
 extern "C" int32_t kyty_jit_retranslate(int32_t fn, uint64_t start) {

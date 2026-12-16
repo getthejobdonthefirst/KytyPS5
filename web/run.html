@@ -475,6 +475,8 @@ function reportCrash() {
 	}
 	const lines = [`Guest crashed: ${r.signalName} (signal ${r.signal}) at ${r.rip}${r.where ? ` (${r.where})` : ''}, ${r.thread}`];
 	if (r.signal !== 4) lines.push(`Fault address: ${r.faultAddress}${r.faultWhere ? ` (${r.faultWhere})` : ''}`);
+	if (r.outOfMemory) lines.push('The game mapped that memory, but the browser could not back it: it most likely ran out of memory (this page can give a game at most 4 GB).');
+	if (r.gameAbort) lines.push('The game stopped itself: int 0x41 is how PS5 games abort on a fatal error, often right after a system call they rely on fails (see the last system calls).');
 	lines.push(`Instruction bytes: ${r.bytes || 'unreadable'}${r.disasm ? `\nDisassembly: ${r.disasm}` : ''}`);
 	lines.push(`Registers: ${r.registers.slice(0, 9).join(' ')}`, `           ${r.registers.slice(9).join(' ')}`);
 	lines.push(`           ${r.xmm.join(' ')}`);

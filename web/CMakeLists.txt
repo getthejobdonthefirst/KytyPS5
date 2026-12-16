@@ -196,6 +196,10 @@ target_link_options(kyty_web PRIVATE
 	-sALLOW_TABLE_GROWTH=1
 	-sDEFAULT_LIBRARY_FUNCS_TO_INCLUDE=$addFunction
 	-sINITIAL_MEMORY=64MB
+	# Guest memory is backed only where the game touches it, but big games touch more than the
+	# default 2 GB ceiling. Pointers above 2 GB reach JavaScript as negative numbers unless they
+	# are made unsigned (see kyty_jit_install_js).
+	-sMAXIMUM_MEMORY=4GB
 )
 
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/index.html ${CMAKE_CURRENT_BINARY_DIR}/index.html COPYONLY)

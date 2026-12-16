@@ -56,7 +56,9 @@ constexpr uint64_t kCallVoidAndReturn0 = kCode;          // sub rsp,8; call rdi;
 // Flexible and direct memory: virtual addresses are handed out from here, 16 KiB aligned. Blink
 // only backs pages that are touched, so large reservations are cheap.
 constexpr uint64_t kMapBase         = 0x0000001000000000ull;
-constexpr uint64_t kDirectMemorySize = 0x140000000ull; // 5 GiB
+// Direct memory, as KytyPS5 sizes it for a PS5 game: GUEST_MEMORY_BUDGET (12800 MiB) less
+// RESERVED_CACHE_SIZE (64 MiB) and the default flexible memory (448 MiB), so 12 GiB.
+constexpr uint64_t kDirectMemorySize = (12800ull - 64 - 448) << 20;
 constexpr uint64_t kPage16k          = 0x4000;
 
 Context  g_ctx;
@@ -68,7 +70,6 @@ std::unordered_map<uint64_t, PendingRetry> g_retries;
 uint64_t                                   g_retry_cookie = 0;
 uint64_t g_calls       = 0;
 uint64_t g_next_object = 0;
-uint64_t g_next_phys   = 0;
 double   g_start_ms    = 0;
 
 std::unordered_map<uint64_t, uint64_t> g_specific; // thread index << 32 | pthread key -> value
@@ -2968,6 +2969,7 @@ struct Vma {
 };
 std::map<uint64_t, Vma> g_vmas;          // by start address; never overlapping
 std::map<uint64_t, std::pair<uint64_t, int>> g_direct; // allocated direct memory: start -> (size, type)
+std::map<uint64_t, uint64_t> g_direct_free = {{0, kDirectMemorySize}}; // free direct memory: start -> size
 uint64_t g_flexible_used = 0;
 uint64_t g_pool_size     = 0, g_pool_committed = 0;
 
@@ -3339,37 +3341,212 @@ Action GetDirectMemorySize(const uint64_t* /*a*/, uint64_t* r) {
 	*r = kDirectMemorySize;
 	return Action::Return;
 }
-// Direct memory is handed out from the bottom up; releasing only forgets the block.
+// Free ranges, merged with their neighbours (AddFreeRange and RemoveFreeRange in
+// src/kernel/memory.cpp).
+void FreeRangeRemove(std::map<uint64_t, uint64_t>& ranges, uint64_t start, uint64_t size) {
+	const uint64_t end = start + size;
+	auto           it  = ranges.upper_bound(start);
+	if (it != ranges.begin()) {
+		--it;
+	}
+	while (it != ranges.end() && it->first < end) {
+		const uint64_t range_start = it->first, range_end = it->first + it->second;
+		if (range_end <= start) {
+			++it;
+			continue;
+		}
+		it = ranges.erase(it);
+		if (range_start < start) {
+			ranges.emplace(range_start, start - range_start);
+		}
+		if (end < range_end) {
+			it = ranges.emplace(end, range_end - end).first;
+		}
+	}
+}
+void FreeRangeAdd(std::map<uint64_t, uint64_t>& ranges, uint64_t start, uint64_t size) {
+	uint64_t end  = start + size;
+	auto     next = ranges.lower_bound(start);
+	if (next != ranges.begin()) {
+		auto prev = std::prev(next);
+		if (prev->first + prev->second >= start) {
+			start = prev->first;
+			end   = std::max(end, prev->first + prev->second);
+			next  = ranges.erase(prev);
+		}
+	}
+	while (next != ranges.end() && next->first <= end) {
+		end  = std::max(end, next->first + next->second);
+		next = ranges.erase(next);
+	}
+	ranges.emplace(start, end - start);
+}
+// `pos` rounded up to `alignment` (any value; 0 or 1 leaves it), or false past the end of the
+// address space (GetAlignedPos).
+bool AlignUpTo(uint64_t pos, uint64_t alignment, uint64_t* out) {
+	const uint64_t rem  = alignment > 1 ? pos % alignment : 0;
+	const uint64_t step = rem != 0 ? alignment - rem : 0;
+	if (step > UINT64_MAX - pos) {
+		return false;
+	}
+	*out = pos + step;
+	return true;
+}
+
+// Direct memory, as KytyPS5's PhysicalMemory::Alloc: the first free range in
+// [search_start, search_end) with room for `len` bytes at the alignment. EAGAIN when there is none.
+// Lengths are whole 16 KiB pages.
 uint64_t AllocatePhysical(uint64_t search_start, uint64_t search_end, uint64_t len, uint64_t alignment,
                           int type, uint64_t out) {
-	const uint64_t a     = alignment > kPage16k ? alignment : kPage16k;
-	const uint64_t start = Align(std::max(g_next_phys, search_start), a);
-	if (len == 0 || out == 0 || start + len > std::min(search_end, kDirectMemorySize)) {
-		return len == 0 || out == 0 ? kErrInval : kErrNomem;
+	if (len == 0 || out == 0) {
+		return kErrInval;
 	}
-	g_next_phys = start + Align(len, kPage16k);
-	g_direct[start] = {Align(len, kPage16k), type};
-	return Write64(out, start) ? kOk : kErrInval;
+	len        = Align(len, kPage16k);
+	alignment  = alignment == 0 ? kPage16k : Align(alignment, kPage16k); // ranges stay whole pages
+	search_end = std::min(search_end, kDirectMemorySize);
+	if (search_start >= search_end) {
+		return kErrAgain;
+	}
+	auto it = g_direct_free.upper_bound(search_start);
+	if (it != g_direct_free.begin()) {
+		--it;
+	}
+	for (; it != g_direct_free.end() && it->first < search_end; ++it) {
+		const uint64_t range_end = std::min(it->first + it->second, search_end);
+		uint64_t       pos       = 0;
+		if (!AlignUpTo(std::max(it->first, search_start), alignment, &pos) || pos > range_end ||
+		    len > range_end - pos) {
+			continue;
+		}
+		if (!Write64(out, pos)) {
+			return kErrInval;
+		}
+		FreeRangeRemove(g_direct_free, pos, len);
+		g_direct[pos] = {len, type};
+		return kOk;
+	}
+	return kErrAgain;
+}
+// The checks sceKernelAllocateDirectMemory makes first (AllocateDirectMemory).
+bool BadDirectRequest(uint64_t search_start, uint64_t search_end, uint64_t len, uint64_t alignment) {
+	return static_cast<int64_t>(search_start) < 0 || search_end <= search_start || len == 0 ||
+	       (len & (kPage16k - 1)) != 0 || (alignment & (kPage16k - 1)) != 0;
 }
 Action AllocateDirectMemory(const uint64_t* a, uint64_t* r) { // (start, end, len, align, type, *out)
-	*r = AllocatePhysical(a[0], a[1], a[2], a[3], static_cast<int>(a[4]), a[5]);
+	*r = BadDirectRequest(a[0], a[1], a[2], a[3]) || a[5] == 0
+	         ? kErrInval
+	         : AllocatePhysical(a[0], a[1], a[2], a[3], static_cast<int>(a[4]), a[5]);
 	return Action::Return;
 }
 Action AllocateMainDirectMemory(const uint64_t* a, uint64_t* r) { // (len, align, type, *out)
-	*r = AllocatePhysical(0, kDirectMemorySize, a[0], a[1], static_cast<int>(a[2]), a[3]);
+	*r = BadDirectRequest(0, kDirectMemorySize, a[0], a[1]) || a[3] == 0
+	         ? kErrInval
+	         : AllocatePhysical(0, kDirectMemorySize, a[0], a[1], static_cast<int>(a[2]), a[3]);
 	return Action::Return;
 }
+// The largest free range in [start, end) at the alignment (PhysicalMemory::Available).
 Action AvailableDirectMemorySize(const uint64_t* a, uint64_t* r) { // (start, end, align, *addr, *size)
-	const uint64_t start = Align(std::max(g_next_phys, a[0]), a[2] > kPage16k ? a[2] : kPage16k);
-	const uint64_t end   = std::min(a[1], kDirectMemorySize);
-	*r = Write64(a[3], start) && Write64(a[4], end > start ? end - start : 0) ? kOk : kErrInval;
+	if (a[3] == 0 || a[4] == 0) {
+		*r = kErrInval;
+		return Action::Return;
+	}
+	Write64(a[3], 0);
+	Write64(a[4], 0);
+	if (static_cast<int64_t>(a[0]) < 0 || static_cast<int64_t>(a[1]) < 0) {
+		*r = kErrInval;
+		return Action::Return;
+	}
+	const uint64_t end       = std::min(a[1], kDirectMemorySize);
+	uint64_t       best_addr = 0, best_size = 0;
+	auto           it        = g_direct_free.upper_bound(a[0]);
+	if (it != g_direct_free.begin()) {
+		--it;
+	}
+	for (; a[0] < end && it != g_direct_free.end() && it->first < end; ++it) {
+		const uint64_t range_end = std::min(it->first + it->second, end);
+		uint64_t       pos       = 0;
+		if (AlignUpTo(std::max(it->first, a[0]), a[2], &pos) && pos < range_end && range_end - pos > best_size) {
+			best_addr = pos;
+			best_size = range_end - pos;
+		}
+	}
+	if (best_size == 0) {
+		*r = kErrNomem;
+		return Action::Return;
+	}
+	Write64(a[3], best_addr);
+	Write64(a[4], best_size);
+	*r = kOk;
 	return Action::Return;
+}
+// Takes [start, start + len) of direct memory back (PhysicalMemory::Release): the blocks it
+// covers are cut to what is left of them, the range is free again, and every mapping of it is
+// unmapped, as UnmapMemoryOwners does. A checked release fails with ENOENT, changing nothing,
+// when part of the range isn't allocated; an unchecked one skips those parts.
+uint64_t ReleasePhysical(uint64_t start, uint64_t len, bool checked) {
+	if (static_cast<int64_t>(start) < 0 || (start & (kPage16k - 1)) != 0 || (len & (kPage16k - 1)) != 0) {
+		return kErrInval;
+	}
+	if (len == 0) {
+		return kOk;
+	}
+	const uint64_t end = start + len;
+	auto           it  = g_direct.upper_bound(start);
+	if (it != g_direct.begin() && std::prev(it)->first + std::prev(it)->second.first > start) {
+		--it;
+	}
+	if (checked) {
+		uint64_t covered = start;
+		for (auto c = it; c != g_direct.end() && c->first < end; ++c) {
+			if (c->first > covered) {
+				return kErrNoent;
+			}
+			covered = std::max(covered, c->first + c->second.first);
+		}
+		if (covered < end) {
+			return kErrNoent;
+		}
+	}
+	std::vector<std::pair<uint64_t, uint64_t>> freed; // parts that were allocated
+	while (it != g_direct.end() && it->first < end) {
+		const uint64_t b_start = it->first, b_end = it->first + it->second.first;
+		const int      type    = it->second.second;
+		it                     = g_direct.erase(it);
+		if (b_start < start) {
+			g_direct[b_start] = {start - b_start, type};
+		}
+		if (end < b_end) {
+			it = g_direct.emplace(end, std::make_pair(b_end - end, type)).first;
+		}
+		const uint64_t lo = std::max(b_start, start), hi = std::min(b_end, end);
+		FreeRangeAdd(g_direct_free, lo, hi - lo);
+		freed.emplace_back(lo, hi);
+	}
+	// Mappings of the freed memory go away with it.
+	std::vector<std::pair<uint64_t, uint64_t>> unmap; // virtual start, size
+	for (const auto& [va, v]: g_vmas) {
+		if (v.kind != VmaKind::Direct) {
+			continue;
+		}
+		for (const auto& [lo, hi]: freed) {
+			const uint64_t from = std::max(lo, v.offset), to = std::min(hi, v.offset + v.size);
+			if (from < to) {
+				unmap.emplace_back(va + (from - v.offset), to - from);
+			}
+		}
+	}
+	for (const auto& [va, size]: unmap) {
+		VmaRemove(va, size);
+		kyty_cpu_unmap(va, size);
+	}
+	return kOk;
 }
 Action ReleaseDirectMemory(const uint64_t* a, uint64_t* r) { // (start, len)
-	for (auto it = g_direct.lower_bound(a[0]); it != g_direct.end() && it->first < a[0] + a[1];) {
-		it = g_direct.erase(it);
-	}
-	*r = kOk;
+	*r = ReleasePhysical(a[0], a[1], false);
+	return Action::Return;
+}
+Action CheckedReleaseDirectMemory(const uint64_t* a, uint64_t* r) { // (start, len)
+	*r = ReleasePhysical(a[0], a[1], true);
 	return Action::Return;
 }
 // sceKernelDirectMemoryQuery(offset, flags, {int64 start, end; int type}*, info_size)
@@ -3445,13 +3622,21 @@ Action BatchMap2(const uint64_t* a, uint64_t* r) { // (entries, num, int* num_ou
 // Memory pools: Expand adds direct memory to the pool, Reserve sets addresses aside, Commit maps
 // pool memory there and Decommit takes it away again.
 Action MemoryPoolExpand(const uint64_t* a, uint64_t* r) { // (start, end, len, align, int64* out)
-	if (a[2] == 0 || (a[2] & 0xffff) != 0 || a[4] == 0) {
+	const uint64_t align = a[3];
+	if (static_cast<int64_t>(a[0]) < 0 || a[1] <= a[0] || a[2] == 0 || (a[2] & 0xffff) != 0 || a[4] == 0 ||
+	    (align != 0 && ((align & (align - 1)) != 0 || (align & 0xffff) != 0))) {
 		*r = kErrInval;
 		return Action::Return;
 	}
-	*r = AllocatePhysical(a[0], a[1], a[2], a[3] != 0 ? a[3] : 0x10000, 0, a[4]);
+	if (a[1] - a[0] < a[2]) {
+		*r = kErrNomem;
+		return Action::Return;
+	}
+	*r = AllocatePhysical(a[0], a[1], a[2], align != 0 ? align : 0x10000, 0, a[4]);
 	if (*r == kOk) {
 		g_pool_size += a[2];
+	} else if (*r == kErrAgain) {
+		*r = kErrNomem; // KernelMemoryPoolExpand
 	}
 	return Action::Return;
 }
@@ -4824,7 +5009,7 @@ const std::map<std::string, Handler>& Table() {
 	    {"B+vc2AO2Zrc", AllocateMainDirectMemory},   // sceKernelAllocateMainDirectMemory
 	    {"C0f7TJcbfac", AvailableDirectMemorySize},  // sceKernelAvailableDirectMemorySize
 	    {"MBuItvba6z8", ReleaseDirectMemory},        // sceKernelReleaseDirectMemory
-	    {"hwVSPCmp5tM", ReleaseDirectMemory},        // sceKernelCheckedReleaseDirectMemory
+	    {"hwVSPCmp5tM", CheckedReleaseDirectMemory}, // sceKernelCheckedReleaseDirectMemory
 	    {"BHouLQzh0X0", DirectMemoryQuery},          // sceKernelDirectMemoryQuery
 	    {"L-Q3LEjIbgA", MapDirect},                  // sceKernelMapDirectMemory
 	    {"NcaWUxfMNIQ", MapNamedDirect},             // sceKernelMapNamedDirectMemory
@@ -5101,9 +5286,9 @@ void Reset(const Context& ctx) {
 	g_next_object = kObjectHeap;
 	g_object_mapped = kObjectHeap;
 	g_free_objects.clear();
-	g_next_phys   = 0;
 	g_vmas.clear();
 	g_direct.clear();
+	g_direct_free = {{0, kDirectMemorySize}};
 	g_flexible_used = 0;
 	g_pool_size = g_pool_committed = 0;
 	g_prt_apertures = {};
@@ -5335,6 +5520,13 @@ void ExitCurrentThread(uint64_t retval) {
 
 bool CurrentIsMain() {
 	return g_cur == 0;
+}
+
+bool HasMappedMemory(uint64_t addr) {
+	const auto* v = VmaFind(addr);
+	return v != nullptr && !v->second.prt &&
+	       (v->second.kind == VmaKind::Flexible || v->second.kind == VmaKind::Direct ||
+	        v->second.kind == VmaKind::Pooled || v->second.kind == VmaKind::Stack);
 }
 
 std::string CurrentThreadName() {
@@ -5874,7 +6066,9 @@ uint64_t AmmUnmap(uint64_t va, uint64_t size) {
 }
 uint64_t AllocateDirect(uint64_t search_start, uint64_t search_end, uint64_t len, uint64_t align, int type,
                         uint64_t out) {
-	return AllocatePhysical(search_start, search_end, len, align, type, out);
+	return BadDirectRequest(search_start, search_end, len, align) || out == 0
+	           ? kErrInval
+	           : AllocatePhysical(search_start, search_end, len, align, type, out);
 }
 
 uint64_t CallCount() {

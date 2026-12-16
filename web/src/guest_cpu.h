@@ -120,6 +120,10 @@ uint32_t kyty_jit_translate(uint64_t addr, uint32_t size, uint32_t write);
 int      kyty_jit_compile(uint64_t ip, int32_t* entry);
 // Lets the run loop enter region `fn` at block `entry` when it reaches `ip`.
 void     kyty_jit_add_entry(uint64_t ip, int32_t fn, int32_t entry);
+// Whether translated code was made from guest memory in [addr, addr + size) (64 KiB pieces), and
+// forgetting that once every translation is dropped.
+int      kyty_jit_code_in(uint64_t addr, uint64_t size);
+void     kyty_jit_forget_code(void);
 // Whether some region can already be entered at `ip`.
 int      kyty_jit_has_entry(uint64_t ip);
 // The region that can be entered at `ip`, or 0.

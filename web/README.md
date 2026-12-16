@@ -140,7 +140,10 @@ into straight-line blocks that end at control flow, analyze liveness, and emit r
   Blink's register file in linear memory (the upper halves of the ymm registers too).
 - **Memory** goes through a 4096-entry TLB (guest page to host page) checked inline. A miss calls
   back into Blink's page tables. An access that would fault or crosses a page leaves the region at
-  that instruction, and the interpreter runs it, so faults stay precise.
+  that instruction, and the interpreter runs it, so faults stay precise. A change to the memory
+  map (map, unmap, protect) clears the TLB, but drops the translated code only when the range
+  held some (the translator keeps the 64 KiB pieces its regions were made from): games map fresh
+  memory all the time, and NHL's allocation loop ran interpreted while every map dropped it all.
 - **Flags** are only computed when a later instruction can read them, in Blink's format,
   including lazy parity. Liveness runs backwards over the whole region: flags are live at the end
   of a block only if a block it may go to next reads them before writing them, and wherever the
@@ -395,6 +398,17 @@ flexible memory. Also there: `ReserveVirtualRange` (reserved pages fault until m
 PRT apertures and page table stats. Mapped memory is always fresh: two mappings of the same direct
 memory don't share pages yet.
 
+Direct memory is 12 GiB, KytyPS5's size for a PS5 game (its 12800 MiB budget less the 64 MiB
+cache and the flexible memory), handed out like its `PhysicalMemory`: the first free range in the
+search window that fits at the alignment, `EAGAIN` when none does, and released ranges (whole
+blocks or parts of them) are free again and merged with their neighbours. A release unmaps every
+mapping of that memory, and a checked release refuses with `ENOENT` when part of the range isn't
+allocated. Only touched pages take memory in the browser, which can grow to 4 GB
+(`-sMAXIMUM_MEMORY=4GB`; Emscripten's default stops at 2 GB). When it runs out, the guest gets a
+bad memory access on memory it mapped, and the crash report says the browser most likely ran out
+of memory. It also says when a game stopped itself with `int 0x41`, the abort PS5 games use on a
+fatal error.
+
 **Modules.** `sceKernelGetModuleInfoForUnwind` gives libc's unwinder a module's name,
 `eh_frame_hdr`, `eh_frame` and loaded range, which C++ exceptions need. `GetModuleInfoFromAddr`,
 `GetModuleInfo`, `GetModuleList` and `sceKernelDlsym` (by symbol name, hashed to a NID as KytyPS5
@@ -564,10 +578,14 @@ calls `pthread_once` twice and calls `__error`; `tests/hle_test.mjs` checks the 
 the file in memory and once read on demand.
 
 `guest/kernel_test.c` is a C program that looks up libkernel functions by NID at run time (through
-a sixth HLE call, `resolve`) and checks 207 results: thread attributes and user stacks,
+a sixth HLE call, `resolve`) and checks 266 results: thread attributes and user stacks,
 per-thread keys, mutexes, conditions, rwlocks, semaphores, `SyncOnAddress`, `_umtx_op`, timer
-events, time zones, `mmap`, `argc`/`argv`, file and directory calls, and `sceKernelAio` reads
-(some in the background) and writes. `tests/kernel_test.mjs`
+events, time zones, `mmap`, direct memory (allocation in a window, reuse after a release, partial
+and checked releases, releases unmapping, the requests the kernel refuses), translated code kept
+when fresh memory is mapped and dropped when its own memory is replaced, `argc`/`argv`, file and
+directory calls, and `sceKernelAio` reads (some in the background) and writes.
+`guest/big_memory_test.c` maps 2.5 GiB of direct memory and touches every page, so the browser's
+memory grows past 2 GB, and reads it back with translated code (it needs about 3 GB of RAM). `tests/kernel_test.mjs`
 runs it with the translator and the interpreter and names any function it reaches that isn't
 implemented. `guest/system_test.c` does the same for the other system libraries (210 checks:
 the services, PlayGo, Sysmodule, Rtc, NetCtl and NpManager callbacks into the program, sockets,
@@ -630,6 +648,7 @@ node web/tests/kernel_test.mjs pad_test.elf
 node web/tests/kernel_test.mjs media_test.elf
 node web/tests/kernel_test.mjs misc_test.elf
 node web/tests/kernel_test.mjs fiber_test.elf
+node web/tests/kernel_test.mjs big_memory_test.elf  # needs about 3 GB of RAM
 python3 web/guest/make_video_test.py /tmp/videotest && node web/tests/video_test.mjs /tmp/videotest
 python3 web/guest/make_gpu_test.py /tmp/gputest && node web/tests/gpu_test.mjs /tmp/gputest
 python3 web/guest/make_audio_test.py /tmp/audiotest && node web/tests/audio_test.mjs /tmp/audiotest

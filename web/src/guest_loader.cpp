@@ -1272,6 +1272,13 @@ emscripten::val CrashReport() {
 	o.set("faultAddress", Hex(kyty_cpu_fault_addr()));
 	o.set("faultWhere", DescribeAddress(kyty_cpu_fault_addr()));
 	o.set("thread", WebHle::CurrentThreadName());
+	// A bad access to memory the program has mapped, where Blink has no page, means Blink
+	// couldn't get memory to back it: the browser ran out.
+	const uint64_t fault = kyty_cpu_fault_addr();
+	o.set("outOfMemory", sig == 11 && fault != ip && kyty_cpu_query(fault) < 0 && WebHle::HasMappedMemory(fault));
+	// `int 0x41` is how PS5 programs abort on a fatal error of their own.
+	uint8_t op[2] = {};
+	o.set("gameAbort", kyty_cpu_read(ip, op, 2) == 0 && op[0] == 0xcd && op[1] == 0x41);
 
 	uint8_t     bytes[16];
 	std::string hex;

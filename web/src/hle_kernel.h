@@ -71,6 +71,9 @@ void FiberEntryReturned();
 bool CurrentIsMain();
 // The current thread's name and number (1 is the main thread), for crash reports.
 std::string CurrentThreadName();
+// Whether the program mapped memory at `addr` (flexible, direct, pooled or a thread stack), as
+// opposed to a range it only reserved, for crash reports.
+bool HasMappedMemory(uint64_t addr);
 void MarkBlocked(bool blocked);
 struct ThreadStats {
 	int running = 0, blocked = 0, sleeping = 0, finished = 0;

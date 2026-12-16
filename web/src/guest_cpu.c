@@ -197,6 +197,17 @@ static void JitFlush(void) {
 	g_jit_translated  = 0;
 	g_jit_interpreted = 0;
 	g_jit_inline      = 0;
+	kyty_jit_forget_code();
+}
+
+// The memory map changed in [vaddr, vaddr + size): host pages may have moved, so the TLB starts
+// over, but translations are only dropped when some were made from that range. Mapping fresh
+// memory, which games do all the time, keeps them.
+static void JitMemoryChanged(uint64_t vaddr, uint64_t size) {
+	memset(g_jit_tlb, 0, sizeof(g_jit_tlb));
+	if (kyty_jit_code_in(vaddr, size)) {
+		JitFlush();
+	}
 }
 
 void kyty_cpu_set_jit(int enabled) {
@@ -411,7 +422,7 @@ static int HostProt(int prot) {
 }
 
 int kyty_cpu_map(uint64_t vaddr, uint64_t size, int prot) {
-	JitFlush();
+	JitMemoryChanged(vaddr, size);
 	return ReserveVirtual(g_cpu->system, (i64)vaddr, (i64)size, SetProtection(HostProt(prot)), -1,
 	                      0, false, false) == (i64)vaddr
 	           ? 0
@@ -419,12 +430,12 @@ int kyty_cpu_map(uint64_t vaddr, uint64_t size, int prot) {
 }
 
 int kyty_cpu_unmap(uint64_t vaddr, uint64_t size) {
-	JitFlush();
+	JitMemoryChanged(vaddr, size);
 	return FreeVirtual(g_cpu->system, (i64)vaddr, (i64)size) == 0 ? 0 : -1;
 }
 
 int kyty_cpu_protect(uint64_t vaddr, uint64_t size, int prot) {
-	JitFlush();
+	JitMemoryChanged(vaddr, size);
 	return ProtectVirtual(g_cpu->system, (i64)vaddr, (i64)size, HostProt(prot), false) == 0 ? 0
 	                                                                                        : -1;
 }

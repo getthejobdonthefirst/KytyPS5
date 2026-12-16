@@ -199,6 +199,18 @@ static Fn K(const char* nid) {
 #define FSYNC              "fTx66l5iWIA"
 #define REACHABLE          "uWyW3v98sU4"
 #define MMAP               "BPE9s9vQQXo"
+#define DMEM_SIZE          "pO96TwzOm5E"
+#define DMEM_ALLOC         "rTXw65xmLIA"
+#define DMEM_ALLOC_MAIN    "B+vc2AO2Zrc"
+#define DMEM_AVAILABLE     "C0f7TJcbfac"
+#define DMEM_RELEASE       "MBuItvba6z8"
+#define DMEM_CHECKED_RELEASE "hwVSPCmp5tM"
+#define DMEM_QUERY         "BHouLQzh0X0"
+#define DMEM_MAP           "L-Q3LEjIbgA"
+#define POOL_EXPAND        "qCSfqDILlns"
+#define QUERY_PROTECTION   "WFcfL2lzido"
+#define MAP_FLEXIBLE       "IWIBBdTHit4"
+#define MUNMAP             "cQke9UuBQOk"
 #define INET_PTON          "4n51s0zEf0c"
 #define INET_NTOP          "5jRCs2axtr4"
 #define AIO_INIT_IMPL      "vYU8P9Td2Zo"
@@ -220,6 +232,8 @@ static Fn K(const char* nid) {
 #define K_EDEADLK   0x8002000B
 #define K_EBUSY     0x80020010
 #define K_EINVAL    0x80020016
+#define K_ENOMEM    0x8002000C
+#define K_EACCES    0x8002000D
 #define K_EROFS     0x8002001E
 #define K_EAGAIN    0x80020023
 #define K_ETIMEDOUT 0x8002003C
@@ -603,6 +617,129 @@ static void TestMisc(void) {
 	EXPECT_INT("inet_pton rejects", C3(INET_PTON, 2, "1.2.3", ip), 0);
 }
 
+// --- Direct memory ---
+
+// The block holding `offset` (DirectMemoryQuery): 0 and its start, end and type, or the error.
+static int QueryDirect(u64 offset, u64* start, u64* end, int* type) {
+	u8 info[24];
+	const int r = (int)C4(DMEM_QUERY, offset, 0, info, 24);
+	*start = *(u64*)info;
+	*end   = *(u64*)(info + 8);
+	*type  = *(int*)(info + 16);
+	return r;
+}
+
+static void TestDirectMemory(void) {
+	// A window of its own, far above anything else the program allocates.
+	const u64 W = 0x100000000ull, W_END = W + 0x100000;
+	EXPECT_EQ("GetDirectMemorySize", C0(DMEM_SIZE), 12288ull << 20);
+	u64 a = 0, b = 0, c = 0, start = 0, end = 0;
+	int type = 0;
+	EXPECT_INT("AllocateDirectMemory", C6(DMEM_ALLOC, W, W_END, 0x40000, 0x40000, 3, &a), 0);
+	EXPECT_EQ("first block at the window's start", a, W);
+	EXPECT_INT("AllocateDirectMemory again", C6(DMEM_ALLOC, W, W_END, 0x40000, 0, 3, &b), 0);
+	EXPECT_EQ("second block after it", b, W + 0x40000);
+	EXPECT_INT("DirectMemoryQuery", QueryDirect(b + 0x100, &start, &end, &type), 0);
+	EXPECT("DirectMemoryQuery block", start == b && end == b + 0x40000 && type == 3);
+	EXPECT_INT("ReleaseDirectMemory", C2(DMEM_RELEASE, a, 0x40000), 0);
+	EXPECT_INT("DirectMemoryQuery of released memory", QueryDirect(a, &start, &end, &type), K_EACCES);
+	EXPECT_INT("AllocateDirectMemory after a release", C6(DMEM_ALLOC, W, W_END, 0x40000, 0, 1, &a), 0);
+	EXPECT_EQ("released memory is used again", a, W);
+	EXPECT_INT("AllocateDirectMemory, window full", C6(DMEM_ALLOC, W, W_END, 0x100000, 0, 0, &c), K_EAGAIN);
+	u64 avail = 0, avail_size = 0;
+	EXPECT_INT("AvailableDirectMemorySize", C5(DMEM_AVAILABLE, W, W_END, 0, &avail, &avail_size), 0);
+	EXPECT("largest free range", avail == W + 0x80000 && avail_size == 0x80000);
+	EXPECT_INT("AvailableDirectMemorySize aligned", C5(DMEM_AVAILABLE, W, W_END, 0x100000, &avail, &avail_size), K_ENOMEM);
+
+	// Releasing part of a block keeps the rest; a checked release wants every page allocated.
+	EXPECT_INT("AllocateDirectMemory 48 KiB", C6(DMEM_ALLOC, W, W_END, 0xc000, 0, 2, &c), 0);
+	EXPECT_EQ("48 KiB block", c, W + 0x80000);
+	EXPECT_INT("ReleaseDirectMemory of the middle page", C2(DMEM_RELEASE, c + 0x4000, 0x4000), 0);
+	EXPECT_INT("DirectMemoryQuery of the left part", QueryDirect(c, &start, &end, &type), 0);
+	EXPECT("left part", start == c && end == c + 0x4000 && type == 2);
+	EXPECT_INT("DirectMemoryQuery of the right part", QueryDirect(c + 0x8000, &start, &end, &type), 0);
+	EXPECT("right part", start == c + 0x8000 && end == c + 0xc000 && type == 2);
+	EXPECT_INT("CheckedReleaseDirectMemory of free memory", C2(DMEM_CHECKED_RELEASE, c + 0x4000, 0x4000), K_ENOENT);
+	EXPECT_INT("CheckedReleaseDirectMemory over a gap", C2(DMEM_CHECKED_RELEASE, c, 0xc000), K_ENOENT);
+	EXPECT_INT("a refused checked release changes nothing", QueryDirect(c, &start, &end, &type), 0);
+	EXPECT_INT("ReleaseDirectMemory over a gap", C2(DMEM_RELEASE, c, 0xc000), 0);
+	EXPECT_INT("both parts released", QueryDirect(c + 0x8000, &start, &end, &type), K_EACCES);
+	EXPECT_INT("CheckedReleaseDirectMemory", C2(DMEM_CHECKED_RELEASE, b, 0x40000), 0);
+
+	// Released memory is unmapped too.
+	u64 va = 0;
+	EXPECT_INT("AllocateDirectMemory 16 KiB", C6(DMEM_ALLOC, W, W_END, 0x4000, 0, 0, &c), 0);
+	EXPECT_INT("MapDirectMemory", C6(DMEM_MAP, &va, 0x4000, 3, 0, c, 0), 0);
+	if (va != 0) {
+		*(volatile u8*)va = 5;
+	}
+	u64 m_start = 0, m_end = 0;
+	int prot = 0;
+	EXPECT_INT("QueryMemoryProtection of the mapping", C4(QUERY_PROTECTION, va, &m_start, &m_end, &prot), 0);
+	EXPECT_INT("ReleaseDirectMemory of mapped memory", C2(DMEM_RELEASE, c, 0x4000), 0);
+	EXPECT_INT("the mapping went with it", C4(QUERY_PROTECTION, va, &m_start, &m_end, &prot), K_EACCES);
+
+	// Requests the kernel refuses.
+	EXPECT_INT("AllocateDirectMemory, odd length", C6(DMEM_ALLOC, W, W_END, 0x1000, 0, 0, &c), K_EINVAL);
+	EXPECT_INT("AllocateDirectMemory, odd alignment", C6(DMEM_ALLOC, W, W_END, 0x4000, 0x1000, 0, &c), K_EINVAL);
+	EXPECT_INT("AllocateDirectMemory, empty window", C6(DMEM_ALLOC, W_END, W, 0x4000, 0, 0, &c), K_EINVAL);
+	EXPECT_INT("AllocateMainDirectMemory, odd length", C4(DMEM_ALLOC_MAIN, 0x2000, 0, 0, &c), K_EINVAL);
+	EXPECT_INT("ReleaseDirectMemory, odd start", C2(DMEM_RELEASE, W + 0x1000, 0x4000), K_EINVAL);
+	EXPECT_INT("MemoryPoolExpand, odd alignment", C5(POOL_EXPAND, W, W_END, 0x10000, 0x30000, &c), K_EINVAL);
+	EXPECT_INT("MemoryPoolExpand, small window", C5(POOL_EXPAND, W, W + 0x8000, 0x10000, 0, &c), K_ENOMEM);
+	EXPECT_INT("MemoryPoolExpand", C5(POOL_EXPAND, W, W_END, 0x10000, 0, &c), 0);
+	EXPECT("pool memory in the window", c >= W && c + 0x10000 <= W_END && (c & 0xffff) == 0);
+}
+
+// --- Code and the memory map ---
+
+// The harness answers this print with the number of regions the translator has made (0 with the
+// interpreter alone).
+static u64 JitRegions(void) {
+	return ((u64 (*)(const char*))IMPORTS->print)("@jit-regions");
+}
+static u64 Spin(u64 n) {
+	u64 s = 0;
+	for (u64 i = 0; i < n; i++) s += i ^ (s >> 3);
+	return s;
+}
+static u64 CallCode(u64 fn, int times) {
+	u64 s = 0;
+	for (int i = 0; i < times; i++) s += ((u64 (*)(void))fn)();
+	return s;
+}
+static void WriteReturn(u64 at, u8 value) { // mov eax, value; ret
+	u8* code = (u8*)at;
+	code[0] = 0xb8, code[1] = value, code[2] = code[3] = code[4] = 0, code[5] = 0xc3;
+}
+
+static void TestCodeAndMemoryMap(void) {
+	// Mapping fresh memory leaves the translated code alone: Spin's loop isn't translated again.
+	const u64 first = Spin(20000);
+	const u64 before = JitRegions();
+	u64 va = 0;
+	const int mapped = (int)C4(MAP_FLEXIBLE, &va, 0x4000, 3, 0);
+	const u64 second = Spin(20000);
+	const u64 after  = JitRegions();
+	EXPECT_INT("MapFlexibleMemory", mapped, 0);
+	EXPECT_EQ("Spin", second, first);
+	EXPECT_EQ("mapping fresh memory keeps translated code", after - before, 0);
+	EXPECT_INT("munmap", C2(MUNMAP, va, 0x4000), 0);
+
+	// Code replaced through the memory map runs as the new code, not as the old translation.
+	u64 code = 0;
+	EXPECT_INT("MapFlexibleMemory for code", C4(MAP_FLEXIBLE, &code, 0x4000, 7, 0), 0);
+	WriteReturn(code, 1);
+	EXPECT_EQ("code in mapped memory", CallCode(code, 200), 200);
+	EXPECT_INT("munmap of the code", C2(MUNMAP, code, 0x4000), 0);
+	u64 again = code;
+	EXPECT_INT("MapFlexibleMemory at the same place", C4(MAP_FLEXIBLE, &again, 0x4000, 7, 0x10), 0);
+	EXPECT_EQ("same address", again, code);
+	WriteReturn(code, 2);
+	EXPECT_EQ("the new code runs", CallCode(code, 200), 400);
+	EXPECT_INT("munmap of the new code", C2(MUNMAP, code, 0x4000), 0);
+}
+
 // --- Files and directories ---
 
 static int FindName(const u8* buf, int len, const char* name) {
@@ -835,6 +972,8 @@ static void RunAll(void) {
 	TestSyncOnAddress();
 	TestTimers();
 	TestMisc();
+	TestDirectMemory();
+	TestCodeAndMemoryMap();
 	TestFiles();
 	TestAio();
 	PutDec((u64)g_checks);
