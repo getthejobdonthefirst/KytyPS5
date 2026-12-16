@@ -186,6 +186,9 @@ Action SysmoduleLoad(uint16_t id, uint64_t* r) {
 	}
 	uint64_t     result = 0;
 	const Action act    = LoadModuleThenReturn(path, 0, &result);
+	if (act == Action::Wait) {
+		return act; // the module is read from the picked folder first, then the call runs again
+	}
 	if (act == Action::Return && result != 0) {
 		return Ret(r, static_cast<int64_t>(result)); // the module couldn't be loaded
 	}
@@ -1373,6 +1376,7 @@ HLE(NpHasSignedUp) { // (user_id, bool*)
 constexpr uint32_t kNetErrBase         = 0x80410100u; // + errno
 constexpr int      kNetEinval          = 22;
 constexpr int      kNetEbadf           = 9;
+constexpr int      kNetEfault          = 14;
 constexpr int      kNetEwouldblock     = 35;
 constexpr int      kNetEnetunreach     = 51;
 constexpr int      kNetEnetdown        = 50;
@@ -1422,8 +1426,24 @@ HLE(NetGetsockopt) { // (s, level, name, void* val, uint32_t* len): zeros
 	}
 	return Ret(r, 0);
 }
-HLE(NetEpollWait) { // (eid, events*, max, timeout): no events
-	return Ret(r, 0);
+// (eid, events*, max, timeout in microseconds): no event ever comes here, so as in KytyPS5's
+// EpollWait with nothing to report, the call returns 0 once the timeout has passed, and the thread
+// sleeps until then instead of polling again at once. A wait without a timeout (-1) returns after
+// a second, which lets a loop around it go on.
+HLE(NetEpollWait) {
+	const auto timeout = static_cast<int32_t>(a[3]);
+	if (a[1] == 0) {
+		return NetFail(kNetEfault, r);
+	}
+	if (static_cast<int32_t>(a[2]) <= 0 || timeout < -1) {
+		return NetFail(kNetEinval, r);
+	}
+	*r = 0;
+	if (timeout == 0) {
+		return Action::Return;
+	}
+	SleepUntilUs(ElapsedUs() + (timeout < 0 ? 1000000u : static_cast<uint32_t>(timeout)));
+	return Action::Yield;
 }
 HLE(NetResolverStart) { // StartNtoa(rid, host, addr*, ...), StartNtoaMultipleRecords(rid, host, info*, ...)
 	if (a[1] == 0 || a[2] == 0) {

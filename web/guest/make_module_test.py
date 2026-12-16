@@ -2,6 +2,8 @@
 """Writes a fake game that uses a semaphore, an event flag and sceKernelLoadStartModule.
 
     <out>/eboot.bin                main program, with an 8-byte TLS variable (0x1234)
+    <out>/eboot_sysmodule.bin      the same, loading the module with sceSysmoduleLoadModule(0x115)
+                                   instead, which loads sce_module/libSceNpCppWebApi.prx
     <out>/sce_module/libfoo.prx    a module whose initializer returns 5, with its own TLS variable
                                    (0x5555) and an export, foo, that returns it
 
@@ -28,12 +30,8 @@ from make_link_test import CODE, DATA, TLS, write_elf, rel  # noqa: E402
 
 CREATE_SEMA, WAIT_SEMA, SIGNAL_SEMA = "188x57JYp0g", "Zxa0VhQVTsk", "4czppHBiriw"
 CREATE_EF, WAIT_EF, SET_EF = "BpFoboUJoZU", "JTvBflhYazQ", "IOnSvHzqu6A"
-CREATE_THREAD, LOAD_MODULE = "6UgtwV+0zb4", "wzvqT4UqKX8"
-IMPORTS = [CREATE_SEMA, WAIT_SEMA, SIGNAL_SEMA, CREATE_EF, WAIT_EF, SET_EF, CREATE_THREAD,
-           LOAD_MODULE]
-GOT = {nid: DATA + 8 * i for i, nid in enumerate(IMPORTS)}
+CREATE_THREAD, LOAD_MODULE, SYSMODULE_LOAD = "6UgtwV+0zb4", "wzvqT4UqKX8", "g8cM39EUZ6o"
 FOO = "fooNID00000"
-GOT[FOO] = DATA + 8 * len(IMPORTS)
 TLS_GET_ADDR = "vNe1w4diLCs"
 R_DTPMOD64 = 16
 SEM, EF, THREAD, PAT, RES = (DATA + 0x100 + 8 * i for i in range(5))
@@ -43,6 +41,12 @@ PATH = DATA + 0x140
 def main():
     out = sys.argv[1]
     os.makedirs(os.path.join(out, "sce_module"), exist_ok=True)
+    write_module(out)
+    write_program(os.path.join(out, "eboot.bin"), False)
+    write_program(os.path.join(out, "eboot_sysmodule.bin"), True)
+
+
+def write_module(out):
 
     # libfoo.prx: init returns 5; foo returns libfoo's TLS variable.
     tga_got, tls_index = DATA, DATA + 0x10
@@ -60,6 +64,12 @@ def main():
               symbols=[(FOO + "#A#A", foo, 2), (TLS_GET_ADDR + "#B#B", 0, 2)],
               jmprel=[(tga_got, 2)], rela=[(tls_index, 0, R_DTPMOD64, 0)], init=CODE, tls=(TLS, 8, 8))
 
+
+def write_program(out_path, sysmodule):
+    load = SYSMODULE_LOAD if sysmodule else LOAD_MODULE
+    imports = [CREATE_SEMA, WAIT_SEMA, SIGNAL_SEMA, CREATE_EF, WAIT_EF, SET_EF, CREATE_THREAD, load]
+    GOT = {nid: DATA + 8 * i for i, nid in enumerate(imports)}
+    GOT[FOO] = DATA + 8 * len(imports)
     a = Asm()
     call = b"\xff\x15"
     lea_rdi, lea_rsi, lea_rdx, lea_rcx = (b"\x48\x8d\x3d", b"\x48\x8d\x35", b"\x48\x8d\x15",
@@ -87,10 +97,13 @@ def main():
     a.emit(b"\x45\x31\xc0")                                         # xor r8d, r8d
     a.rip(call, GOT[WAIT_EF])
     a.rip(b"\x4c\x8b\x35", PAT)                                     # mov r14, [pat]
-    a.rip(lea_rdi, PATH)
-    a.emit(b"\x31\xf6\x31\xd2\x31\xc9\x45\x31\xc0")                 # args 0
-    a.rip(lea_r9, RES)
-    a.rip(call, GOT[LOAD_MODULE])
+    if sysmodule:
+        a.emit(b"\xbf\x15\x01\x00\x00")                             # mov edi, 0x115
+    else:
+        a.rip(lea_rdi, PATH)
+        a.emit(b"\x31\xf6\x31\xd2\x31\xc9\x45\x31\xc0")             # args 0
+        a.rip(lea_r9, RES)
+    a.rip(call, GOT[load])
     a.emit(b"\x49\x89\xc4")                                         # mov r12, rax
     a.rip(b"\x8b\x1d", RES)                                         # mov ebx, [res]
     a.rip(call, GOT[FOO])
@@ -111,11 +124,11 @@ def main():
     path = b"/app0/sce_module/libfoo.prx\0"
     data[PATH - DATA:PATH - DATA + len(path)] = path
     data[TLS - DATA:TLS - DATA + 8] = struct.pack("<Q", 0x1234)     # the program's TLS image
-    write_elf(os.path.join(out, "eboot.bin"), 0xFE10, CODE, a.build(), data,
+    write_elf(out_path, 0xFE10, CODE, a.build(), data,
               libs=[("IMPORT_LIB", 0, "libkernel"), ("IMPORT_LIB", 1, "libfoo")],
               modules=[("NEEDED_MODULE", 0, "libkernel"), ("NEEDED_MODULE", 1, "libfoo")],
-              symbols=[(nid + "#A#A", 0, 2) for nid in IMPORTS] + [(FOO + "#B#B", 0, 2)],
-              jmprel=[(GOT[nid], i + 1) for i, nid in enumerate(IMPORTS + [FOO])], tls=(TLS, 8, 8))
+              symbols=[(nid + "#A#A", 0, 2) for nid in imports] + [(FOO + "#B#B", 0, 2)],
+              jmprel=[(GOT[nid], i + 1) for i, nid in enumerate(imports + [FOO])], tls=(TLS, 8, 8))
 
 
 if __name__ == "__main__":

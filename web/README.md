@@ -92,7 +92,8 @@ page no storage, a picked game folder's files are kept only for the visit.
    A guest crash stops the run instead of killing the page. `crashReport()` describes it: the
    module and offset, the instruction's bytes and disassembly (Blink's disassembler), registers,
    the module, segment and page protection at the fault address, likely return addresses found on
-   the stack, and the last 24 system calls with their arguments and results. `run.html` prints it
+   the stack, and the last 24 system calls with their arguments and results (and the path or
+   name given to file, module and symbol calls). `run.html` prints it
    with the names of the functions skipped so far, and its "Copy log" button copies the whole log
    for a bug report. For a program that runs but never draws, the copy adds `activityReport()`:
    the functions called most, and for each thread whether it runs, waits (in which call, on what
@@ -435,7 +436,10 @@ area mapped as it fills; destroyed ones are reused.
 everything loaded so far (new imports get trap stubs from a pre-mapped area of 65,536), and runs
 its initializer through a small guest trampoline that stores the result in `*res` and returns the
 module handle. Like KytyPS5's `RuntimeLinker`, it then retries every relocation that was still
-unresolved in every module, so a program can call into a module it only loads later. Each module
+unresolved in every module, so a program can call into a module it only loads later. A module
+that stayed in the picked folder (anything outside `sce_module` is read on demand) is first read
+whole by the page and put in the browser's file system, then the call runs again; a relative path
+is taken from the game folder. A module that isn't in the game folder is named once in the log. Each module
 has its own TLS block per thread: `__tls_get_addr` finds the module from the `DTPMOD64` value
 (its handle) and copies in that module's TLS image the first time a thread asks.
 
@@ -455,7 +459,8 @@ each following the KytyPS5 function of the same name and registered under the sa
   wasn't started, as on KytyPS5.
 - **Rtc and Random:** dates and ticks, RFC 3339 text, `time_t` and Win32 times, tick arithmetic.
 - **Network and PSN, offline and signed out** (KytyPS5's default): NetCtl reports no connection
-  and calls the game's callbacks once to say so, Net sockets exist but nothing arrives, numeric
+  and calls the game's callbacks once to say so, Net sockets exist but nothing arrives (an epoll
+  wait sleeps for its timeout and reports no events), numeric
   addresses resolve, Ssl and Http create contexts, templates, connections and requests whose
   sending times out, and NpManager answers that the user is signed out, through state callbacks
   and requests. Http2 (`libHttp2.cpp`) has its own contexts, templates and requests with their
@@ -564,9 +569,9 @@ per-thread keys, mutexes, conditions, rwlocks, semaphores, `SyncOnAddress`, `_um
 events, time zones, `mmap`, `argc`/`argv`, file and directory calls, and `sceKernelAio` reads
 (some in the background) and writes. `tests/kernel_test.mjs`
 runs it with the translator and the interpreter and names any function it reaches that isn't
-implemented. `guest/system_test.c` does the same for the other system libraries (203 checks:
+implemented. `guest/system_test.c` does the same for the other system libraries (210 checks:
 the services, PlayGo, Sysmodule, Rtc, NetCtl and NpManager callbacks into the program, sockets,
-Http and its URI parsing, escaping and building, save data with files, parameters, search and
+epoll waits, Http and its URI parsing, escaping and building, save data with files, parameters, search and
 memory, and the dialogs);
 `tests/kernel_test.mjs system_test.elf` runs it. `guest/ampr_test.c` (146 checks) reads files
 through APR command buffers, from the file system and from a lazy file in several background
@@ -601,7 +606,10 @@ switches between two fibers and back to the thread, resumes them, ends one by re
 entry, and checks the values each side gets, their stacks and the states that refuse a call.
 `tests/module_test.mjs` also checks that a
 program can call a function in a module it loads at run time, and that the function's
-`__tls_get_addr` gets the module's own TLS rather than the program's.
+`__tls_get_addr` gets the module's own TLS rather than the program's. It loads the module four
+ways: copied into the browser's file system, left in the picked folder (read whole on demand),
+asked for by a path relative to the game folder, and as the game's own copy of a system module
+that `sceSysmoduleLoadModule` loads.
 
 ```bash
 node web/tests/import_test.mjs

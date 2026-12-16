@@ -457,6 +457,13 @@ function skipMissingImport(i) {
 	if (missing.size === 300) log('More missing functions are counted below but not listed.\n');
 }
 
+// The path or name a logged call was given, quoted, with anything unprintable shown as \x..
+function noteText(note) {
+	if (!note) return '';
+	const text = [...note].map((ch) => (ch >= ' ' && ch <= '~' ? ch : `\\x${ch.charCodeAt(0).toString(16).padStart(2, '0')}`)).join('');
+	return ` "${text.length > 160 ? text.slice(0, 160) + '...' : text}"`;
+}
+
 // Where and why the guest crashed: the instruction, registers, likely return addresses and the
 // last system calls. "Copy log" puts it on the clipboard for a bug report.
 function reportCrash() {
@@ -477,7 +484,7 @@ function reportCrash() {
 		for (const c of r.calls) {
 			const d = describeImport(c.import);
 			const result = c.pending ? 'waiting for a file read' : c.result;
-			lines.push(`  ${d.name}(${c.args.join(', ')}) = ${result}${c.handled ? '' : ' (skipped)'}`);
+			lines.push(`  ${d.name}(${c.args.join(', ')}) = ${result}${c.handled ? '' : ' (skipped)'}${noteText(c.note)}`);
 		}
 	}
 	if (missing.size) {
@@ -498,7 +505,7 @@ function describeActivity() {
 	if (a.calls.length) lines.push(`  Most called: ${a.calls.map(([i, n]) => `${describeImport(i).name} ${n}`).join(', ')}`);
 	for (const t of a.threads) {
 		const where = t.import >= 0 ? ` in ${call(t.import, t.args)}, called from ${t.where}` : ` at ${t.where}`;
-		const last = t.last ? `, last ${call(t.last.import, t.last.args)} = ${t.last.result}` : '';
+		const last = t.last ? `, last ${call(t.last.import, t.last.args)} = ${t.last.result}${noteText(t.last.note)}` : '';
 		lines.push(`  Thread ${t.number}${t.name ? ` (${t.name})` : ''}${t.current ? ' [current]' : ''}: ${t.state}${where}` +
 			`${t.detail ? ` ${t.detail}` : ''}; ${t.calls} calls${last}`);
 		if (t.stack.length) lines.push(`    return addresses: ${t.stack.join(', ')}`);
@@ -566,9 +573,10 @@ async function readGameSlice(path, offset, length) {
 }
 
 // The guest is reading a game file that stayed in the picked folder: read that slice, hand it
-// over, and carry on.
+// over, and carry on. A module the program loads is read whole, then the load goes on.
 async function serveRead(gen) {
-	const [path, offset, length] = kyty.pendingRead();
+	const [path, offset, length, whole] = kyty.pendingRead();
+	if (whole) log(`Reading ${path} (${(length / 1048576).toFixed(1)} MB) to load it as a module.\n`);
 	try {
 		const bytes = await readGameSlice(path, offset, length);
 		if (gen !== generation) return;

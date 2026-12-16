@@ -18,6 +18,7 @@
 #include <cinttypes>
 #include <filesystem>
 #include <map>
+#include <set>
 #include <memory>
 #include <cstdio>
 #include <cstring>
@@ -524,7 +525,11 @@ constexpr uint32_t kMaxStubs = 0x10000;
 
 // sceKernelLoadStartModule: load, link against everything loaded so far, report the initializer.
 uint64_t LoadModuleAtRuntime(const std::string& path, uint64_t* init, uint64_t* handle) {
-	if (!std::filesystem::exists(path)) {
+	if (std::error_code ec; !std::filesystem::exists(path, ec)) {
+		static std::set<std::string> reported;
+		if (reported.insert(path).second) {
+			std::printf("The program loads the module %s, which is not in the game folder.\n", path.c_str());
+		}
 		return 0x80020002u; // ENOENT
 	}
 	for (size_t i = 0; i < g_linker->modules.size(); i++) {
@@ -718,15 +723,17 @@ std::string SegmentList(const Module& m) {
 
 // The last system calls the guest made, for crash reports.
 struct CallRecord {
-	uint32_t import = 0; // index into g_imports
-	uint64_t args[4] {};
-	uint64_t result  = 0;
-	bool     handled = false; // the browser build ran it (else it was skipped, returning 0)
-	bool     pending = false; // waiting on a file read
+	uint32_t    import = 0; // index into g_imports
+	uint64_t    args[4] {};
+	uint64_t    result  = 0;
+	bool        handled = false; // the browser build ran it (else it was skipped, returning 0)
+	bool        pending = false; // waiting on a file read
+	std::string note;            // the path or name it was given (WebHle::NoteCall), if any
 };
 constexpr size_t        kCallHistory = 24;
 std::vector<CallRecord> g_calls; // ring buffer
 size_t                  g_calls_next = 0;
+uint32_t                g_wait_stub  = 0; // the stub of the call waiting on a file read
 
 // How often each import was called (a call that blocked counts once, when it finishes), and each
 // thread's call count and last call, for the report of what the program is doing.
@@ -745,6 +752,7 @@ void RecordCall(uint32_t import, const uint64_t* args, uint64_t result, bool han
 	c.result  = result;
 	c.handled = handled;
 	c.pending = pending;
+	c.note    = WebHle::TakeCallNote();
 	if (g_calls.size() < kCallHistory) {
 		g_calls.push_back(c);
 	} else {
@@ -1042,9 +1050,12 @@ int RunGuest(double budget) {
 				WebHle::MarkBlocked(action == WebHle::Action::Block);
 				if (action != WebHle::Action::Block) {
 					RecordCall(index - kFirstImportStub, args, result, true, action == WebHle::Action::Wait);
+				} else {
+					WebHle::TakeCallNote(); // recorded when the call finally returns
 				}
 				switch (action) {
 					case WebHle::Action::Wait:
+						g_wait_stub = index; // for a whole-file read, the call runs again from here
 						return KYTY_CPU_IO_WAIT; // JavaScript reads the data, then calls completeRead
 					case WebHle::Action::Block:
 						// Rerun the call when this thread gets the CPU again.
@@ -1209,6 +1220,7 @@ emscripten::val ActivityReport() {
 			}
 			last.set("args", last_args);
 			last.set("result", Hex(tc->last.result));
+			last.set("note", tc->last.note);
 			e.set("last", last);
 		}
 		threads.call<void>("push", e);
@@ -1313,6 +1325,7 @@ emscripten::val CrashReport() {
 		e.set("result", Hex(c.result));
 		e.set("handled", c.handled);
 		e.set("pending", c.pending);
+		e.set("note", c.note);
 		calls.call<void>("push", e);
 	}
 	o.set("calls", calls);
@@ -1337,17 +1350,20 @@ void AddLazyFile(const std::string& path, double size) {
 	WebHle::AddLazyFile(path, static_cast<uint64_t>(size));
 }
 
-// [path, offset, length] of the file read the guest is waiting on, or null.
+// [path, offset, length, whole] of the file read the guest is waiting on, or null. `whole` is
+// true when the whole file is read for a module load.
 emscripten::val PendingRead() {
 	std::string path;
 	uint64_t    offset = 0, length = 0;
-	if (!WebHle::PendingRead(&path, &offset, &length)) {
+	bool        whole  = false;
+	if (!WebHle::PendingRead(&path, &offset, &length, &whole)) {
 		return emscripten::val::null();
 	}
 	auto arr = emscripten::val::array();
 	arr.call<void>("push", path);
 	arr.call<void>("push", static_cast<double>(offset));
 	arr.call<void>("push", static_cast<double>(length));
+	arr.call<void>("push", whole);
 	return arr;
 }
 
@@ -1359,9 +1375,13 @@ emscripten::val IoBuffer(double size) {
 }
 
 bool CompleteRead(double size) {
-	const auto n = std::min<uint64_t>(static_cast<uint64_t>(size), g_io_buffer.size());
-	const bool ok = WebHle::CompleteRead(g_io_buffer.data(), n);
+	const auto n     = std::min<uint64_t>(static_cast<uint64_t>(size), g_io_buffer.size());
+	bool       rerun = false;
+	const bool ok    = WebHle::CompleteRead(g_io_buffer.data(), n, &rerun);
 	std::vector<uint8_t>().swap(g_io_buffer);
+	if (rerun) {
+		kyty_cpu_set_ip(StubAddress(g_wait_stub)); // the file is in place now: make the call again
+	}
 	return ok;
 }
 

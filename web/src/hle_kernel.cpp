@@ -21,6 +21,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -89,8 +90,12 @@ struct PendingIo {
 	bool     pread  = false; // pread doesn't move the file position
 	bool     posix  = false;
 	uint64_t offset = 0, length = 0, buffer = 0;
+	// Set for a whole lazy file that a module load needs in the browser's file system (FetchFirst).
+	std::string fetch;
 };
-PendingIo g_pending;
+PendingIo             g_pending;
+std::set<std::string> g_fetch_failed; // lazy files FetchFirst couldn't store; not tried again
+std::string           g_call_note;    // see NoteCall
 // Reads from lazy files that don't hold up a guest call (Ampr command buffers, sceKernelAio):
 // JavaScript takes each one (TakeBackgroundRead) and hands the data back by id.
 struct BackgroundRead {
@@ -1373,14 +1378,41 @@ constexpr uint64_t kCallThenReturn       = kCode + 0x40; // r8(rdi, rsi, rdx, rc
 // the import stub the frame names, which runs the call again.
 constexpr uint64_t kCallThenRetry        = kCode + 0x60;
 
+// Where a module's file is: a relative path is taken from the game folder.
+std::string ModuleHostPath(const std::string& guest) {
+	return HostPath(!guest.empty() && guest[0] != '/' ? "/app0/" + guest : guest);
+}
+
+// The loader reads a module from the browser's file system, but most game files stay in the
+// picked folder (AddLazyFile). For such a module JavaScript first reads the whole file
+// (PendingRead), CompleteRead puts it in the file system, and the call runs again. False when the
+// file is already there or isn't a game file.
+bool FetchFirst(const std::string& host_path) {
+	uint64_t        size = 0;
+	std::error_code ec;
+	if (!LazyFileSize(host_path, &size) || g_fetch_failed.count(host_path) != 0 ||
+	    std::filesystem::exists(host_path, ec)) {
+		return false;
+	}
+	g_pending        = {};
+	g_pending.active = true;
+	g_pending.fetch  = host_path;
+	g_pending.length = size;
+	return true;
+}
+
 // sceKernelLoadStartModule(path, args, argp, flags, opt, int* res): loads and links the module
 // through the loader, then runs its initializer through a trampoline that stores the result in
 // *res and returns the module handle.
 Action LoadStartModule(const uint64_t* a, uint64_t* r) {
+	const std::string guest = ReadString(a[0]);
+	const std::string path  = ModuleHostPath(guest);
+	NoteCall(guest);
+	if (FetchFirst(path)) {
+		return Action::Wait;
+	}
 	uint64_t init = 0, handle = 0;
-	const uint64_t err = g_ctx.load_module != nullptr
-	                         ? g_ctx.load_module(HostPath(ReadString(a[0])), &init, &handle)
-	                         : kErrNoent;
+	const uint64_t err = g_ctx.load_module != nullptr ? g_ctx.load_module(path, &init, &handle) : kErrNoent;
 	if (err != 0 || init == 0) {
 		if (a[5] != 0) {
 			Write32(a[5], static_cast<uint32_t>(err));
@@ -1536,7 +1568,9 @@ Action GetModuleList(const uint64_t* a, uint64_t* r) {
 
 // sceKernelDlsym(handle, symbol, void** addr) (KernelDlsym)
 Action Dlsym(const uint64_t* a, uint64_t* r) {
-	const uint64_t addr = g_ctx.dlsym != nullptr ? g_ctx.dlsym(static_cast<uint32_t>(a[0]), ReadString(a[1])) : 0;
+	const std::string name = ReadString(a[1]);
+	NoteCall(name);
+	const uint64_t addr = g_ctx.dlsym != nullptr ? g_ctx.dlsym(static_cast<uint32_t>(a[0]), name) : 0;
 	if (a[2] != 0) {
 		Write64(a[2], addr);
 	}
@@ -3946,7 +3980,9 @@ std::vector<uint8_t> ListDir(const std::string& path) {
 	return out;
 }
 uint64_t OpenImpl(const uint64_t* a) {
-	const std::string path  = HostPath(ReadString(a[0]));
+	const std::string guest = ReadString(a[0]);
+	const std::string path  = HostPath(guest);
+	NoteCall(guest);
 	const int         flags = OpenFlags(a[1]);
 	if (auto it = g_lazy.find(path); it != g_lazy.end() && (flags & 3) == O_RDONLY) {
 		g_lazy_fds[g_next_fd] = {path, it->second, 0};
@@ -4151,7 +4187,9 @@ uint64_t WriteStat(bool dir, int64_t size, uint64_t out) {
 	return kyty_cpu_write(out, buf, sizeof(buf)) == 0 ? kOk : kErrInval;
 }
 Action KernelStat(const uint64_t* a, uint64_t* r) {
-	const std::string path = HostPath(ReadString(a[0]));
+	const std::string guest = ReadString(a[0]);
+	const std::string path  = HostPath(guest);
+	NoteCall(guest);
 	struct stat       st {};
 	if (auto it = g_lazy.find(path); it != g_lazy.end()) {
 		*r = WriteStat(false, static_cast<int64_t>(it->second), a[1]);
@@ -5371,27 +5409,67 @@ void AddLazyFile(const std::string& path, uint64_t size) {
 	g_lazy[path] = size;
 }
 
+void NoteCall(std::string note) {
+	g_call_note = std::move(note);
+}
+std::string TakeCallNote() {
+	std::string note;
+	note.swap(g_call_note);
+	return note;
+}
+
 void ClearLazyFiles() {
 	g_lazy.clear();
 }
 
-bool PendingRead(std::string* path, uint64_t* offset, uint64_t* length) {
+bool PendingRead(std::string* path, uint64_t* offset, uint64_t* length, bool* whole) {
 	if (!g_pending.active) {
 		return false;
 	}
-	*path   = g_lazy_fds[g_pending.fd].path;
+	*path   = g_pending.fetch.empty() ? g_lazy_fds[g_pending.fd].path : g_pending.fetch;
 	*offset = g_pending.offset;
 	*length = g_pending.length;
+	if (whole != nullptr) {
+		*whole = !g_pending.fetch.empty();
+	}
 	return true;
 }
 
-bool CompleteRead(const uint8_t* data, uint64_t size) {
+// Writes a game file JavaScript read whole into the browser's file system, where the loader finds
+// it; from then on it is an ordinary file there.
+bool StoreFetchedFile(const std::string& path, const uint8_t* data, uint64_t size) {
+	std::error_code ec;
+	std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
+	FILE* f = std::fopen(path.c_str(), "wb");
+	if (f == nullptr) {
+		return false;
+	}
+	const bool ok = std::fwrite(data, 1, size, f) == size;
+	if (std::fclose(f) != 0 || !ok) {
+		std::remove(path.c_str());
+		return false;
+	}
+	g_lazy.erase(path);
+	return true;
+}
+
+bool CompleteRead(const uint8_t* data, uint64_t size, bool* rerun) {
+	*rerun = false;
 	if (!g_pending.active) {
 		return false;
 	}
-	const PendingIo io = g_pending;
+	const PendingIo io = std::move(g_pending);
 	g_pending          = {};
 	const uint64_t n   = std::min(size, io.length);
+	if (!io.fetch.empty()) {
+		if (!StoreFetchedFile(io.fetch, data, n)) {
+			std::printf("Could not store %s (%llu bytes) for loading\n", io.fetch.c_str(),
+			            static_cast<unsigned long long>(n));
+			g_fetch_failed.insert(io.fetch); // the call runs again and reports the file missing
+		}
+		*rerun = true;
+		return true;
+	}
 	uint64_t       result = n;
 	if (n != 0 && kyty_cpu_write(io.buffer, data, n) != 0) {
 		result = io.posix ? ToPosix(kErrInval) : kErrInval;
@@ -5515,9 +5593,13 @@ bool TakeRetry(uint64_t* callback_result) {
 	return true;
 }
 Action LoadModuleThenReturn(const std::string& guest_path, uint64_t ret, uint64_t* result) {
+	const std::string path = ModuleHostPath(guest_path);
+	NoteCall(guest_path);
+	if (FetchFirst(path)) {
+		return Action::Wait;
+	}
 	uint64_t       init = 0, handle = 0;
-	const uint64_t err  = g_ctx.load_module != nullptr ? g_ctx.load_module(HostPath(guest_path), &init, &handle)
-	                                                   : kErrNoent;
+	const uint64_t err  = g_ctx.load_module != nullptr ? g_ctx.load_module(path, &init, &handle) : kErrNoent;
 	if (err != 0 || init == 0) {
 		*result = err != 0 ? err : ret;
 		return Action::Return;

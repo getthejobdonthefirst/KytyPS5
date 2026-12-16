@@ -358,6 +358,18 @@ static void TestNetwork(void) {
 	EXPECT_EQ("Htonl", C1("9T2pDF2Ryqg", 0x12345678), 0x78563412);
 	EXPECT_INT("NetSocketClose", C1("45ggEzakPJQ", s), 0);
 
+	// Nothing ever arrives, so an epoll wait reports no events once its timeout has passed.
+	int ep = (int)C2("SF47kB2MNTo", "ep", 0);
+	EXPECT("NetEpollCreate", ep > 0);
+	u8 events[64];
+	EXPECT_INT("NetEpollWait, polling", C4("drjIbDbA7UQ", ep, events, 4, 0), 0);
+	u64 before = C0("4J2sUJmuHZQ");
+	EXPECT_INT("NetEpollWait with a timeout", C4("drjIbDbA7UQ", ep, events, 4, 20000), 0);
+	EXPECT("NetEpollWait slept for its timeout", C0("4J2sUJmuHZQ") - before >= 20000);
+	EXPECT_INT("NetEpollWait without an events buffer", C4("drjIbDbA7UQ", ep, 0, 4, 0), 0x80410100 + 14);
+	EXPECT_INT("NetEpollWait for no events", C4("drjIbDbA7UQ", ep, events, 0, 0), 0x80410100 + 22);
+	EXPECT_INT("NetEpollDestroy", C1("Inp1lfL+Jdw", ep), 0);
+
 	int ctx = (int)C3("A9cVMUtEp4Y", 1, 1, 64 * 1024);
 	EXPECT("HttpInit", ctx > 0);
 	int tmpl = (int)C4("0gYjPTR-6cY", ctx, "agent", 2, 1);

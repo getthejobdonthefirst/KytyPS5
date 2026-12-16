@@ -233,9 +233,17 @@ void AddLazyFile(const std::string& path, uint64_t size);
 void ClearLazyFiles();
 
 // After a handler returned Action::Wait: the file, offset and length JavaScript must read.
-bool PendingRead(std::string* path, uint64_t* offset, uint64_t* length);
+// `whole` is set when the whole file is read so a module in it can be loaded (see CompleteRead).
+bool PendingRead(std::string* path, uint64_t* offset, uint64_t* length, bool* whole = nullptr);
 // Gives the pending read its data (at most the length asked for) and returns from the guest call.
-bool CompleteRead(const uint8_t* data, uint64_t size);
+// After a whole-file read the call doesn't return: `rerun` is set, and the caller runs the call
+// again from its stub, now that the file is in the browser's file system.
+bool CompleteRead(const uint8_t* data, uint64_t size, bool* rerun);
+
+// A note on the call being served, for the log: the path or name it was given (NoteCall), taken
+// once by the call history (TakeCallNote).
+void        NoteCall(std::string note);
+std::string TakeCallNote();
 
 // Reads from lazy files that don't hold up a guest call (Ampr command buffers, sceKernelAio):
 // JavaScript takes each one, reads the slice and hands it back by id. Several can be in flight at
