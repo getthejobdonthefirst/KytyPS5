@@ -64,6 +64,12 @@ static double   g_jit_compile_ms;
 static uint64_t g_jit_calls;
 // Why regions returned, by kind, counted by translated code when kyty_jit_set_exit_stats is on.
 static uint64_t g_jit_exit_stats[8];
+// Spin-waits (kyty_cpu_set_pause_yield): while `yield` is set, a pause ends kyty_cpu_run, so the
+// loader hands the CPU to another thread. Translated code reads `yield` and sets `hit`.
+static struct {
+	int32_t yield;
+	int32_t hit;
+} g_pause;
 // Instructions translated code handed to the interpreter in place (kyty_jit_interp): counted in
 // g_jit_translated by the region, but run by the interpreter.
 static uint64_t g_jit_inline;
@@ -141,6 +147,19 @@ double kyty_cpu_jit_calls(void) {
 
 uint64_t* kyty_jit_exit_stats(void) {
 	return g_jit_exit_stats;
+}
+
+uint32_t kyty_jit_pause_address(void) {
+	return (uint32_t)(uintptr_t)&g_pause;
+}
+
+void kyty_cpu_set_pause_yield(int on) {
+	g_pause.yield = on;
+}
+
+// pause (f3 90), as Blink decoded it.
+static int IsPause(uint64_t rde) {
+	return Mopcode(rde) == 0x090 && !Rexb(rde) && Rep(rde) == 3;
 }
 
 void kyty_cpu_jit_counts(uint64_t* translated, uint64_t* interpreted) {
@@ -475,6 +494,10 @@ int kyty_cpu_run(uint64_t max_instructions, uint64_t* executed) {
 					g_jit_calls++;
 					count            = count + (uint64_t)(r >> 1);
 					g_jit_translated += (uint64_t)(r >> 1);
+					if (g_pause.hit) { // a spin-wait: another thread's turn
+						g_pause.hit = 0;
+						break;
+					}
 					if ((r & 1) != 0) {
 						// The block stopped at an instruction it couldn't finish (TLB miss that
 						// faults or crosses a page); the interpreter runs it precisely.
@@ -510,6 +533,9 @@ int kyty_cpu_run(uint64_t max_instructions, uint64_t* executed) {
 		}
 		ExecuteInstruction(m);
 		count = count + 1;
+		if (g_pause.yield && IsPause(m->xedd->op.rde)) {
+			break; // a spin-wait: another thread's turn
+		}
 	}
 	m->canhalt = false;
 	if (executed != NULL) {

@@ -51,6 +51,8 @@ struct Layout {
 	uint32_t regs, ip, flags, tlb, xmm, ymmh, fs_base;
 	// Address of the exit counters (see ExitKind), or 0 to not count exits.
 	uint32_t exit_stats;
+	// Address of the spin-wait flags: i32 yield (read), i32 hit (set when a pause ends a turn).
+	uint32_t pause;
 };
 
 // Why a region returned to the run loop, for kyty_jit_set_exit_stats.
@@ -62,6 +64,7 @@ enum class ExitKind : uint32_t {
 	CallInd,  // an indirect call
 	Stop,     // an instruction left to the interpreter (TLB miss, alignment, a hard case)
 	Interp,   // an instruction the interpreter ran in place changed rip
+	Pause,    // a pause, while several threads take turns
 	Count
 };
 

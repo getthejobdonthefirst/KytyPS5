@@ -1,7 +1,7 @@
 // libkernel test for the KytyPS5 web proof of concept. It calls the web build's libkernel
 // functions by NID (through the test-only resolve() call in hle_abi.h) and checks what they do:
-// thread attributes, per-thread keys, threads taking turns while one polls with system calls,
-// read/write locks, semaphores, waiting on an address, _umtx_op, timer events, time zones, files
+// thread attributes, per-thread keys, threads taking turns while one polls with system calls or
+// spins with pause, read/write locks, semaphores, waiting on an address, _umtx_op, timer events, time zones, files
 // and directories, mmap and a few others.
 //
 // Every check prints a line only when it fails; the program ends with "N checks, F failed" and
@@ -386,6 +386,38 @@ static void TestFairTurns(void) {
 	}
 	EXPECT_EQ("a thread that polls with system calls lets the others run", g_flag, 5);
 	Join(t);
+}
+
+// Two threads hand a token back and forth, each spinning with pause until it is its turn. On one
+// emulated CPU a pause ends the spinner's turn, so a hand-off takes a spin or two instead of a
+// whole turn of spinning (about 40,000 spins each).
+static volatile u64 g_token, g_spins;
+
+static void* PingPong(void* arg) {
+	(void)arg;
+	for (int i = 0; i < 100; i++) {
+		while (g_token != 1) {
+			__builtin_ia32_pause();
+			g_spins++;
+		}
+		g_token = 2;
+	}
+	return 0;
+}
+
+static void TestPauseYields(void) {
+	g_token     = 2;
+	g_spins     = 0;
+	const u64 t = Spawn(PingPong, 0, "pong");
+	for (int i = 0; i < 100; i++) {
+		while (g_token != 2) {
+			__builtin_ia32_pause();
+			g_spins++;
+		}
+		g_token = 1;
+	}
+	Join(t);
+	EXPECT("threads that spin with pause hand over quickly", g_spins < 20000);
 }
 
 static void TestCancelAndSignalto(void) {
@@ -796,6 +828,7 @@ static void TestAio(void) {
 static void RunAll(void) {
 	TestThreads();
 	TestFairTurns();
+	TestPauseYields();
 	TestCancelAndSignalto();
 	TestRwlock();
 	TestSemaphores();

@@ -995,6 +995,7 @@ int RunGuest(double budget) {
 		}
 		const uint64_t slice    = several ? std::min<uint64_t>(kThreadSlice - g_turn_used, budget) : budget;
 		uint64_t       executed = 0;
+		kyty_cpu_set_pause_yield(several ? 1 : 0); // a spin-wait ends the turn
 		const int      status   = kyty_cpu_run(std::max<uint64_t>(slice, 1), &executed);
 		g_total_instructions += executed;
 		g_turn_used += executed;
@@ -1521,12 +1522,12 @@ int JitBlocks() {
 }
 
 // Why regions returned to the run loop (counted only for code translated after
-// setJitExitStats(true)): {direct, budget, ret, jmpInd, callInd, stop, interp}.
+// setJitExitStats(true)): {direct, budget, ret, jmpInd, callInd, stop, interp, pause}.
 emscripten::val JitExitStats() {
-	static const char* const kNames[] = {"direct", "budget", "ret", "jmpInd", "callInd", "stop", "interp"};
+	static const char* const kNames[] = {"direct", "budget", "ret", "jmpInd", "callInd", "stop", "interp", "pause"};
 	const uint64_t*          s        = kyty_jit_exit_stats();
 	emscripten::val          o        = emscripten::val::object();
-	for (int i = 0; i < 7; i++) {
+	for (int i = 0; i < 8; i++) {
 		o.set(kNames[i], static_cast<double>(s[i]));
 	}
 	return o;
@@ -1534,6 +1535,10 @@ emscripten::val JitExitStats() {
 
 void SetJitExitStats(bool on) {
 	kyty_jit_set_exit_stats(on ? 1 : 0);
+}
+
+void SetJitInlineCalls(bool on) {
+	kyty_jit_set_inline_calls(on ? 1 : 0);
 }
 
 // How much of the guest's code ran translated, and the instructions the translator left to the
@@ -1739,6 +1744,7 @@ EMSCRIPTEN_BINDINGS(kyty_web_guest) {
 	emscripten::function("jitCalls", &kyty_cpu_jit_calls);
 	emscripten::function("jitExitStats", &JitExitStats);
 	emscripten::function("setJitExitStats", &SetJitExitStats);
+	emscripten::function("setJitInlineCalls", &SetJitInlineCalls);
 	emscripten::function("jitProfile", &JitProfile);
 	emscripten::function("guestState", &GuestState);
 	emscripten::function("loadGuest", &LoadGuest);

@@ -31,6 +31,7 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <set>
 #include <vector>
 
 using namespace Jit;
@@ -47,6 +48,12 @@ bool g_register_cache = true;
 bool g_inline_interp = true;
 // Count why regions return to the run loop (kyty_jit_exit_stats), for measurements.
 bool g_exit_stats = false;
+// Copy small functions that another region already holds into the regions that call them
+// (kyty_jit_set_inline_calls), so the call and the return stay in the caller's region.
+bool               g_inline_calls  = true;
+constexpr uint32_t kInlineInsns    = 48; // at most this many instructions
+constexpr uint32_t kInlineBlocks   = 12; // in at most this many basic blocks
+constexpr uint32_t kMaxReturnGuess = 16; // return addresses a ret checks before leaving
 
 constexpr uint32_t kMaxBlockInsns   = 64;
 // Region size limits (see kyty_jit_set_region_limits).
@@ -408,6 +415,18 @@ void EmitBody(Emitter& e, const X64::Insn& in, uint64_t at, uint32_t idx, bool f
 
 	switch (in.kind) {
 		case X64::Kind::Nop: break;
+
+		case X64::Kind::Pause: { // a spin-wait: while several threads take turns, let another run
+			const Layout& l = e.GetLayout();
+			c.I32(static_cast<int32_t>(l.pause)), c.Mem(Wasm::Op::I32Load, 0);
+			c.Op(Wasm::Op::If), c.Byte(Wasm::kBlockVoid);
+			c.I32(static_cast<int32_t>(l.pause)), c.I32(1), c.Mem(Wasm::Op::I32Store, 4);
+			c.Get(kM), c.I64(static_cast<int64_t>(next)), c.Mem(Wasm::Op::I64Store, l.ip);
+			e.CountExit(ExitKind::Pause);
+			e.ReturnExecuted(idx + 1, false);
+			c.Op(Wasm::Op::End);
+			break;
+		}
 
 		case X64::Kind::Mov:
 			if (src_mem) {
@@ -921,6 +940,41 @@ Block DecodeBlock(uint64_t start, const std::map<uint64_t, uint32_t>& known, uin
 	return b;
 }
 
+// The blocks of the function at `entry` if it is small and makes no calls: reachable through
+// jumps alone, leaving only by ret, at most kInlineInsns instructions in kInlineBlocks blocks.
+// Empty if it isn't such a function.
+std::vector<uint64_t> SmallLeaf(uint64_t entry) {
+	std::vector<uint64_t>        starts;
+	std::map<uint64_t, uint32_t> seen;
+	std::deque<uint64_t>         work{entry};
+	uint32_t                     total = 0;
+	while (!work.empty()) {
+		const uint64_t a = work.front();
+		work.pop_front();
+		if (seen.count(a) != 0) {
+			continue;
+		}
+		const Block b = DecodeBlock(a, seen, kInlineInsns);
+		total += static_cast<uint32_t>(b.insns.size());
+		if (b.insns.empty() || total > kInlineInsns || starts.size() >= kInlineBlocks) {
+			return {};
+		}
+		seen[a] = static_cast<uint32_t>(starts.size());
+		starts.push_back(a);
+		const X64::Insn& last = b.insns.back();
+		switch (EndsBlock(last) ? last.kind : X64::Kind::Nop) {
+			case X64::Kind::Jcc: work.push_back(last.target), work.push_back(b.next); break;
+			case X64::Kind::Jmp: work.push_back(last.target); break;
+			case X64::Kind::Ret: break;
+			case X64::Kind::Call:
+			case X64::Kind::CallInd:
+			case X64::Kind::JmpInd: return {};
+			default: work.push_back(b.next); break;
+		}
+	}
+	return starts;
+}
+
 } // namespace
 
 extern "C" void kyty_jit_set_max_block(uint32_t n) {
@@ -943,6 +997,10 @@ extern "C" double kyty_jit_code_bytes(void) {
 	return static_cast<double>(g_code_bytes);
 }
 
+extern "C" void kyty_jit_set_inline_calls(int on) {
+	g_inline_calls = on != 0;
+}
+
 extern "C" void kyty_jit_set_exit_stats(int on) {
 	g_exit_stats = on != 0;
 }
@@ -956,6 +1014,7 @@ extern "C" int kyty_jit_compile(uint64_t start_ip, int32_t* entry) {
 	Layout l{};
 	kyty_jit_layout(&l.regs, &l.ip, &l.flags, &l.tlb, &l.xmm, &l.ymmh, &l.fs_base);
 	l.exit_stats = g_exit_stats ? static_cast<uint32_t>(reinterpret_cast<uintptr_t>(kyty_jit_exit_stats())) : 0;
+	l.pause      = kyty_jit_pause_address();
 
 	// Find the region: blocks reachable from start_ip, breadth first. A test that limits blocks
 	// to fewer instructions gets single blocks.
@@ -964,11 +1023,15 @@ extern "C" int kyty_jit_compile(uint64_t start_ip, int32_t* entry) {
 	std::map<uint64_t, uint32_t> found;
 	std::deque<uint64_t>         work{start_ip};
 	uint32_t                     total = 0;
+	// Blocks of small functions this region copies although another region holds them.
+	std::set<uint64_t> copied;
 	while (!work.empty() && blocks.size() < g_max_region_blocks && total < g_max_region_insns) {
 		const uint64_t a = work.front();
 		work.pop_front();
 		// Code another region already covers is left to it: branches there leave this region.
-		if (found.count(a) != 0 || (a != start_ip && kyty_jit_has_entry(a))) {
+		// Small functions it calls are the exception: they are copied, so the call and the
+		// return stay here.
+		if (found.count(a) != 0 || (a != start_ip && kyty_jit_has_entry(a) && copied.count(a) == 0)) {
 			continue;
 		}
 		Block b = DecodeBlock(a, found, std::min(g_max_block_insns, g_max_region_insns - total));
@@ -981,7 +1044,14 @@ extern "C" int kyty_jit_compile(uint64_t start_ip, int32_t* entry) {
 		switch (last.kind) {
 			case X64::Kind::Jcc: work.push_back(last.target), work.push_back(b.next); break;
 			case X64::Kind::Jmp: work.push_back(last.target); break;
-			case X64::Kind::Call: work.push_back(last.target), work.push_back(b.next); break;
+			case X64::Kind::Call:
+				if (g_inline_calls && found.count(last.target) == 0 && kyty_jit_has_entry(last.target)) {
+					for (uint64_t s: SmallLeaf(last.target)) {
+						copied.insert(s);
+					}
+				}
+				work.push_back(last.target), work.push_back(b.next);
+				break;
 			case X64::Kind::CallInd: work.push_back(b.next); break;
 			case X64::Kind::Ret:
 			case X64::Kind::JmpInd: break;
@@ -1007,13 +1077,43 @@ extern "C" int kyty_jit_compile(uint64_t start_ip, int32_t* entry) {
 	for (uint32_t k = 0; k < order.size(); k++) {
 		pos[blocks[order[k]].start] = k;
 	}
-	// Return addresses of the region's calls that are themselves in the region.
-	std::vector<uint64_t> returns;
-	for (const Block& b: blocks) {
-		const X64::Kind k = b.insns.back().kind;
-		if ((k == X64::Kind::Call || k == X64::Kind::CallInd) && pos.count(b.next) != 0 &&
-		    std::find(returns.begin(), returns.end(), b.next) == returns.end() && returns.size() < 8) {
-			returns.push_back(b.next);
+	// The return addresses each ret may go back to: those of the calls in the region whose
+	// function reaches that ret (following jumps, and calls by their return), when the return
+	// address is in the region too.
+	std::map<uint64_t, uint32_t> by_start; // block start -> index in `blocks`
+	for (uint32_t i = 0; i < blocks.size(); i++) {
+		by_start[blocks[i].start] = i;
+	}
+	std::map<uint32_t, std::vector<uint64_t>> returns; // ret block index -> return addresses
+	for (const Block& call: blocks) {
+		const X64::Insn& c = call.insns.back();
+		if (c.kind != X64::Kind::Call || pos.count(c.target) == 0 || pos.count(call.next) == 0) {
+			continue;
+		}
+		std::set<uint32_t>    seen;
+		std::vector<uint64_t> stack{c.target};
+		while (!stack.empty()) {
+			const uint64_t a = stack.back();
+			stack.pop_back();
+			const auto it = by_start.find(a);
+			if (it == by_start.end() || !seen.insert(it->second).second) {
+				continue;
+			}
+			const Block&     b    = blocks[it->second];
+			const X64::Insn& last = b.insns.back();
+			switch (EndsBlock(last) ? last.kind : X64::Kind::Nop) {
+				case X64::Kind::Jcc: stack.push_back(last.target), stack.push_back(b.next); break;
+				case X64::Kind::Jmp: stack.push_back(last.target); break;
+				case X64::Kind::Ret: {
+					auto& r = returns[it->second];
+					if (r.size() < kMaxReturnGuess && std::find(r.begin(), r.end(), call.next) == r.end()) {
+						r.push_back(call.next);
+					}
+					break;
+				}
+				case X64::Kind::JmpInd: break;
+				default: stack.push_back(b.next); break; // calls continue at their return address
+			}
 		}
 	}
 
@@ -1107,7 +1207,7 @@ extern "C" int kyty_jit_compile(uint64_t start_ip, int32_t* entry) {
 			case X64::Kind::Ret:
 				PopValue(e, at, n - 1);
 				complete_block();
-				for (uint64_t r: returns) {
+				for (uint64_t r: returns[order[k]]) {
 					c.Get(kV), c.I64(static_cast<int64_t>(r)), c.Op(Wasm::Op::I64Eq);
 					c.Op(Wasm::Op::If), c.Byte(Wasm::kBlockVoid);
 					go_to(r, 1);

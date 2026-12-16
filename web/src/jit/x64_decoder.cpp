@@ -1219,7 +1219,7 @@ Insn Decode(const uint8_t* bytes, uint64_t ip) {
 			return finish(Kind::Lea);
 		case 0x90:
 			if (px.rex_b == 0) {
-				return finish(Kind::Nop); // nop, xchg ax, ax, pause
+				return finish(px.rep == 0xf3 ? Kind::Pause : Kind::Nop); // pause; nop, xchg ax, ax
 			}
 			[[fallthrough]];
 		case 0x91: case 0x92: case 0x93: case 0x94: case 0x95: case 0x96: case 0x97:

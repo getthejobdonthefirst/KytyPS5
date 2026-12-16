@@ -97,6 +97,13 @@ double   kyty_cpu_jit_calls(void);
 // was on when they were translated.
 uint64_t* kyty_jit_exit_stats(void);
 void      kyty_jit_set_exit_stats(int on);
+// While on, a pause instruction (a spin-wait) ends kyty_cpu_run early, as if its budget ran out,
+// so the loader can give another thread its turn. The loader turns it on while several threads
+// take turns.
+void      kyty_cpu_set_pause_yield(int on);
+uint32_t  kyty_jit_pause_address(void);
+// Whether regions copy in small functions they call that another region holds (default on).
+void      kyty_jit_set_inline_calls(int on);
 // The `max` instructions that the translator could not translate and the interpreter ran most
 // often: their addresses and counts, most frequent first. Returns how many it filled in.
 uint32_t kyty_cpu_jit_profile(uint64_t* ips, uint32_t* counts, uint32_t max);

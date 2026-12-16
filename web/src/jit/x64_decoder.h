@@ -45,6 +45,7 @@ enum class Kind : uint8_t {
 	BitTest,   // bt/bts/btr/btc dst (r/m), src (register or immediate)
 	Bmi,       // BMI1/BMI2: dst (register), src (r/m), src2 (VEX.vvvv register), see BmiOp
 	Interp,    // not translated: translated code calls the interpreter for it in place
+	Pause,     // pause (f3 90), a spin-wait: ends the thread's turn when several take turns
 };
 
 enum class Alu : uint8_t { Add, Or, Adc, Sbb, And, Sub, Xor, Cmp, Test };

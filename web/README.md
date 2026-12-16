@@ -109,14 +109,18 @@ into straight-line blocks that end at control flow, analyze liveness, and emit r
   code reachable from there is translated as one region.
 - **Regions.** A region holds up to 48 blocks (1,024 instructions), found by following direct
   jumps, branches and calls from the hot address. Its blocks branch to each other through a loop
-  around a `br_table`, so a guest loop runs inside one WebAssembly call, and a return goes
-  straight back to the block after its call when that block is in the region. A region goes back
+  around a `br_table`, so a guest loop runs inside one WebAssembly call. A `ret` compares the
+  address it pops with the return addresses of the region's calls whose function reaches that
+  `ret`, and goes straight to the block after the call that matches. A region goes back
   to the run loop after about 20,000 instructions, so other guest threads and timers keep running.
 - **Each piece of code is translated once.** The run loop can enter a region at any of its blocks
   (where a return, an indirect jump or a budget exit lands), and a new region stops where an
   existing one can be entered. Before this, overlapping regions translated the benchmark below
   about 20 times over: it now makes 14 times less WebAssembly and spends 8 times less time
-  compiling it.
+  compiling it. Small functions are the exception: a region that calls a function another region
+  already holds copies it in when it makes no calls and has at most 48 instructions in 12 blocks,
+  so the call and its return stay in the caller's region. Going from one region to another costs
+  about 11 ns on a desktop; a loop calling such a function ran 2.4 times faster.
 - **Registers.** While a region runs, the guest's general registers and flags live in WebAssembly
   locals, which the browser's compiler can keep in host registers: the region loads the ones it
   uses when it starts and stores the ones it changed whenever it leaves, so the interpreter and
@@ -370,8 +374,10 @@ program and are reported.
 A turn spans the system calls the thread makes, each counting as 200 instructions, so a thread
 that polls a flag and calls the system on every pass (as NHL's main thread did, about once
 every 35 instructions) still hands the CPU on. Before, each call started its turn afresh: such a
-thread kept the CPU for good, and the threads it waited for never ran (the kernel test checks
-this case).
+thread kept the CPU for good, and the threads it waited for never ran. A `pause` instruction (the
+spin-wait hint in spinlocks and job systems) ends the turn at once while several threads take
+turns, so a thread spinning on a flag another thread sets lets that thread run instead of
+spinning for the rest of its turn. The kernel test checks both cases.
 `scePthreadCreate` gives each thread its own registers (`kyty_cpu_save`/`kyty_cpu_load`), a stack
 (4 MiB, or the attribute's size) and its own copy of the static TLS block with `fs` pointing at its
 TCB, or runs on a stack the program allocated itself (`scePthreadAttrSetstack`). Thread
