@@ -117,6 +117,8 @@ enum class SseOp : uint8_t {
 	PMulDq,       // the signed low dwords of each quadword, multiplied to 64 bits
 	PermilVar,    // vpermilps/vpermilpd with a control vector (src): lane size `fsize`
 	Dpp,          // dpps/dppd: lane size `fsize`, masks in imm8
+	MaskLoad,     // vmaskmovps/pd, vpmaskmovd/q load: dst lanes (`fsize`) = src1 lane's sign ? m : 0
+	MaskStore,    // vmaskmovps/pd, vpmaskmovd/q store: m lanes where src1 lane's sign = src
 };
 
 // The byte shuffles of SseOp::Shuffle2.

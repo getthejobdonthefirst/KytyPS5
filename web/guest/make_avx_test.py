@@ -208,6 +208,12 @@ for name, text in [("pdep", "pdep %%rcx,%%rax,%%rdx"), ("pext", "pext %%rcx,%%ra
                    ("adcx", "mov %%rax,%%rdx; bt $0,%%rcx; adcx %%rcx,%%rdx"), ("adox", "mov %%rax,%%rdx; bt $1,%%rcx; adox %%rcx,%%rdx")]:
     F(name, f"vmovq %%xmm1,%%rax; vmovq %%xmm2,%%rcx; xor %%edx,%%edx; {text}; vmovq %%rdx,%%xmm3", 'gpr')
 
+# masked loads from g_in[0] and stores to g_in[3] (then read back), mask in ymm2/xmm2
+for op in "vmaskmovps vmaskmovpd vpmaskmovd vpmaskmovq".split():
+    for r in ('ymm', 'xmm'):
+        F(f"{op} {r} load", f"{op} %1,%%{r}2,%%{r}3")
+        F(f"{op} {r} store", f"{op} %%{r}1,%%{r}2,%4; vmovdqu %4,%%ymm3")
+
 out = []
 out.append(HEAD)
 out.append('static void RunAll(void) {\n')

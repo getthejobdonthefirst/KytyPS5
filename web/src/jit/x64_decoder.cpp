@@ -227,6 +227,16 @@ bool DecodeSse(Reader& r, const Prefixes& px, uint8_t map, uint8_t op2, Insn& in
 				in.sse = SseOp::PMulDq;
 				load_form();
 				return true;
+			case 0x2c: case 0x2d: case 0x2e: case 0x2f: // vmaskmovps/pd load, store
+			case 0x8c: case 0x8e: {                     // vpmaskmovd/q load, store
+				if (!vex || (op2 < 0x80 && px.rex_w != 0)) return false;
+				const bool store = op2 == 0x2e || op2 == 0x2f || op2 == 0x8e;
+				in.sse           = store ? SseOp::MaskStore : SseOp::MaskLoad;
+				in.fsize         = op2 >= 0x80 ? (px.rex_w != 0 ? 64 : 32) : ((op2 & 1) != 0 ? 64 : 32);
+				store ? store_form() : load_form();
+				// The mask is VEX.vvvv; there is no register form.
+				return (store ? in.dst : in.src).type == Operand::Type::Mem;
+			}
 			case 0x45: case 0x46: case 0x47: // vpsrlvd/q, vpsravd, vpsllvd/q
 				if (!vex || (op2 == 0x46 && px.rex_w != 0)) return false;
 				in.sse   = SseOp::VarShift;

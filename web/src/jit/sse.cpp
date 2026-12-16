@@ -852,6 +852,33 @@ void EmitSse(Emitter& e, const X64::Insn& in, uint64_t at, uint64_t next, uint32
 			}
 			break;
 
+		case SseOp::MaskLoad:  // lanes whose mask lane (src1) has the sign bit clear are 0
+		case SseOp::MaskStore: // only lanes whose mask lane has the sign bit set are written
+			// The whole operand was translated above: an access that would fault, or crosses a
+			// page, goes to the interpreter, which only touches the lanes the mask selects.
+			for (int h = 0; h < halves; h++) {
+				if (in.sse == SseOp::MaskStore) {
+					c.Get(kHost);
+					e.LoadVec(in.src.reg, h);
+					c.Get(kHost), c.SimdMem(S::V128Load, 16u * h);
+				} else {
+					s.Src(h), c.V128Zero();
+				}
+				s.Src1(h);
+				if (f64) {
+					c.I32(63), c.Simd(S::I64x2ShrS);
+				} else {
+					c.I32(31), c.Simd(S::I32x4ShrS);
+				}
+				c.Simd(S::V128Bitselect);
+				if (in.sse == SseOp::MaskStore) {
+					c.SimdMem(S::V128Store, 16u * h);
+				} else {
+					s.DstTop(h);
+				}
+			}
+			break;
+
 		case SseOp::Insert128: // both halves are read before either is written
 			for (int h = 0; h < 2; h++) {
 				if (in.imm8 == 2 || in.imm8 == h) {

@@ -165,8 +165,10 @@ into straight-line blocks that end at control flow, analyze liveness, and emit r
   `pmaddubsw`, `pmuldq` and `psadbw`, shifts (AVX2's per-lane `vpsllv`/`vpsrlv`/`vpsrav` too),
   packs, unpacks, sign and zero extensions, shuffles, `pshufb`, `palignr`, `psign`, blends
   including `blendv`, permutes (`vpermq`, `vpermd`, `vperm2f128`, `vpermilps` with an immediate
-  or a control vector), broadcasts, 128-bit inserts and extracts, `ptest`, rounding, `dpps`/`dppd`
-  and horizontal adds. FMA3 runs translated in single precision: product and sum are computed in
+  or a control vector), broadcasts, 128-bit inserts and extracts, `ptest`, rounding, `dpps`/`dppd`,
+  horizontal adds, and the masked loads and stores `vmaskmovps`/`vmaskmovpd`/`vpmaskmovd`/
+  `vpmaskmovq` (when the whole operand is on one page the region can access; otherwise the
+  interpreter runs them, touching only the lanes the mask selects). FMA3 runs translated in single precision: product and sum are computed in
   double precision and rounded once, and the rare inputs where that could differ from a fused
   result (a sum exactly halfway between two floats, a denormal or a NaN) go to the interpreter.
   Double-precision FMA stays interpreted. Float-to-integer conversions return the x86 "integer
@@ -175,8 +177,8 @@ into straight-line blocks that end at control flow, analyze liveness, and emit r
   the upper half of the ymm register. The MXCSR rounding mode is assumed to be the default (round
   to nearest).
 - **Everything else** (x87, string instructions, `fs:`/`gs:` accesses, `cpuid`, `rdtsc`, AES,
-  SHA, F16C, `crc32`, `pclmulqdq`, the SSE4.2 string compares, masked moves, gathers and
-  double-precision FMA) runs in the interpreter without leaving the region: the region stores the
+  SHA, F16C, `crc32`, `pclmulqdq`, the SSE4.2 string compares, gathers and double-precision FMA)
+  runs in the interpreter without leaving the region: the region stores the
   cached registers, calls the interpreter for that one instruction, loads the registers again and
   goes on, or leaves if the instruction jumped. That is about 25% faster than leaving and
   re-entering translated code around it. Only instructions that stop the machine or enter the
@@ -232,30 +234,31 @@ eight runs (the translator's times include translating the code):
 
 | Kernel | Translator (ms) | Interpreter (ms) | Speed-up |
 | --- | --- | --- | --- |
-| lz_compress | 3.1 | 53.2 | 17.2x |
-| lz_decompress | 8.7 | 142.4 | 16.4x |
-| xxhash32 | 0.1 | 2.1 | 19.1x |
-| crc32 | 2.2 | 10.6 | 4.9x |
-| particles | 1.8 | 11.9 | 6.5x |
-| transform | 2.9 | 46.6 | 16.1x |
-| sort | 3.7 | 53.6 | 14.6x |
-| strings | 2.1 | 66.6 | 31.4x |
-| hashmap | 1.5 | 30.0 | 20.3x |
-| atomics | 0.4 | 17.0 | 37.9x |
-| bits | 0.2 | 22.9 | 101.8x |
-| vm | 2.4 | 48.7 | 20.7x |
-| virtual | 2.6 | 49.4 | 19.3x |
-| copy | 1.4 | 21.1 | 15.6x |
-| mix | 0.2 | 7.0 | 45.5x |
-| All 23.9 million instructions | 40 | 626 | 15.6x |
+| lz_compress | 3.1 | 53.2 | 17.3x |
+| lz_decompress | 9.0 | 142.4 | 15.8x |
+| xxhash32 | 0.1 | 2.1 | 21.3x |
+| crc32 | 1.8 | 10.6 | 5.8x |
+| particles | 1.3 | 11.9 | 9.3x |
+| transform | 2.9 | 46.6 | 16.2x |
+| sort | 3.5 | 53.6 | 15.2x |
+| strings | 2.1 | 66.6 | 32.2x |
+| hashmap | 1.4 | 30.0 | 21.0x |
+| atomics | 0.4 | 17.0 | 41.5x |
+| bits | 0.2 | 22.9 | 110.7x |
+| vm | 2.1 | 48.7 | 23.0x |
+| virtual | 2.6 | 49.4 | 19.1x |
+| copy | 1.3 | 21.1 | 16.1x |
+| mix | 0.1 | 7.0 | 48.0x |
+| All 23.9 million instructions | 37 | 626 | 16.8x |
 
-99.9% of the instructions ran translated; the interpreter ran `vmaskmovps` and one
-double-precision FMA in place, and code run fewer than 32 times. That is about 600 million
+99.9% of the instructions ran translated; the interpreter ran one double-precision FMA in
+place, and code run fewer than 32 times. That is about 600 million
 instructions per second against 38 million for the interpreter. Step by step, the total went
 from 201 ms (regions and AVX translation) to 130 ms with registers in locals, to 88 ms once
 each piece of code was translated only once, to 53 ms once small functions, switch tables
-and virtual calls stayed inside regions, and to 40 ms with flag liveness across regions and
-conditions worked out from the operands. Translating the 36 regions takes about 8 ms once the
+and virtual calls stayed inside regions, to 40 ms with flag liveness across regions and
+conditions worked out from the operands, and to 37 ms with masked moves translated (the
+particles kernel ran 1.4 times faster). Translating the 38 regions takes about 8 ms once the
 JavaScript engine has optimized the translator's own code, as in these best runs, and about 25 ms
 in the first run of a page, while that code is still running unoptimized.
 
@@ -278,9 +281,9 @@ Four tests cover the instruction set, each run with the translator and with the 
 - `guest/cpu_ext_test.c` runs the added instructions on fixed and random inputs and compares with
   the same program run natively (`tests/cpu_ext_expected.txt`). The AMD-only ones are checked
   against the documented behaviour.
-- `guest/make_avx_test.py` generates `avx_test.c`, 299 AVX, AVX2, FMA, BMI2, ADX and SSE4.2
-  instruction forms on random inputs (NaNs, infinities and denormals included), compared with a
-  native run (`tests/avx_expected.txt`). It found the `lzcnt` and `ucomiss` bugs above. Left out
+- `guest/make_avx_test.py` generates `avx_test.c`, 315 AVX, AVX2, FMA, BMI2, ADX and SSE4.2
+  instruction forms (masked loads and stores included) on random inputs (NaNs, infinities and
+  denormals included), compared with a native run (`tests/avx_expected.txt`). It found the `lzcnt` and `ucomiss` bugs above. Left out
   are `vrcpps`/`vrsqrtps`, whose approximations are the CPU maker's own, and NaN inputs to FMA,
   where Blink returns a different NaN than the CPU.
 - `guest/isa_sweep.c` runs 268 Zen 2 instructions once each and checks none of them faults.
@@ -969,7 +972,7 @@ Ajm, Audiodec, Voice, Acm, AudioIn, the video decoders, Ampr, Json2, Ime, Fiber,
 PlayGo, Rtc, offline network (Http and Http2) and PSN, save data, Share and dialog libraries), threads
 taking turns on one core, game files read on demand, CPU-drawn frames on the canvas, GPU draws and
 compute dispatches through WebGPU, sound through WebAudio and controller input, with x86-64 code
-translated to WebAssembly (about 99.8% of the instructions of AVX-compiled benchmark code).
+translated to WebAssembly (about 99.9% of the instructions of AVX-compiled benchmark code).
 
 What doesn't: much of what the PS5 GPU draws (see "Not done yet" above), MP3, AAC and Opus sound
 (decoded as silence), video pictures (found and timed from the streams, but black), a real

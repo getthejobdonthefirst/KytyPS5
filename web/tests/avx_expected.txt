@@ -297,4 +297,20 @@ tzcnt: d642a740630ceb0e
 popcnt: cb3fc62022edb66a
 adcx: 6457b75ef18f5dde
 adox: 15e96c4a7575ee5b
+vmaskmovps ymm load: 956e95a410203a53
+vmaskmovps ymm store: 66554032d234907a
+vmaskmovps xmm load: 9f1b7ae4cafa697a
+vmaskmovps xmm store: 93686af3a2dd1ccc
+vmaskmovpd ymm load: 694ee1e3605ca1aa
+vmaskmovpd ymm store: 642774a6b2371242
+vmaskmovpd xmm load: 796aafe83902bda9
+vmaskmovpd xmm store: fab268e71cd95ff5
+vpmaskmovd ymm load: f4286df65176fbc5
+vpmaskmovd ymm store: e5a0e9706afe3d0b
+vpmaskmovd xmm load: f26251e35ed210d9
+vpmaskmovd xmm store: 4b7edf5ac25b1af9
+vpmaskmovq ymm load: 223d310c44aabeac
+vpmaskmovq ymm store: a0d2b35805ad1909
+vpmaskmovq xmm load: 1adda07201cad53a
+vpmaskmovq xmm store: 121bf51c888a94d7
 done
