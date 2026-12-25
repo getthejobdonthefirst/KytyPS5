@@ -113,7 +113,7 @@ uint32_t kyty_cpu_jit_profile(uint64_t* ips, uint32_t* counts, uint32_t max);
 
 // Used by translated code (web/src/jit/translator.cpp).
 void     kyty_jit_layout(uint32_t* regs, uint32_t* ip, uint32_t* flags, uint32_t* tlb,
-                         uint32_t* xmm, uint32_t* ymmh, uint32_t* fs_base);
+                         uint32_t* xmm, uint32_t* ymmh, uint32_t* fs_base, uint32_t* mxcsr);
 uint32_t kyty_jit_translate(uint64_t addr, uint32_t size, uint32_t write);
 // Translates the code at `ip` into a region; returns its function (0 on failure) and the block
 // to start it at in *entry. The region's other blocks become entries too (kyty_jit_add_entry).
@@ -152,6 +152,8 @@ void     kyty_jit_set_register_cache(int on);
 void     kyty_jit_set_inline_interp(int on);
 // Limits a translated region to `blocks` basic blocks and `insns` instructions (default 48, 1024).
 void     kyty_jit_set_region_limits(uint32_t blocks, uint32_t insns);
+// Leaves the code from `start` to `end` to the interpreter, for tests of it.
+void     kyty_jit_set_exclude(uint64_t start, uint64_t end);
 // Called by translated code to run the instruction at rip with the interpreter, in place.
 struct Machine;
 int      kyty_jit_interp(struct Machine* m);

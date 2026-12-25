@@ -2323,6 +2323,9 @@ EMSCRIPTEN_BINDINGS(kyty_web_guest) {
 	emscripten::function("setJitRegisterCache", &kyty_jit_set_register_cache);
 	emscripten::function("setJitInlineInterp", &kyty_jit_set_inline_interp);
 	emscripten::function("setJitRegionLimits", &kyty_jit_set_region_limits);
+	emscripten::function("setJitExclude", emscripten::optional_override([](double start, double end) {
+		kyty_jit_set_exclude(static_cast<uint64_t>(start), static_cast<uint64_t>(end));
+	}));
 	emscripten::function("jitBlocks", &JitBlocks);
 	emscripten::function("jitCompileMs", &kyty_cpu_jit_compile_ms);
 	emscripten::function("jitCodeBytes", &kyty_jit_code_bytes);

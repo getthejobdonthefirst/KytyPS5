@@ -369,7 +369,7 @@ bool DecodeSse(Reader& r, const Prefixes& px, uint8_t map, uint8_t op2, Insn& in
 				load_form();
 				if (in.scalar) in.vl = 128;
 				in.imm8 = r.U8();
-				return (in.imm8 & 4) == 0; // not the MXCSR rounding mode
+				return true;
 			case 0x0c: case 0x0d: case 0x0e: // blendps, blendpd, pblendw
 				shuffle2(op2 == 0x0c ? Pattern::Blend32 : (op2 == 0x0d ? Pattern::Blend64 : Pattern::Blend16));
 				in.imm8 = r.U8();
@@ -1035,6 +1035,14 @@ Insn Decode(const uint8_t* bytes, uint64_t ip) {
 			return finish(Kind::Setcc);
 		}
 		switch (op2) {
+			case 0xc3: // movnti
+				in.width = width;
+				in.dst   = ReadModRm(r, px, m);
+				in.src   = RegOp(m.reg);
+				if (in.dst.type != Operand::Type::Mem || px.osz || px.rep != 0 || px.lock) {
+					return Insn{};
+				}
+				return finish(Kind::Mov);
 			case 0xaf:
 				in.width = width;
 				in.src   = ReadModRm(r, px, m);

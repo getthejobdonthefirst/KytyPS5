@@ -273,11 +273,42 @@ public:
 		}
 	}
 
+	// The wasm operation that rounds a float to an integer value in MXCSR.RC's direction `rc`:
+	// nearest, floor, ceil, trunc.
+	void RoundOp(bool packed, bool f64, int rc) {
+		static const uint8_t  kScalar[2][4] = {{O::F32Nearest, O::F32Floor, O::F32Ceil, O::F32Trunc},
+		                                       {O::F64Nearest, O::F64Floor, O::F64Ceil, O::F64Trunc}};
+		static const uint32_t kPacked[2][4] = {
+		    {S::F32x4Nearest, S::F32x4Floor, S::F32x4Ceil, S::F32x4Trunc},
+		    {S::F64x2Nearest, S::F64x2Floor, S::F64x2Ceil, S::F64x2Trunc}};
+		if (packed) {
+			m_c.Simd(kPacked[f64 ? 1 : 0][rc]);
+		} else {
+			m_c.Op(kScalar[f64 ? 1 : 0][rc]);
+		}
+	}
+
+	// Rounds local `v` to integer values in the direction the program chose in MXCSR.RC.
+	void RoundByMxcsr(bool packed, bool f64, uint32_t v) {
+		auto rc_bit = [&](int32_t bit) { m_e.PushMxcsr(), m_c.I32(bit), m_c.Op(O::I32And); };
+		auto round  = [&](int rc) { m_c.Get(v), RoundOp(packed, f64, rc), m_c.Set(v); };
+		auto when   = [&](int32_t bit, auto&& set, auto&& clear) {
+            rc_bit(bit), m_c.Op(O::If), m_c.Byte(Wasm::kBlockVoid);
+            set();
+            m_c.Op(O::Else);
+            clear();
+            m_c.Op(O::End);
+		};
+		when(
+		    0x6000, [&]() { when(0x4000, [&]() { when(0x2000, [&]() { round(3); }, [&]() { round(2); }); }, [&]() { round(1); }); },
+		    [&]() { round(0); });
+	}
+
 	// cvttps2dq/cvtps2dq: like i32x4.trunc_sat_f32x4_s, but out-of-range and NaN lanes give
 	// 0x80000000 as on x86. Operand in kY.
 	void PackedToInt(bool round) {
 		if (round) {
-			m_c.Get(kY), m_c.Simd(S::F32x4Nearest), m_c.Set(kY);
+			RoundByMxcsr(true, false, kY);
 		}
 		m_c.Get(kY), m_c.Simd(S::I32x4TruncSatF32x4S);
 		m_c.I32(static_cast<int32_t>(0x80000000u)), m_c.Simd(S::I32x4Splat);
@@ -291,7 +322,7 @@ public:
 	void ScalarToInt(bool f64, uint8_t width, bool round) {
 		const uint32_t v = f64 ? kDa : kF;
 		if (round) {
-			m_c.Get(v), m_c.Op(f64 ? O::F64Nearest : O::F32Nearest), m_c.Set(v);
+			RoundByMxcsr(false, f64, v);
 		}
 		const double lim   = width == 64 ? 9223372036854775808.0 : 2147483648.0;
 		auto         konst = [&](double d) { f64 ? m_c.F64(d) : m_c.F32(static_cast<float>(d)); };
@@ -1133,17 +1164,25 @@ void EmitSse(Emitter& e, const X64::Insn& in, uint64_t at, uint64_t next, uint32
 		}
 
 		case SseOp::Round: {
-			const uint8_t mode = in.imm8 & 3; // nearest, floor, ceil, trunc
+			const bool by_mxcsr = (in.imm8 & 4) != 0;
 			if (in.scalar) {
-				static const uint8_t kF32[4] = {O::F32Nearest, O::F32Floor, O::F32Ceil, O::F32Trunc};
-				static const uint8_t kF64[4] = {O::F64Nearest, O::F64Floor, O::F64Ceil, O::F64Trunc};
-				s.SrcScalar(in.fsize), c.Op(f64 ? kF64[mode] : kF32[mode]);
+				const uint32_t v = f64 ? kDa : kF;
+				s.SrcScalar(in.fsize);
+				if (by_mxcsr) {
+					c.Set(v), s.RoundByMxcsr(false, f64, v), c.Get(v);
+				} else {
+					s.RoundOp(false, f64, in.imm8 & 3);
+				}
 				s.StoreScalarResult(in.fsize);
 			} else {
-				static const uint32_t kF32x4[4] = {S::F32x4Nearest, S::F32x4Floor, S::F32x4Ceil, S::F32x4Trunc};
-				static const uint32_t kF64x2[4] = {S::F64x2Nearest, S::F64x2Floor, S::F64x2Ceil, S::F64x2Trunc};
 				for (int h = 0; h < halves; h++) {
-					s.Src(h), c.Simd(f64 ? kF64x2[mode] : kF32x4[mode]), s.DstTop(h);
+					s.Src(h);
+					if (by_mxcsr) {
+						c.Set(kY), s.RoundByMxcsr(true, f64, kY), c.Get(kY);
+					} else {
+						s.RoundOp(true, f64, in.imm8 & 3);
+					}
+					s.DstTop(h);
 				}
 			}
 			break;
@@ -1185,7 +1224,7 @@ void EmitSse(Emitter& e, const X64::Insn& in, uint64_t at, uint64_t next, uint32
 			// Lanes that don't fit in an int32 (or NaN) give 0x80000000, as on x86.
 			s.Src(0), c.Set(kY);
 			if (!in.trunc) {
-				c.Get(kY), c.Simd(S::F64x2Nearest), c.Set(kY);
+				s.RoundByMxcsr(true, true, kY);
 			}
 			c.Get(kY), c.Simd(S::I32x4TruncSatF64x2SZero);
 			c.I32(static_cast<int32_t>(0x80000000u)), c.Simd(S::I32x4Splat);

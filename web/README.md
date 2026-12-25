@@ -227,14 +227,14 @@ instruction overwrites, so the state also matches where a region stops early for
 but the flags, so a flag skipped wrongly shows up as a branch going the other way. It checks about
 2.5 million instructions of the integer demo, 85 million of the SSE demo, 15 million of the
 instruction tests, 5 million of the AVX test and 23 million of the benchmark below, with no
-differences. A guest that reads `rdtsc` can't be compared this way, because Blink reads the host's
+differences. A guest that reads `rdtsc` can't be compared this way, because it reads the host's
 clock.
 
 The lockstep test also found bugs in Blink itself. `cmpps`/`cmpss`/`cmppd`/`cmpsd` wrote the
-comparison result as the float -1.0 instead of an all-ones mask. `web/blink_overrides/ssefloat.c`
-is Blink's file with that fixed (and `comiss`/`ucomiss` clearing AF, as the CPU does), and the
-build uses it in place of the original. `inc` and `neg` set AF differently from the CPU, which the
-build patches (see below).
+comparison result as the float -1.0 instead of an all-ones mask, and their "not less than" forms
+were wrong for NaNs. `web/blink_overrides/ssefloat.c` is Blink's file with that fixed (and
+`comiss`/`ucomiss` clearing AF, as the CPU does), and the build uses it in place of the original.
+`inc` and `neg` set AF differently from the CPU, which the build patches (see below).
 
 Translator bugs the tests found: a block that ended early at a 64-bit `imul` whose flags were
 needed kept the old instruction addresses, so it jumped into the middle of an instruction
@@ -299,11 +299,25 @@ copies a few Blink sources with exact text replacements (`kyty_patch_blink` in `
 so the submodule stays untouched: `GetOp` is renamed so `kyty_ops.c` sees every opcode first, VEX
 instructions are offered to `kyty_ops.c` before Blink's own dispatch, `0F 78` is decoded with its
 two immediate bytes, `xrstor` accepts the compacted header `xsavec` writes, `lzcnt` returns the
-count of leading zeros (Blink returned the index of the highest set bit), and `inc` and `neg` set
-AF as the CPU does.
+count of leading zeros (Blink returned the index of the highest set bit), `inc` and `neg` set
+AF as the CPU does, and the mistakes `insn_test` found (below) are corrected.
 
-Four tests cover the instruction set, each run with the translator and with the interpreter:
+Five tests cover the instruction set, each run with the translator and with the interpreter:
 
+- `guest/make_insn_test.py` generates 10,521 cases for `insn_test.c`: 7,521 forms of integer, SSE,
+  AVX, FMA, BMI and x87 instructions (every operand width, addressing mode and prefix, high byte
+  registers, conditions right after the instruction that sets them, MXCSR's rounding modes) and
+  3,000 random sequences of 3 to 20 instructions with branches and loops. Each runs 80 times with
+  other values, a quarter of them with the memory operand across a page boundary, and must leave the
+  same registers, flags and memory as on a real CPU (`tests/insn_expected.txt.gz`). It found 12
+  mistakes in Blink, now patched: `movnti` stored a vector register instead of the general one,
+  `imul r32` left the sign in the high half of `rdx`, `bsf` and `bsr` cleared the destination for a
+  zero source, `scas` subtracted the wrong way round, `cvtss2si` ignored the rounding mode, `lodsd`
+  kept the high half of `rax`, `cmpxchg8b` and `maskmovdqu` lost or damaged bytes across a page
+  boundary, `cmpxchg` cleared the high half of a register it didn't write, and `popcnt`, `lahf` and
+  `cmpps` differed in rarer ways. The translator ignored MXCSR's rounding mode too.
+  `build_insn_test.sh` builds the program and records a CPU's results; with a case number,
+  it and `insn_test.mjs translator <number>` print that case round by round.
 - `guest/cpu_ext_test.c` runs the added instructions on fixed and random inputs and compares with
   the same program run natively (`tests/cpu_ext_expected.txt`). It also runs the instructions NHL's
   log showed the interpreter running most (`vtestps`, `movzx` from `ch`, `movbe`, `cmpxchg16b`,
@@ -323,6 +337,7 @@ Four tests cover the instruction set, each run with the translator and with the 
   the conditions the translator works out from the operands instead of the flags.
 
 ```bash
+node web/tests/insn_test.mjs
 node web/tests/cpu_ext_test.mjs
 node web/tests/avx_test.mjs
 node web/tests/isa_sweep_test.mjs
@@ -608,8 +623,8 @@ calls `pthread_once` twice and calls `__error`; `tests/hle_test.mjs` checks the 
 the file in memory and once read on demand.
 
 `guest/kernel_test.c` is a C program that looks up libkernel functions by NID at run time (through
-a sixth HLE call, `resolve`) and checks 289 results: thread attributes and user stacks,
-per-thread keys, mutexes, conditions, rwlocks, semaphores, `SyncOnAddress`, `_umtx_op`, timer
+a sixth HLE call, `resolve`) and checks 300 results: thread attributes and user stacks,
+per-thread keys, errno and core numbers, the time stamp counter, mutexes, conditions, rwlocks, semaphores, `SyncOnAddress`, `_umtx_op`, timer
 events, time zones, `mmap`, direct memory (allocation in a window, reuse after a release, partial
 and checked releases, releases unmapping, the requests the kernel refuses), translated code kept
 when fresh memory is mapped and dropped when its own memory is replaced, code that loses its

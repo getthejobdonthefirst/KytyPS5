@@ -48,7 +48,7 @@ constexpr uint32_t kCF = 1u << 0, kPF = 1u << 2, kAF = 1u << 4, kZF = 1u << 6, k
                    kOF = 1u << 11, kLazyParity = 0xff000000u;
 
 struct Layout {
-	uint32_t regs, ip, flags, tlb, xmm, ymmh, fs_base;
+	uint32_t regs, ip, flags, tlb, xmm, ymmh, fs_base, mxcsr;
 	// Address of the exit counters (see ExitKind), or 0 to not count exits.
 	uint32_t exit_stats;
 	// Address of the spin-wait flags: i32 yield (read), i32 hit (set when a pause ends a turn).
@@ -408,6 +408,8 @@ public:
 		StopAt(insn_ip, index);
 		m_c.Op(Wasm::Op::End);
 	}
+
+	void PushMxcsr() { m_c.Get(kM), m_c.Mem(Wasm::Op::I32Load, m_l.mxcsr); }
 
 	void LoadXmm(uint8_t reg) {
 		m_c.Get(kM);

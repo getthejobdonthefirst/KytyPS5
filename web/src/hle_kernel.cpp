@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <deque>
 #include <cstdio>
 #include <cstring>
@@ -42,7 +43,7 @@ constexpr uint64_t kErrAcces = 0x8002000Du;
 constexpr uint64_t kErrFault = 0x8002000Eu;
 
 // Guest pages owned by the handlers.
-constexpr uint64_t kObjects     = 0x0000000010400000ull; // errno and the main thread's handle (RW)
+constexpr uint64_t kObjects     = 0x0000000010400000ull; // the main thread's handle (RW)
 constexpr uint64_t kObjectsSize = 0x100000;
 // Mutexes, condition variables, attributes and the other objects the guest holds a handle to.
 // Mapped 1 MiB at a time as it fills; destroyed 64-byte objects are reused.
@@ -50,7 +51,7 @@ constexpr uint64_t kObjectHeap     = 0x0000000b00000000ull;
 constexpr uint64_t kObjectHeapSize = 0x0000000040000000ull; // 1 GiB, about 16 million objects
 constexpr uint64_t kObjectChunk    = 0x100000;
 constexpr uint64_t kFreedObject    = 0x6465657246797479ull; // marks a destroyed object
-constexpr uint64_t kErrnoAddr   = kObjects;
+constexpr uint64_t kErrnoOffset = 16; // of a thread's errno in the object its handle points to
 constexpr uint64_t kSelfAddr    = kObjects + 0x100;
 constexpr uint64_t kCode        = 0x0000000010500000ull; // trampolines (RX)
 constexpr uint64_t kCallVoidAndReturn0 = kCode;          // sub rsp,8; call rdi; add rsp,8; xor eax,eax; ret
@@ -163,8 +164,9 @@ uint64_t NowNs() {
 	return static_cast<uint64_t>((emscripten_get_now() - g_start_ms) * 1e6);
 }
 
-void SetErrno(int e) {
-	Write32(kErrnoAddr, static_cast<uint32_t>(e));
+uint64_t ErrnoAddr(); // the current thread's, defined with the threads below
+void     SetErrno(int e) {
+	Write32(ErrnoAddr(), static_cast<uint32_t>(e));
 }
 
 // --- Time (LibKernel time functions in src/kernel/pthread.cpp) ---
@@ -173,12 +175,22 @@ Action GetProcessTime(const uint64_t* /*a*/, uint64_t* r) { // sceKernelGetProce
 	*r = NowNs() / 1000;
 	return Action::Return;
 }
+// The time stamp counter, at the PS5's rate (GUEST_TSC_FREQUENCY in KytyPS5) and counted from the
+// program's start: what RDTSC, sceKernelReadTsc and the process time counter return. It never returns
+// a value twice. Browsers only move their clock every 5 to 100 microseconds, and programs divide by
+// the time between two readings.
+constexpr uint64_t kTscFrequency = 1600000000;
+uint64_t           g_last_tsc    = 0;
+uint64_t           ReadTsc() {
+	g_last_tsc = std::max(NowNs() * 8 / 5, g_last_tsc + 1);
+	return g_last_tsc;
+}
 Action GetCounter(const uint64_t* /*a*/, uint64_t* r) { // ProcessTimeCounter, ReadTsc
-	*r = NowNs();
+	*r = ReadTsc();
 	return Action::Return;
 }
 Action GetCounterFrequency(const uint64_t* /*a*/, uint64_t* r) {
-	*r = 1000000000ull;
+	*r = kTscFrequency;
 	return Action::Return;
 }
 bool WriteTimespec(uint64_t clock, uint64_t tp) {
@@ -209,7 +221,7 @@ Action PosixGettimeofday(const uint64_t* a, uint64_t* r) {
 // --- errno, TLS, process (src/libs/libKernel.cpp) ---
 
 Action GetErrorAddr(const uint64_t* /*a*/, uint64_t* r) { // __error
-	*r = kErrnoAddr;
+	*r = ErrnoAddr();
 	return Action::Return;
 }
 Action TlsGetAddr(const uint64_t* a, uint64_t* r); // defined with the threads below
@@ -358,6 +370,23 @@ Thread& Cur() {
 }
 size_t CurIndex() {
 	return g_cur;
+}
+uint64_t ErrnoAddr() {
+	return Cur().handle + kErrnoOffset;
+}
+
+// Everything runs on one core, but each thread is told one that its affinity mask allows, the same
+// every time: a game that keeps data for each core and pins its threads to different ones doesn't
+// expect two threads to share it.
+constexpr uint64_t kAllCores = 0x1fff;
+uint32_t           CurrentCore() {
+	const uint64_t mask = (Cur().affinity & kAllCores) != 0 ? Cur().affinity & kAllCores : kAllCores;
+	size_t         skip = g_cur % static_cast<size_t>(std::popcount(mask));
+	for (uint32_t core = 0;; core++) {
+		if (((mask >> core) & 1u) != 0 && skip-- == 0) {
+			return core;
+		}
+	}
 }
 
 bool Runnable(const Thread& t, double now) {
@@ -673,6 +702,9 @@ Action PthreadCreateImpl(uint64_t out, uint64_t attr, uint64_t entry, uint64_t a
 		t.policy     = Read32(h + kAttrPolicy);
 		t.prio       = Read32(h + kAttrPrio);
 	}
+	if (t.affinity == 0) {
+		t.affinity = Cur().affinity;
+	}
 	t.handle = NewObject();
 	if (t.handle == 0) {
 		*r = kErrNomem;
@@ -842,7 +874,7 @@ Action PthreadSetschedparam(const uint64_t* a, uint64_t* r) { // (thread, int po
 }
 Action PthreadGetaffinity(const uint64_t* a, uint64_t* r) { // (thread, SceKernelCpumask*)
 	const Thread* t = FindThread(a[0]);
-	*r = t == nullptr ? kErrSrch : Write64(a[1], t->affinity != 0 ? t->affinity : 0x1fff) ? kOk : kErrInval;
+	*r = t == nullptr ? kErrSrch : Write64(a[1], t->affinity != 0 ? t->affinity : kAllCores) ? kOk : kErrInval;
 	return Action::Return;
 }
 Action PthreadSetaffinity(const uint64_t* a, uint64_t* r) { // (thread, mask)
@@ -3988,9 +4020,8 @@ Action Getpagesize(const uint64_t* /*a*/, uint64_t* r) {
 	*r = kPage16k;
 	return Action::Return;
 }
-// sceKernelGetCurrentCpu: everything runs on one core.
-Action GetCurrentCpu(const uint64_t* /*a*/, uint64_t* r) {
-	*r = 0;
+Action GetCurrentCpu(const uint64_t* /*a*/, uint64_t* r) { // sceKernelGetCurrentCpu
+	*r = CurrentCore();
 	return Action::Return;
 }
 // inet_pton(af, const char* src, void* dst) for IPv4: 1, 0 if not an address, -1 for another family.
@@ -5435,6 +5466,7 @@ void Reset(const Context& ctx) {
 	g_threads[0].stack_size = ctx.main_stack_size;
 	g_cur                  = 0;
 	g_next_stack           = kStacks;
+	g_last_tsc             = 0;
 
 	kyty_cpu_map(kObjects, kObjectsSize, KYTY_CPU_PROT_READ | KYTY_CPU_PROT_WRITE);
 	const uint64_t self = kSelfAddr;
@@ -6227,3 +6259,11 @@ void CountCall() {
 }
 
 } // namespace WebHle
+
+// For RDTSC, and for the core number of RDTSCP and RDPID (Blink's time.c, patched in CMakeLists.txt).
+extern "C" uint64_t kyty_read_tsc() {
+	return WebHle::ReadTsc();
+}
+extern "C" uint32_t kyty_current_core() {
+	return WebHle::CurrentCore();
+}

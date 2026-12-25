@@ -524,7 +524,7 @@ void kyty_cpu_get_state(uint64_t* out) {
 }
 
 void kyty_jit_layout(uint32_t* regs, uint32_t* ip, uint32_t* flags, uint32_t* tlb,
-                     uint32_t* xmm, uint32_t* ymmh, uint32_t* fs_base) {
+                     uint32_t* xmm, uint32_t* ymmh, uint32_t* fs_base, uint32_t* mxcsr) {
 	// Translated code addresses the machine through its pointer plus these offsets; the TLB is
 	// a fixed address in linear memory.
 	*regs    = (uint32_t)offsetof(struct Machine, weg);
@@ -534,6 +534,7 @@ void kyty_jit_layout(uint32_t* regs, uint32_t* ip, uint32_t* flags, uint32_t* tl
 	*xmm     = (uint32_t)offsetof(struct Machine, xmm);
 	*ymmh    = (uint32_t)offsetof(struct Machine, ymmh);
 	*fs_base = (uint32_t)offsetof(struct Machine, fs.base);
+	*mxcsr   = (uint32_t)offsetof(struct Machine, mxcsr);
 }
 
 uint32_t kyty_jit_translate(uint64_t addr, uint32_t size, uint32_t write) {

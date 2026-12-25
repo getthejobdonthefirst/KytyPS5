@@ -57,6 +57,8 @@ constexpr uint32_t kMaxReturnGuess = 16; // return addresses a ret checks before
 // Indirect jumps and calls branch straight to the targets they went to before when those are in
 // the region (kyty_jit_set_indirect_dispatch), and a region they keep leaving is translated again.
 bool               g_indirect_dispatch = true;
+// Code left to the interpreter, for tests of it (kyty_jit_set_exclude).
+uint64_t           g_exclude_start = 0, g_exclude_end = 0;
 constexpr uint32_t kMaxIndirectTargets = 16;
 
 constexpr uint32_t kMaxBlockInsns   = 64;
@@ -252,12 +254,18 @@ void EmitBitScan(Emitter& e, const X64::Insn& in, uint64_t at, uint32_t idx, boo
 	}
 	e.Value(in.src, w), c.Set(kA);
 	switch (in.bitop) {
-		case X64::BitOp::Bsf: // 0 for a zero source, as Blink writes
-			c.I64(0), c.Get(kA), c.Op(O::I64Ctz), c.Get(kA), c.Op(O::I64Eqz), c.Op(O::Select);
-			break;
+		case X64::BitOp::Bsf: // a zero source leaves the register as it was, all 64 bits of it
 		case X64::BitOp::Bsr:
-			c.I64(0), c.I64(63), c.Get(kA), c.Op(O::I64Clz), c.Op(O::I64Sub), c.Get(kA), c.Op(O::I64Eqz);
-			c.Op(O::Select);
+			e.LoadReg(in.dst.reg), c.Tee(kB);
+			if (in.bitop == X64::BitOp::Bsf) {
+				c.Get(kA), c.Op(O::I64Ctz);
+			} else {
+				c.I64(63), c.Get(kA), c.Op(O::I64Clz), c.Op(O::I64Sub);
+			}
+			if (w == 16) {
+				c.Get(kB), c.I64(~0xffffll), c.Op(O::I64And), c.Op(O::I64Or);
+			}
+			c.Get(kA), c.Op(O::I64Eqz), c.Op(O::Select);
 			break;
 		case X64::BitOp::Tzcnt: // the width for a zero source
 			c.Get(kA);
@@ -285,14 +293,14 @@ void EmitBitScan(Emitter& e, const X64::Insn& in, uint64_t at, uint32_t idx, boo
 					c.Op(O::I32Or);
 				});
 				break;
-			default: // popcnt: ZF = the source is zero; CF, SF, OF and PF clear
-				e.UpdateFlags(kCF | kZF | kSF | kOF | kLazyParity, [&]() {
+			default: // popcnt: ZF = the source is zero; the others clear
+				e.UpdateFlags(kCF | kZF | kSF | kOF | kAF | kLazyParity, [&]() {
 					c.Get(kA), c.Op(O::I64Eqz), c.I32(6), c.Op(O::I32Shl), c.I32(1 << 24), c.Op(O::I32Or);
 				});
 				break;
 		}
 	}
-	e.StoreReg(in.dst.reg, w, kR);
+	e.StoreReg(in.dst.reg, in.bitop == X64::BitOp::Bsf || in.bitop == X64::BitOp::Bsr ? 64 : w, kR);
 }
 
 // Emits an instruction that doesn't transfer control. `idx` is its index in the basic block,
@@ -817,9 +825,6 @@ void EmitBody(Emitter& e, const X64::Insn& in, uint64_t at, uint32_t idx, bool f
 			}
 			c.Op(O::Else);
 			{
-				if (!dst_mem && w == 32) { // a 32-bit register destination is written either way
-					e.StoreReg(in.dst.reg, w, kB);
-				}
 				e.StoreReg(0, w, kB);
 			}
 			c.Op(O::End);
@@ -1080,6 +1085,11 @@ extern "C" void kyty_jit_set_exit_stats(int on) {
 	g_exit_stats = on != 0;
 }
 
+extern "C" void kyty_jit_set_exclude(uint64_t start, uint64_t end) {
+	g_exclude_start = start;
+	g_exclude_end   = end;
+}
+
 extern "C" void kyty_jit_set_region_limits(uint32_t blocks, uint32_t insns) {
 	g_max_region_blocks = blocks < 1 ? 1 : blocks;
 	g_max_region_insns  = insns < 1 ? 1 : insns;
@@ -1091,7 +1101,7 @@ namespace {
 // blocks are free to take, and the run loop enters the new region at the blocks it took.
 int Compile(uint64_t start_ip, int32_t replace, int32_t* entry) {
 	Layout l{};
-	kyty_jit_layout(&l.regs, &l.ip, &l.flags, &l.tlb, &l.xmm, &l.ymmh, &l.fs_base);
+	kyty_jit_layout(&l.regs, &l.ip, &l.flags, &l.tlb, &l.xmm, &l.ymmh, &l.fs_base, &l.mxcsr);
 	l.exit_stats = g_exit_stats ? static_cast<uint32_t>(reinterpret_cast<uintptr_t>(kyty_jit_exit_stats())) : 0;
 	l.pause      = kyty_jit_pause_address();
 	l.ind_exit   = kyty_jit_ind_exit_address();
@@ -1144,6 +1154,9 @@ int Compile(uint64_t start_ip, int32_t replace, int32_t* entry) {
 		// Small functions it calls are the exception: they are copied, so the call and the
 		// return stay here.
 		if (found.count(a) != 0 || (a != start_ip && elsewhere(a) && copied.count(a) == 0)) {
+			continue;
+		}
+		if (a >= g_exclude_start && a < g_exclude_end) {
 			continue;
 		}
 		Block b = DecodeBlock(a, found, std::min(g_max_block_insns, g_max_region_insns - total));

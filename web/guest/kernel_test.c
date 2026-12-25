@@ -178,6 +178,9 @@ static Fn K(const char* nid) {
 #define GETARGV            "FJmglmTMdr4"
 #define UUID_CREATE        "Xjoosiw+XPI"
 #define CURRENT_CPU        "g0VTBxfJyu0"
+#define SETAFFINITY        "bt3CTBKmGyI"
+#define READ_TSC           "-2IRUCO--PM"
+#define TSC_FREQUENCY      "1j3S3n-tTW4"
 #define CPUMASK            "La9uyZv4Kvw"
 #define GETPAGESIZE        "k+AXqu2-eBc"
 #define MKDIR              "1-LFLmRFxxM"
@@ -355,6 +358,57 @@ static void TestThreads(void) {
 	EXPECT_EQ("destroyed mutex object reused", m2, first);
 	EXPECT_INT("lock reused mutex", C1(MUTEX_LOCK, &m2), 0);
 	EXPECT_INT("unlock reused mutex", C1(MUTEX_UNLOCK, &m2), 0);
+}
+
+// --- Each thread's own errno and core, and the time stamp counter ---
+
+static u64 Rdtsc(u32* core) { // RDTSCP
+	u32 lo, hi;
+	__asm__ volatile("rdtscp" : "=a"(lo), "=d"(hi), "=c"(*core));
+	return (u64)hi << 32 | lo;
+}
+
+static void* OwnErrnoWorker(void* arg) {
+	u64* out = (u64*)arg;
+	u32  core = 0;
+	C2(SETAFFINITY, Self(), 1 << 5);
+	out[0] = C0(CURRENT_CPU);
+	Rdtsc(&core);
+	out[1] = core;
+	const u8 ip[4] = {192, 168, 1, 20};
+	char     text[4];
+	C4(INET_NTOP, 2, ip, text, sizeof(text)); // ENOSPC
+	out[2] = (u64)Errno();
+	return 0;
+}
+
+static void TestThreadState(void) {
+	u8  ip[4];
+	u64 seen[3] = {0, 0, 0};
+	C3(INET_PTON, 99, "1.2.3.4", ip); // EAFNOSUPPORT
+	EXPECT_INT("errno", Errno(), 47);
+	Join(Spawn(OwnErrnoWorker, (u64)seen, "errno"));
+	EXPECT_EQ("a worker's errno", seen[2], 28);
+	EXPECT_INT("errno after a worker's failed call", Errno(), 47);
+	EXPECT_EQ("core of a pinned thread", seen[0], 5);
+	EXPECT_EQ("core of a pinned thread from rdtscp", seen[1], 5);
+
+	const u64 frequency = C0(TSC_FREQUENCY);
+	EXPECT_EQ("GetTscFrequency", frequency, 1600000000);
+	u32       core  = 0;
+	const u64 first = C0(READ_TSC), second = Rdtsc(&core), third = C0(READ_TSC);
+	EXPECT("rdtsc reads the same counter as ReadTsc", first < second && second < third && third - first < frequency);
+	u64 last = third;
+	int rises = 1;
+	for (int i = 0; i < 1000; i++) {
+		const u64 now = Rdtsc(&core);
+		rises &= now > last;
+		last = now;
+	}
+	EXPECT("rdtsc never repeats a value", rises);
+	C1(USLEEP, 20000);
+	const u64 slept = Rdtsc(&core) - last;
+	EXPECT("rdtsc runs at its frequency", slept > frequency / 60 && slept < frequency / 2);
 }
 
 // --- Cancel and CondSignalto ---
@@ -1026,6 +1080,7 @@ static void TestAio(void) {
 
 static void RunAll(void) {
 	TestThreads();
+	TestThreadState();
 	TestFairTurns();
 	TestPauseYields();
 	TestCancelAndSignalto();

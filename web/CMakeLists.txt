@@ -76,7 +76,43 @@ kyty_patch_blink(machine.c
 	# LZCNT (F3 0F BD, Blink's AluTzcnt: its names are swapped) returned the index of the highest
 	# set bit instead of the number of leading zeros.
 	"  u64 r = x ? bsr(x) : bits%SEMI%"
-	"  u64 r = x ? bits - 1 - bsr(x) : bits%SEMI%")
+	"  u64 r = x ? bits - 1 - bsr(x) : bits%SEMI%"
+	# What tests/insn_test.mjs found different from a real CPU: BSF and BSR leave the register alone
+	# for a zero source (Blink wrote 0), POPCNT clears AF, LAHF's bit 3 is 0, and CMPXCHG8B
+	# clears the high halves of rax and rdx when it loads them, and writes memory that crosses a page.
+	"  WriteRegister(\n      rde, RegRexrReg(m, rde),\n      op(ReadMemory(rde, GetModrmRegisterWordPointerReadOszRexw(A)), m))%SEMI%"
+	"  u64 x = ReadMemory(rde, GetModrmRegisterWordPointerReadOszRexw(A))%SEMI%\n  u64 r = op(x, m)%SEMI%\n  if (!x && (op == AluBsf || op == AluBsr)) return%SEMI%\n  WriteRegister(rde, RegRexrReg(m, rde), r)%SEMI%"
+	"  m->flags = SetFlag(m->flags, FLAGS_PF, false)%SEMI%\n  return popcount(x)%SEMI%"
+	"  m->flags = SetFlag(m->flags, FLAGS_PF, false)%SEMI%\n  m->flags = SetFlag(m->flags, FLAGS_AF, false)%SEMI%\n  return popcount(x)%SEMI%"
+	"  m->ah = ExportFlags(m->flags)%SEMI%" "  m->ah = (ExportFlags(m->flags) & 0xd7) | 2%SEMI%"
+	"    Write32(m->ax, a)%SEMI%\n    Write32(m->dx, d)%SEMI%" "    Put64(m->ax, a)%SEMI%\n    Put64(m->dx, d)%SEMI%"
+	"  uint32_t d, a%SEMI%\n  p = GetModrmRegisterXmmPointerRead8(A)%SEMI%" "  uint32_t d, a%SEMI%\n  p = GetModrmRegisterXmmPointerWrite8(A)%SEMI%"
+	"  uint64_t d, a%SEMI%\n  p = GetModrmRegisterXmmPointerRead16(A)%SEMI%" "  uint64_t d, a%SEMI%\n  p = GetModrmRegisterXmmPointerWrite16(A)%SEMI%")
+# The one-operand IMUL r/m32 clears the high half of rdx (Blink sign-extended edx into it).
+kyty_patch_blink(divmul.c
+	"    unsigned of = edxeax != (i32)edxeax%SEMI%\n    Put64(m->ax, (u32)edxeax)%SEMI%\n    Put64(m->dx, edxeax >> 32)%SEMI%"
+	"    unsigned of = edxeax != (i32)edxeax%SEMI%\n    Put64(m->ax, (u32)edxeax)%SEMI%\n    Put64(m->dx, (u32)(edxeax >> 32))%SEMI%")
+# SCAS compares the accumulator with memory (Blink had them the other way round, which only shows
+# in CF, SF, OF, AF and PF), and LODSD clears the high half of rax.
+kyty_patch_blink(string.c
+	"            m, ReadInt(Load(m, AddressDi(A), n, s[1]), RegLog2(rde)),\n            ReadInt(m->ax, RegLog2(rde)))%SEMI%"
+	"            m, ReadInt(m->ax, RegLog2(rde)),\n            ReadInt(Load(m, AddressDi(A), n, s[1]), RegLog2(rde)))%SEMI%"
+	"        memmove(m->ax, Load(m, AddressSi(A), n, s[1]), n)%SEMI%"
+	"        memmove(m->ax, Load(m, AddressSi(A), n, s[1]), n)%SEMI%\n        if (n == 4) Put64(m->ax, Get32(m->ax))%SEMI%")
+# MOVNTI stored the vector register with the general register's number, MASKMOVDQU across a page
+# boundary wrote garbage to the bytes its mask leaves out, and CVTSS2SI always rounded to the
+# nearest integer, whatever MXCSR says.
+kyty_patch_blink(ssemov.c
+	"  mem = BeginStore(m, v, n, p, b)%SEMI%\n  for (i = 0%SEMI% i < n%SEMI% ++i) {\n    if (XmmRexbRm(m, rde)[i] & 0x80) {"
+	"  mem = BeginStore(m, v, n, p, b)%SEMI%\n  if (mem == b) CopyFromUserRead(m, b, v, n)%SEMI%\n  for (i = 0%SEMI% i < n%SEMI% ++i) {\n    if (XmmRexbRm(m, rde)[i] & 0x80) {"
+	"    memcpy(ComputeReserveAddressWrite8(A), XmmRexrReg(m, rde), 8)%SEMI%\n  } else {\n    memcpy(ComputeReserveAddressWrite4(A), XmmRexrReg(m, rde), 4)%SEMI%"
+	"    memcpy(ComputeReserveAddressWrite8(A), RegRexrReg(m, rde), 8)%SEMI%\n  } else {\n    memcpy(ComputeReserveAddressWrite4(A), RegRexrReg(m, rde), 4)%SEMI%")
+kyty_patch_blink(cvt.c
+	"  n = Rexw(rde) ? ToInt64(rintf(f.f)) : ToInt32(rintf(f.f))%SEMI%"
+	"  n = Rexw(rde) ? ToInt64(SseRoundDouble(m, f.f)) : ToInt32(SseRoundDouble(m, f.f))%SEMI%")
+# CMPXCHG on a 32-bit register: its high half is only cleared when the register is written.
+kyty_patch_blink(cmpxchg.c
+	"    if (IsModrmRegister(rde)) {\n      Put32(p + 4, 0)%SEMI%" "    if (didit && IsModrmRegister(rde)) {\n      Put32(p + 4, 0)%SEMI%")
 # AF after INC (the carry out of bit 3: the result's low nibble is 0) and NEG (a borrow into bit 4:
 # the operand's low nibble isn't 0). Blink compared with an operand INC doesn't have and used CF
 # for NEG; the translator computes them as the CPU does, and the lockstep test compares AF too.
@@ -89,6 +125,13 @@ kyty_patch_blink(alu.c
 	"  af = cf = !!x%SEMI%\n  of = x == 0x8000%SEMI%" "  cf = !!x%SEMI%\n  af = (x & 15) != 0%SEMI%\n  of = x == 0x8000%SEMI%"
 	"  af = cf = !!x%SEMI%\n  of = x == 0x80000000%SEMI%" "  cf = !!x%SEMI%\n  af = (x & 15) != 0%SEMI%\n  of = x == 0x80000000%SEMI%"
 	"  af = cf = !!x%SEMI%\n  of = x == 0x8000000000000000%SEMI%" "  cf = !!x%SEMI%\n  af = (x & 15) != 0%SEMI%\n  of = x == 0x8000000000000000%SEMI%")
+# RDTSC is the counter sceKernelReadTsc returns (Blink's fallback counted three times per
+# nanosecond), and RDTSCP and RDPID name the core the thread was given (sceKernelGetCurrentCpu).
+kyty_patch_blink(time.c
+	"void OpRdtsc(P) {" "u64 kyty_read_tsc(void)%SEMI%\nu32 kyty_current_core(void)%SEMI%\nvoid OpRdtsc(P) {"
+	"  struct timespec ts%SEMI%\n  unassert(!clock_gettime(CLOCK_MONOTONIC, &ts))%SEMI%\n  c = ts.tv_sec%SEMI%\n  c *= 1000000000%SEMI%\n  c += ts.tv_nsec%SEMI%\n  c *= 3%SEMI%  // the fudge factor"
+	"  c = kyty_read_tsc()%SEMI%"
+	"  core = 0%SEMI%\n  node = 0%SEMI%" "  core = kyty_current_core()%SEMI%\n  node = 0%SEMI%")
 # 0F 78 (SSE4a EXTRQ/INSERTQ) has two immediate bytes; Blink's decoder reads one.
 kyty_patch_blink(x86.c
 	"        if (Osz(x->op.rde) || Rep(x->op.rde) == 2) {\n          *imm_width = xed_bytes2bits(1)%SEMI%"
