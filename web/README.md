@@ -96,13 +96,21 @@ page no storage, a picked game folder's files are kept only for the visit.
    and the few instructions before that, disassembled, so it shows where a bad pointer was
    loaded), the crashed thread's own last 12 system calls, and the last 24 system calls of all
    threads with their arguments and results (and the path or name given to file, module and
-   symbol calls). `tests/crash_test.mjs` crashes a program two calls deep on a null pointer and
-   checks all three. `run.html` prints it
+   symbol calls). It also follows the frame pointers, which PS5 programs keep, to the crashed
+   function and four of its callers: each one's code from its start (around the crash or the
+   call), the memory that the registers point to, with the callers' registers read from where
+   the prologues saved them, and the crashed function's stack. Addresses in modules, text and
+   memory that the GPU changed are named. That is enough to see which field of which object held
+   a bad pointer. `failedCalls()` lists each system function that returned an error, with how
+   often, its last arguments and where it was called from: a game often crashes long after the
+   call it relied on failed. `tests/crash_test.mjs` crashes a program two calls deep on a null
+   pointer and checks all of these. `run.html` prints it
    with the names of the functions skipped so far, and its "Copy log" button copies the whole log
    for a bug report. For a program that runs but never draws, the copy adds `activityReport()`:
    the functions called most, the paths the program looked for that aren't there, and for each
    thread whether it runs, waits (in which call, on what object, called from where) or sleeps,
-   its likely return addresses and its last call.
+   its likely return addresses and its last call. It also adds the renderer's counts, every
+   reason draws were skipped, and the parts of the program's memory that the GPU changed.
 5. Hot code is translated to WebAssembly (see below).
 
 ## x86-64 to WebAssembly translator
@@ -801,11 +809,28 @@ writer refuses `OpIsNan` and `OpIsInf`, which KytyPS5 emits for the GPU's NaN-aw
 `v_min_f32`, `v_cvt_u32_f32` and the like: on 32-bit floats they become tests of the bits (the
 magnitude above an infinity's for a NaN, equal to it for an infinity), which also hold where the
 browser's shader compiler assumes there are no NaNs. NHL's log showed 719 draws skipped over it.
+KytyPS5 keeps integers unsigned and picks the signed instruction where one is meant
+(`OpShiftRightArithmetic`, `OpBitFieldSExtract`, `OpConvertSToF`, `SMin` and so on), but naga goes
+by the operands' type, so negative numbers came out as large ones: `lower_signs` casts the
+operands and results to the sign the instruction names. It also turns "unordered" float
+comparisons, which naga reads as ordered ones, into the opposite comparison negated, so that a
+NaN gives what the GPU does. `OpMemoryBarrier`, which KytyPS5 puts after every atomic, is dropped:
+WGSL's barriers also wait for the workgroup's other threads, so browsers only take them where
+every thread goes.
 KytyPS5 runs a guest wave on a host subgroup; naga can't read
 `OpGroupNonUniformBallotBitExtract`, which becomes plain bit arithmetic, WGSL that uses subgroups
 gets `enable subgroups;`, and `translate_opts` can lower every subgroup operation to a wave of one
 lane (below). `src/gpu_web.mjs` ties the two together for WebGPU, caches the results and drops clip distances on
 devices without the `clip-distances` feature.
+
+Two fields of KytyPS5's SPIR-V `Profile` say what WebGPU lacks (both are true for Vulkan).
+Without `narrow_storage`, buffers of 8 and 16-bit elements are read and written as 32-bit words:
+a load shifts and masks its word, and a store merges its bits into the word in a
+compare-exchange loop, since other threads may write the rest of it. Without `signed_atomics`,
+which naga can't tell from unsigned ones, `buffer_atomic_smin` and `smax` are such loops too. The
+"GPU 8 and 16-bit buffer elements test" (`guest/make_narrow_test.py`) loads and stores both sizes,
+sign-extended and through typed buffers, twice, the second time reading what the first wrote
+through buffers that overlap; NHL's log showed one compute shader skipped every frame over them.
 
 `gpu.html` is the self test. Hand-assembled RDNA2 shaders go through the whole path: a vertex
 shader that places a triangle by vertex index, a pixel shader that writes magenta, and a pixel
@@ -813,7 +838,8 @@ shader that loads a buffer descriptor from a table in PS5 memory and reads a con
 A third pixel shader samples a Standard4KB-tiled PS5 texture through a T# and S#. The page draws
 them with WebGPU, reads the pixels back and checks them. `tests/shader_test.mjs` checks the
 recompiler, walker and naga steps in Node, including a pixel shader whose NaN-aware `v_max_f32`
-and `v_cvt_u32_f32` become `OpIsNan`, and NaN and infinity tests on vectors.
+and `v_cvt_u32_f32` become `OpIsNan`, NaN and infinity tests on vectors, 8 and 16-bit buffers and
+signed operations.
 
 Textures (`src/texture_web.cpp`): a T# is decoded, the texture is read from guest memory and
 detiled on the CPU with KytyPS5's own tiling tables (`graphics/guest_gpu/tile.cpp`), addressed the
@@ -894,9 +920,15 @@ pixels that reach the screen.
 
 `DISPATCH_DIRECT` is recorded in the same stream (compute program, user data,
 `COMPUTE_NUM_THREAD_*`, `COMPUTE_PGM_RSRC2`), compiled with the compute input setup of KytyPS5's
-`ShaderGetStaticInputInfoCS` and run as a WebGPU compute pass. Buffers a shader writes stay on
-the GPU for later draws and dispatches in the batch and are copied back to guest memory
-afterwards (the whole 256-byte-aligned range). WebGPU can't block, so `run.html` turns on fence
+`ShaderGetStaticInputInfoCS` and run as a WebGPU compute pass. Shaders get a copy of the guest memory each buffer covers, one per range and batch. What they
+write stays on the GPU for later draws and dispatches in the batch, whose own copies of the same
+memory are brought up to date there, and is copied back to guest memory afterwards. Only the
+bytes that changed are: a buffer often covers more than its shader writes (KytyPS5's unbounded
+V#s are cut at 16 MB here), and copying all of it back would undo what the program wrote there
+while the GPU ran. A batch starts once the one before it is done, and work that has to read
+guest memory an earlier dispatch of its batch wrote (thread-counted indirect dispatches,
+primitives and indices rewritten on the CPU, textures) waits for those results to land first.
+WebGPU can't block, so `run.html` turns on fence
 deferral: a `RELEASE_MEM` / `EVENT_WRITE_EOP` behind recorded draws is held in `hle_kernel.cpp`
 until the page reports that batch's GPU work and write-backs are done (`completeDrawBatch`), and
 only then is the label written and the graphics event triggered. A game polling or waiting on
@@ -906,6 +938,11 @@ compute dispatch test" program (`guest/make_compute_test.py`) stores 64 values w
 that label follows in its command buffer. `tests/compute_test.mjs` checks the deferral and that
 the wait passes while the label is held, and the browser test checks the program exits with 105. Batches complete
 in order, so a later batch with nothing to write back can't release an earlier batch's fence.
+
+WebGPU checks shaders and commands in the background and only tells a page that asks: work with a
+mistake in it does nothing, and neither does anything else in its command buffer. So the draws of
+a new pipeline get a command buffer of their own until the browser has accepted the pipeline; the
+page counts draws lost to a refused shader, with the browser's reason, and skips them from then on.
 
 Compute and pixel shaders that write textures (`image_store`, `image_store_mip`) bind WebGPU
 storage textures, typed from the T#. When the page starts it checks which formats this device

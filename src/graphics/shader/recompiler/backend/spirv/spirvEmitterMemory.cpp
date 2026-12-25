@@ -1452,7 +1452,17 @@ void DefineGetBdaPointer(EmitterState& state) {
 }
 
 uint32_t EmitAtomic32(ValueEmitContext& ctx, const IR::Inst& inst) {
-	const auto& mem = ctx.Memory(inst);
+	const auto& mem    = ctx.Memory(inst);
+	const auto  opcode = SpirvAtomicOpcode(inst.GetOpcode());
+	if (!ctx.state.profile.signed_atomics &&
+	    (opcode == spv::OpAtomicSMin || opcode == spv::OpAtomicSMax)) {
+		return EmitAtomicUpdate(
+		    ctx, inst, mem, [opcode](EmitterState& state, uint32_t old, uint32_t value) {
+			    return opcode == spv::OpAtomicSMin
+			               ? EmitGlsl<GLSLstd450SMin, IR::Type::U32>(state, old, value)
+			               : EmitGlsl<GLSLstd450SMax, IR::Type::U32>(state, old, value);
+		    });
+	}
 	return EmitAtomicAccess(ctx, inst, mem, [&](uint32_t pointer) {
 		const auto scope =
 		    mem.kind == IR::ResourceKind::Lds ? spv::ScopeWorkgroup : spv::ScopeDevice;

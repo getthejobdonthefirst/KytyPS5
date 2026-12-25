@@ -2106,9 +2106,12 @@ constexpr int16_t kEvfiltGraphics = -14;
 uint64_t g_gpu_submits = 0, g_gpu_packets = 0, g_gpu_draws = 0, g_gpu_dispatches = 0;
 uint64_t g_gpu_labels = 0, g_gpu_unknown = 0;
 
+std::map<uint64_t, GpuWrite> g_gpu_writes; // by start
+
 void GpuReleaseMemNow(uint32_t data_sel, uint32_t int_sel, uint64_t addr, uint64_t data) {
 	g_gpu_labels++;
 	if (addr != 0 && int_sel != 4) {
+		if (data_sel >= 1 && data_sel <= 3) NoteGpuWrite(addr, data_sel == 1 ? 4 : 8, "fences");
 		switch (data_sel) {
 			case 1: Write32(addr, static_cast<uint32_t>(data)); break;
 			case 3: data = NowNs() / 10; [[fallthrough]]; // 100 MHz reference clock
@@ -2170,6 +2173,7 @@ void GpuDmaData(const uint32_t* b) {
 		return;
 	}
 	kyty_cpu_write(dst, buf.data(), n);
+	NoteGpuWrite(dst, n, src_sel == 2 ? "DMA_DATA fills" : "DMA_DATA copies");
 }
 
 // Register state for draws (pm4Handlers.cpp CpOpSetShaderReg / CpOpSetContextReg and friends).
@@ -2623,8 +2627,10 @@ bool GpuExecute(GpuExecution& ex) {
 							// A GDS destination: there is no GDS here.
 						} else if ((b[0] & 0x10000u) != 0) {
 							kyty_cpu_write(dst, b + 3 + n - 1, 4); // all to one address: the last stays
+							NoteGpuWrite(dst, 4, "WRITE_DATA");
 						} else {
 							kyty_cpu_write(dst, b + 3, n * 4ull);
+							NoteGpuWrite(dst, n * 4ull, "WRITE_DATA");
 						}
 					}
 					break;
@@ -2642,6 +2648,7 @@ bool GpuExecute(GpuExecution& ex) {
 						else if (src_sel == 10 || src_sel == 11) value = b[1]; // immediate
 						else break;
 						kyty_cpu_write(dst, &value, bytes);
+						NoteGpuWrite(dst, bytes, "COPY_DATA");
 					}
 					break;
 				case 0x50: if (avail >= 6) GpuDmaData(b); break;
@@ -5400,6 +5407,7 @@ void Reset(const Context& ctx) {
 
 	g_equeues.clear();
 	g_gpu_submits = g_gpu_packets = g_gpu_draws = g_gpu_dispatches = g_gpu_labels = g_gpu_unknown = 0;
+	g_gpu_writes.clear();
 	g_queue_regs.clear();
 	g_regs = &g_queue_regs[0];
 	g_gpu_queues.clear();
@@ -5921,6 +5929,47 @@ GpuQueueStats GetGpuQueueStats() {
 
 void PumpGpu() {
 	PumpGpuQueues();
+}
+
+void NoteGpuWrite(uint64_t addr, uint64_t size, const char* by) {
+	constexpr uint64_t kNear = 4096;
+	const uint64_t     end   = addr + size;
+	// The range that starts at or before this write takes it in if it is near and of its kind,
+	// and with it any range the grown one now reaches.
+	auto it = g_gpu_writes.upper_bound(addr);
+	if (it != g_gpu_writes.begin()) {
+		auto& before = std::prev(it)->second;
+		if (before.by == by && addr <= before.end + kNear) {
+			before.end = std::max(before.end, end);
+			before.count++;
+			while (it != g_gpu_writes.end() && it->second.by == by && it->first <= before.end + kNear) {
+				before.end = std::max(before.end, it->second.end);
+				before.count += it->second.count;
+				it = g_gpu_writes.erase(it);
+			}
+			return;
+		}
+	}
+	if (it != g_gpu_writes.end() && it->second.by == by && it->first <= end + kNear) {
+		GpuWrite grown = it->second;
+		grown.start    = addr;
+		grown.end      = std::max(grown.end, end);
+		grown.count++;
+		g_gpu_writes.erase(it);
+		g_gpu_writes[addr] = grown;
+		return;
+	}
+	if (g_gpu_writes.size() < 4096 && !g_gpu_writes.contains(addr)) {
+		g_gpu_writes[addr] = {addr, end, 1, by};
+	}
+}
+
+std::vector<GpuWrite> GetGpuWrites() {
+	std::vector<GpuWrite> out;
+	for (const auto& [start, w]: g_gpu_writes) {
+		out.push_back(w);
+	}
+	return out;
 }
 
 double NowMsForReport() {

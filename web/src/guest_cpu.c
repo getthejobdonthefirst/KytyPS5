@@ -17,6 +17,7 @@
 #include "blink/log.h"
 #include "blink/machine.h"
 #include "blink/map.h"
+#include "blink/modrm.h"
 #include "blink/signal.h"
 #include "blink/rde.h"
 #include "blink/x86.h"
@@ -475,6 +476,21 @@ uint32_t kyty_cpu_insn_length(uint64_t ip, int* is_call) {
 		*is_call = Mopcode(rde) == 0x0e8 || (Mopcode(rde) == 0x0ff && ModrmReg(rde) == 2);
 	}
 	return x.length;
+}
+
+int kyty_cpu_insn_reference(uint64_t ip, uint64_t* address) {
+	struct XedDecodedInst x;
+	if (DecodeAt(ip, &x) != 0) {
+		return 0;
+	}
+	const uint64_t rde = x.op.rde;
+	const uint32_t op  = Mopcode(rde);
+	*address           = ip + x.length + (uint64_t)x.op.disp;
+	if (op == 0x0e8 || op == 0x0e9 || op == 0x0eb || (op >= 0x0e0 && op <= 0x0e3) || (op >= 0x070 && op <= 0x07f) ||
+	    (op >= 0x180 && op <= 0x18f)) {
+		return 1;
+	}
+	return IsRipRelative(rde) ? 2 : 0;
 }
 
 uint32_t kyty_cpu_interp_length(uint64_t ip) {

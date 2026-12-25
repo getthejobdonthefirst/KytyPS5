@@ -163,6 +163,9 @@ int      kyty_cpu_disasm(uint64_t vaddr, char* out, uint32_t size);
 // The length of the instruction at vaddr (0 if it can't be read or decoded); *is_call tells
 // whether it is a near call (e8, or ff /2).
 uint32_t kyty_cpu_insn_length(uint64_t vaddr, int* is_call);
+// What the instruction at vaddr refers to relative to itself: 1 and the target of a relative jump
+// or call, 2 and the address of a RIP-relative operand, or 0.
+int      kyty_cpu_insn_reference(uint64_t vaddr, uint64_t* address);
 int      kyty_cpu_fault_code(void);
 uint64_t kyty_cpu_fault_addr(void);
 

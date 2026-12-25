@@ -24,6 +24,12 @@ struct Profile {
 	bool relaxed_float = false;
 	// Ray queries: recognized traversal loops trace the dispatch's host TLAS.
 	bool ray_query = false;
+	// Storage buffers can be viewed as 8 and 16-bit elements. Hosts without that (WebGPU) read and
+	// write narrow elements through the 32-bit view.
+	bool narrow_storage = true;
+	// OpAtomicSMin and OpAtomicSMax compare as signed on the unsigned words of a buffer or of LDS.
+	// Hosts whose atomics go by the word's type (WebGPU) get a compare-exchange loop instead.
+	bool signed_atomics = true;
 	// For hosts without mesh shaders (WebGPU): a Mesh program becomes a compute shader that reads
 	// the draw's parameters and indices from storage buffers and writes each workgroup's vertices
 	// and primitives to a third (MeshComputeLayout), for an ordinary draw to rasterize.

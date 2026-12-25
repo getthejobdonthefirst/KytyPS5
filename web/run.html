@@ -52,6 +52,7 @@
 		<option value="wave_test.elf">GPU whole-wave shader operations test (WebGPU)</option>
 		<option value="ngg_test.elf">GPU primitive (NGG) vertex shader test (WebGPU)</option>
 		<option value="prim_test.elf">GPU rectangle lists, fans, quads and 8-bit indices test (WebGPU)</option>
+		<option value="narrow_test.elf">GPU 8 and 16-bit buffer elements test (WebGPU)</option>
 		<option value="audio_test.elf">Sound test (sceAudioOut, a one-second tone)</option>
 	</select>
 	Run your own: <input type="file" id="elf-file">
@@ -492,7 +493,32 @@ function reportCrash() {
 	if (missing.size) {
 		lines.push(`Skipped functions so far (${missing.size}): ${[...missing.keys()].map((i) => describeImport(i).name).join(', ')}`);
 	}
+	const failures = describeFailures();
+	if (failures) lines.push(failures);
+	(r.code ?? []).forEach((f, i) => lines.push(`${i ? 'Called from' : 'The code that crashed:'} ${f.where}${f.start ? `, in the function at ${f.start}` : ''}:`,
+		...f.lines.map((x) => `  ${x}`)));
+	if (r.objects?.length) lines.push('Memory these registers point to ("rbx 2 up" is rbx two callers up):', ...r.objects.map((x) => `  ${x}`));
+	if (r.locals?.length) lines.push('Its stack:', ...r.locals.map((x) => `  ${x}`));
 	log(`\n${lines.join('\n')}\n`);
+}
+
+// Each system function that returned an error, with how often and its last call. Waits that ran out
+// of time and locks that were taken are left out: programs expect those.
+function describeFailures() {
+	let failed = [];
+	try { failed = kyty?.failedCalls() ?? []; } catch { return ''; }
+	const lines = [];
+	for (const f of failed) {
+		const d = describeImport(f.import);
+		const code = Number(BigInt(f.result) & 0xffffffffn);
+		if ((code & 0xffff) === 16 && /try/i.test(d.name)) continue; // EBUSY
+		if ((code & 0xffff) === 60 && /wait|poll|timed/i.test(d.name)) continue; // ETIMEDOUT
+		lines.push(`  ${d.name}(${f.args.join(', ')}) = ${code === 0xffffffff ? '-1' : `0x${code.toString(16)}`}${noteText(f.note)}, ` +
+			`${f.count > 1 ? `${f.count} times, last ` : ''}from ${f.caller} on thread ${f.thread}`);
+	}
+	if (!lines.length) return '';
+	const shown = lines.slice(0, 100);
+	return [`System calls that returned an error, in the order they first did (${lines.length}):`, ...shown].join('\n');
 }
 
 // What the program is doing: the functions it calls most, and where each thread is, what it waits
@@ -540,8 +566,32 @@ function describeTranslator() {
 	return lines.join('\n');
 }
 
+// Why draws were skipped, the textures that couldn't be read, and the program's memory that the
+// GPU changed. "Copy log" adds it.
+function describeRenderer() {
+	if (!gpu) return '';
+	const lines = [];
+	const listed = (title, reasons) => {
+		if (!reasons?.size) return;
+		lines.push(title);
+		for (const [reason, n] of [...reasons].sort((a, b) => b[1] - a[1]).slice(0, 10)) lines.push(`    ${n} times: ${reason}`);
+	};
+	listed('  Skipped draws and dispatches:', gpu.drawErrors);
+	listed('  Textures it could not read:', gpu.textureErrors);
+	const counts = Object.entries(gpu.stats).filter(([, n]) => n);
+	if (counts.length) lines.push(`  Counts: ${counts.map(([k, n]) => `${k} ${n}`).join(', ')}`);
+	let writes = [];
+	try { writes = kyty.gpuWrites(); } catch { /* older build */ }
+	if (writes.length) {
+		lines.push(`  Program memory the GPU changed (${writes.length} places): ` +
+			writes.slice(0, 40).map((w) => `${w.start} to ${w.end} by ${w.by}${w.count > 1 ? ` (${w.count} times)` : ''}`).join('; '));
+	}
+	return lines.length ? ['GPU renderer:', ...lines].join('\n') : '';
+}
+
 $('copy-log').addEventListener('click', async () => {
-	const extra = [missingImportsSummary(), describeActivity(), describeTranslator()].filter((x) => x).join('\n');
+	const failures = $('log').textContent.includes('System calls that returned an error') ? '' : describeFailures();
+	const extra = [missingImportsSummary(), failures, describeActivity(), describeTranslator(), describeRenderer()].filter((x) => x).join('\n');
 	const text = $('log').textContent + (extra ? `\n${extra}\n` : '');
 	let ok = false;
 	try {

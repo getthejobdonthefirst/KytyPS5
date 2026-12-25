@@ -55,7 +55,7 @@ assert.deepStrictEqual(indirectPatches([0x8C, 0x8D, 0x8F, 0], false, (w) => w), 
 
 // The page reads B's records from guest memory: two draws (the count at COUNT), each starting
 // at vertex and instance 0 with its offsets in user data.
-const page = { kyty: m, gpuBuffers: new Map(), drawErrors: new Map(), stats: {} };
+const page = { kyty: m, pendingWrites: new Set(), drawErrors: new Map(), stats: {} };
 for (const name of ['residentRange', 'readWords', 'indirectRecords']) page[name] = GpuWeb.prototype[name];
 const expanded = page.indirectRecords(b);
 assert.deepStrictEqual(expanded.map((x) => [x.indexAddr, x.vertexCount, x.instanceCount, [...x.vsUserData.slice(0, 3)], x.indirectArgs]),
@@ -63,12 +63,15 @@ assert.deepStrictEqual(expanded.map((x) => [x.indexAddr, x.vertexCount, x.instan
 // A's record in guest memory is still the decoy (one instance from vertex 0).
 assert.deepStrictEqual(page.indirectRecords(a).map((x) => [x.vertexCount, x.instanceCount, [...x.vsUserData.slice(0, 2)]]), [[3, 1, [0, 0]]]);
 // Once a shader of the batch has written ARGS (here: a stand-in GPU buffer), A is left to the GPU.
-page.gpuBuffers.set(`${ARGS}:32`, { fake: true });
+const written = (start, size, pass) => ({ buffer: { fake: pass }, address: start - (start % 256), start, end: start + size, written: pass });
+page.pendingWrites.add(written(ARGS, 32, 1));
 assert.strictEqual(page.indirectRecords(a), null, 'GPU-written records stay on the GPU');
-assert.deepStrictEqual(page.residentRange(ARGS + 16, 12), { buffer: { fake: true }, offset: 16, size: 16 });
+assert.deepStrictEqual(page.residentRange(ARGS + 16, 12), { buffer: { fake: 1 }, offset: (ARGS % 256) + 16, size: 16 });
 assert.strictEqual(page.residentRange(MULTI, 20), null, 'MULTI lies past the written buffer');
 assert.ok(page.indirectRecords(b), 'B\'s records are not in it');
-page.gpuBuffers.set(`${COUNT}:4`, { fake: true });
+page.pendingWrites.add(written(ARGS, 48, 3)).add(written(ARGS, 48, 2));
+assert.strictEqual(page.residentRange(ARGS + 16, 12).buffer.fake, 3, 'the buffer written last');
+page.pendingWrites.add(written(COUNT, 4, 4));
 assert.strictEqual(page.indirectRecords(b), null, 'a GPU-written count also leaves the draw to the GPU');
 
 // Vertex shaders take user data from s8 up (KytyPS5's pipelineCache.cpp): this one reads s8,

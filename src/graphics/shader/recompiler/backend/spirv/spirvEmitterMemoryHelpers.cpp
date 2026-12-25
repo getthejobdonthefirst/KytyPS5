@@ -278,6 +278,11 @@ MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState& state,
 	}
 	// storage_buffers[i] views the binding as 1 << i byte elements.
 	const auto shift = static_cast<uint32_t>(&buffer - state.storage_buffers.data());
+	if (!state.profile.narrow_storage && shift == 2u && mem.kind == IR::ResourceKind::Buffer &&
+	    IR::StorageBufferElementBits(state.program, mem) < 32u) {
+		// The last narrow elements may only partly fill their 32-bit word.
+		access.length = EmitAddU32(state, access.length, ConstantU32(state, 3u));
+	}
 	if (shift != 0u) {
 		access.length = Binary(state, spv::OpShiftRightLogical, TypeU32(state), access.length,
 		                       ConstantU32(state, shift));
@@ -318,7 +323,7 @@ MemoryResourceAccess PrepareMemoryResourceAccess(EmitterState& state, const IR::
 			EXIT("physical address memory must use the BDA emitter\n");
 		case IR::ResourceKind::ScalarBuffer:
 		case IR::ResourceKind::Buffer: {
-			const auto bits = mem.kind == IR::ResourceKind::Buffer
+			const auto bits = mem.kind == IR::ResourceKind::Buffer && state.profile.narrow_storage
 			                      ? IR::StorageBufferElementBits(state.program, mem) : 32u;
 			auto* buffer = &state.storage_buffers[2];
 			if (bits == 8u) {

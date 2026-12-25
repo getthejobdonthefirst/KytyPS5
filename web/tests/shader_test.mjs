@@ -120,6 +120,61 @@ console.log('resource shaders OK');
 	console.log('wave shaders OK: on subgroups, and one lane per wave');
 }
 
+// Buffers of 8 and 16-bit elements, which WebGPU lacks: make_narrow_test.py's shader reads and
+// writes them through 32-bit words (Profile::narrow_storage). Words that threads share are written
+// with compare-exchange loops, so the buffers it writes are atomic and the ones it only reads are
+// plain (WebGPU has no read-only atomics). The browser test runs it.
+{
+	const guest = new URL('../guest/', import.meta.url).pathname;
+	const [narrow, userData] = JSON.parse(execFileSync('python3', ['-c',
+		`import sys, json; sys.path.insert(0, ${JSON.stringify(guest)}); import make_narrow_test as m; print(json.dumps([m.COMPUTE, ` +
+		`m.vsharp(${cbBase}, 256) + m.vsharp(${cbBase}, 256, 1, 5) + m.vsharp(${cbBase} + 0x200, 0x200) + m.vsharp(${cbBase} + 0x3c0, 62, 1, 5)]))`]));
+	const r = kyty.compileShader(new Uint32Array(narrow), 3, false, { userData, compute: { threads: [64, 1, 1], rsrc2: 16 << 1, waveSize: 64 } });
+	check(r.ok, `narrow buffers: recompiler: ${r.error}`);
+	const w = toWgsl(r.spirv, 0, '', { singleLaneWaves: true });
+	check(w.ok, `narrow buffers: naga: ${w.error}`);
+	const storage = [...w.wgsl.matchAll(/var<storage(, \w+)?> \w+: (\w+)/g)].map(([, access, type]) =>
+		`${access ? 'written' : 'read'} ${new RegExp(`struct ${type} \\{[^}]*atomic<`).test(w.wgsl) ? 'atomic' : 'plain'}`);
+	check(storage.includes('written atomic') && storage.includes('read plain') && !storage.includes('read atomic'),
+		`narrow buffers: ${storage.join(', ')}: ${w.wgsl}`);
+	check(!/\b[ui](8|16)\b/.test(w.wgsl) && w.wgsl.includes('atomicCompareExchangeWeak'), `narrow buffers WGSL: ${w.wgsl}`);
+	check(!w.wgsl.includes('storageBarrier'), 'no barrier after an atomic: WebGPU only takes them where every thread goes');
+	console.log(`narrow buffers OK: ${storage.join(', ')}`);
+}
+
+// Signed operations: KytyPS5 keeps integers as u32 and picks the signed SPIR-V instruction, but naga
+// goes by the operands' type, so the converter casts them. Signed atomics become loops.
+{
+	const vop1 = (op, d, s) => (0x7e000000 | (d << 17) | (op << 9) | s) >>> 0;
+	const vop2 = (op, d, s0, v1) => ((op << 25) | (d << 17) | (v1 << 9) | s0) >>> 0;
+	const vop3 = (op, d, s0, s1, s2) => [((0x35 << 26) | (op << 16) | d) >>> 0, (s0 | (s1 << 9) | (s2 << 18)) >>> 0];
+	const mubuf = (op, vdata, offset) => [((0x38 << 26) | (op << 18) | (1 << 12) | offset) >>> 0, (1 | (vdata << 8) | (0x80 << 24)) >>> 0];
+	const [V0, MINUS1, END, STORE, SMAX] = [256, 0xc1, 0xbf810000, 0x1c, 0x37];
+	const code = new Uint32Array([
+		vop2(0x1a, 1, 0x82, 0),                                         // v1 = v0 << 2
+		vop2(0x18, 2, 0x81, 0), ...mubuf(STORE, 2, 0),                  // v_ashrrev_i32
+		vop2(0x11, 3, MINUS1, 0), ...mubuf(STORE, 3, 0x100),            // v_min_i32
+		vop2(0x12, 4, MINUS1, 0), ...mubuf(STORE, 4, 0x200),            // v_max_i32
+		...vop3(0x149, 5, V0, 0x84, 0x88), ...mubuf(STORE, 5, 0x300),   // v_bfe_i32
+		vop1(5, 6, V0), ...mubuf(STORE, 6, 0x400),                      // v_cvt_f32_i32
+		...mubuf(SMAX, 0, 0x500), END]);
+	const raw = [cbBase >>> 0, Math.floor(cbBase / 2 ** 32) & 0xffff, 0x600, 0x30027fac];
+	const r = kyty.compileShader(code, 3, false, { userData: raw, compute: { threads: [64, 1, 1], rsrc2: 4 << 1, waveSize: 64 } });
+	check(r.ok, `signed operations: recompiler: ${r.error}`);
+	const ops = new Set();
+	for (let i = 5; i < r.spirv.length; i += r.spirv[i] >>> 16) ops.add(r.spirv[i] & 0xffff);
+	check(ops.has(195) && ops.has(202) && ops.has(111), 'the SPIR-V has the signed shift, bit field and conversion');
+	check(!ops.has(236) && !ops.has(238), 'no signed atomics');
+	const w = toWgsl(r.spirv, 0, '', { singleLaneWaves: true });
+	check(w.ok, `signed operations: naga: ${w.error}`);
+	for (const [what, wgsl] of [
+		['v_ashrrev_i32', /\(bitcast<i32>\(\w+\) >> u32\(1u\)\)/], ['v_min_i32', /min\(bitcast<i32>\(4294967295u\), bitcast<i32>\(\w+\)\)/],
+		['v_max_i32', /max\(bitcast<i32>\(4294967295u\), bitcast<i32>\(\w+\)\)/], ['v_bfe_i32', /extractBits\(bitcast<i32>\(\w+\), 4u, 8u\)/],
+		['v_cvt_f32_i32', /f32\(bitcast<i32>\(\w+\)\)/], ['buffer_atomic_smax', /atomicCompareExchangeWeak\([^;]*max\(bitcast<i32>\(\w+\), bitcast<i32>\(\w+\)\)/],
+	]) check(wgsl.test(w.wgsl), `${what} on negative numbers: ${w.wgsl}`);
+	console.log('signed operations OK');
+}
+
 // Primitive (NGG) shaders: PS5 vertex shaders compiled for the GE's primitive stage, which KytyPS5
 // runs as mesh shaders. With Profile::mesh_as_compute they become compute shaders that store
 // their vertices and primitives (make_ngg_test.py's shader also takes a high multiply, whose

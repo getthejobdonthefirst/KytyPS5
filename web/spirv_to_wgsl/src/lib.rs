@@ -75,6 +75,10 @@ fn legalize(spirv: &[u8], single_lane: bool) -> Result<Vec<u8>, String> {
             17 => matches!(inst[1], 4464..=4468 | 6029),
             // OpExecutionMode / OpExecutionModeId: denorm, signed zero, rounding, fast-math defaults.
             16 | 331 => matches!(inst[2], 4459..=4463 | 6028),
+            // OpMemoryBarrier, which KytyPS5 puts after each atomic. WGSL's barriers also make the
+            // workgroup's threads wait for each other, so naga's storageBarrier() for it is refused
+            // outside uniform control flow (and in pixel shaders), and could hang inside it.
+            225 => true,
             _ => false,
         };
         if !drop {
@@ -82,7 +86,8 @@ fn legalize(spirv: &[u8], single_lane: bool) -> Result<Vec<u8>, String> {
         }
         i += count;
     }
-    Ok(lower_subgroups(lower_float_class(lower_mul_extended(split_spirv_resource_arrays(out))), single_lane)
+    let words = lower_float_class(lower_mul_extended(split_spirv_resource_arrays(out)));
+    Ok(lower_subgroups(lower_signs(words), single_lane)
         .iter()
         .flat_map(|w| w.to_le_bytes())
         .collect())
@@ -340,6 +345,174 @@ fn lower_float_class(words: Vec<u32>) -> Vec<u32> {
             None => out.extend_from_slice(inst),
         }
     }
+    out[3] = bound;
+    out
+}
+
+/// A SPIR-V integer instruction says itself whether it is signed, whatever its operands' types, and
+/// KytyPS5 types nearly every integer as unsigned. naga goes by the types for shifts, bit fields,
+/// conversions, and GLSL.std.450's integer functions, so an arithmetic shift of an unsigned value
+/// would shift zeros in, SMin compare without the sign, and ConvertSToF turn -1 into 4294967295.0.
+/// Such instructions get their operands cast to the sign they mean and their result cast back.
+/// naga also reads unordered float comparisons, which hold when an operand is NaN, as the ordered
+/// ones: each becomes the negation of the opposite ordered comparison.
+fn lower_signs(words: Vec<u32>) -> Vec<u32> {
+    use std::collections::HashMap;
+    let mut list: Vec<(usize, usize)> = Vec::new();
+    let mut i = 5;
+    while i < words.len() {
+        let count = ((words[i] >> 16) as usize).max(1);
+        if i + count > words.len() {
+            return words;
+        }
+        list.push((i, count));
+        i += count;
+    }
+    // 32-bit integer types and vectors of them: id -> (signed, component count), and back.
+    let mut ints: HashMap<u32, (bool, u32)> = HashMap::new();
+    let mut by_shape: HashMap<(bool, u32), u32> = HashMap::new();
+    let mut floats: HashMap<u32, u32> = HashMap::new(); // 32-bit float type -> component count
+    let mut glsl = 0u32;
+    for &(at, count) in &list {
+        let inst = &words[at..at + count];
+        match inst[0] & 0xffff {
+            // OpExtInstImport "GLSL.std.450"
+            11 if count >= 3 && inst[2] == u32::from_le_bytes(*b"GLSL") => glsl = inst[1],
+            21 if count >= 4 && inst[2] == 32 => {
+                ints.insert(inst[1], (inst[3] != 0, 1));
+                by_shape.entry((inst[3] != 0, 1)).or_insert(inst[1]);
+            }
+            22 if count >= 3 && inst[2] == 32 => {
+                floats.insert(inst[1], 1);
+            }
+            23 if count >= 4 => {
+                if let Some(&(signed, 1)) = ints.get(&inst[2]) {
+                    ints.insert(inst[1], (signed, inst[3]));
+                    by_shape.entry((signed, inst[3])).or_insert(inst[1]);
+                } else if floats.get(&inst[2]) == Some(&1) {
+                    floats.insert(inst[1], inst[3]);
+                }
+            }
+            _ => {}
+        }
+    }
+    // What an instruction means: whether it is signed and which words are integers of that sign.
+    let meaning = |inst: &[u32]| -> Option<(bool, std::ops::Range<usize>)> {
+        let count = inst.len();
+        Some(match inst[0] & 0xffff {
+            // SNegate, SDiv, SRem, SMod; UDiv, UMod
+            126 if count == 4 => (true, 3..4),
+            135 | 138 | 139 if count == 5 => (true, 3..5),
+            134 | 137 if count == 5 => (false, 3..5),
+            // ShiftRightLogical, ShiftRightArithmetic; BitFieldSExtract, BitFieldUExtract
+            194 if count == 5 => (false, 3..4),
+            195 if count == 5 => (true, 3..4),
+            202 if count == 6 => (true, 3..4),
+            203 if count == 6 => (false, 3..4),
+            // GroupNonUniformSMin, SMax; UMin, UMax
+            353 | 356 if count >= 6 => (true, 5..6),
+            354 | 357 if count >= 6 => (false, 5..6),
+            // ConvertFToU, ConvertFToS: only the result is an integer.
+            109 if count == 4 => (false, 4..4),
+            110 if count == 4 => (true, 4..4),
+            12 if count > 5 && inst[3] == glsl => match inst[4] {
+                // SAbs, SSign, SMin, SMax, SClamp, FindSMsb
+                5 | 7 | 39 | 42 | 45 | 74 => (true, 5..count),
+                // UMin, UMax, UClamp, FindUMsb
+                38 | 41 | 44 | 75 => (false, 5..count),
+                _ => return None,
+            },
+            _ => return None,
+        })
+    };
+    let mut bound = words[3];
+    let mut added: Vec<u32> = Vec::new(); // type declarations
+    let mut body: Vec<u32> = Vec::new();
+    let mut first_function = None;
+    let cast = |out: &mut Vec<u32>, bound: &mut u32, ty: u32, value: u32| -> u32 {
+        *bound += 1;
+        out.extend_from_slice(&[(4 << 16) | 124, ty, *bound - 1, value]); // OpBitcast
+        *bound - 1
+    };
+    for &(at, count) in &list {
+        let inst = &words[at..at + count];
+        let op = inst[0] & 0xffff;
+        if op == 54 && first_function.is_none() {
+            first_function = Some(body.len());
+        }
+        let mut shape = |signed: bool, n: u32, bound: &mut u32| -> u32 {
+            let scalar = *by_shape.entry((signed, 1)).or_insert_with(|| {
+                added.extend_from_slice(&[(4 << 16) | 21, *bound, 32, signed as u32]);
+                *bound += 1;
+                *bound - 1
+            });
+            if n == 1 {
+                return scalar;
+            }
+            *by_shape.entry((signed, n)).or_insert_with(|| {
+                added.extend_from_slice(&[(4 << 16) | 23, *bound, scalar, n]);
+                *bound += 1;
+                *bound - 1
+            })
+        };
+        match op {
+            // OpConvertSToF, OpConvertUToF
+            111 | 112 if count == 4 && floats.contains_key(&inst[1]) => {
+                let ty = shape(op == 111, floats[&inst[1]], &mut bound);
+                let value = cast(&mut body, &mut bound, ty, inst[3]);
+                body.extend_from_slice(&[inst[0], inst[1], inst[2], value]);
+                continue;
+            }
+            // OpFUnordEqual, OpFOrdNotEqual: neither, or either, of less and greater.
+            181 | 182 if count == 5 => {
+                let (less, greater, either) = (bound, bound + 1, bound + 2);
+                bound += 3;
+                body.extend_from_slice(&[(5 << 16) | 184, inst[1], less, inst[3], inst[4]]);
+                body.extend_from_slice(&[(5 << 16) | 186, inst[1], greater, inst[3], inst[4]]);
+                if op == 182 {
+                    body.extend_from_slice(&[(5 << 16) | 166, inst[1], inst[2], less, greater]);
+                } else {
+                    body.extend_from_slice(&[(5 << 16) | 166, inst[1], either, less, greater]);
+                    body.extend_from_slice(&[(4 << 16) | 168, inst[1], inst[2], either]);
+                }
+                continue;
+            }
+            // OpFUnordLessThan, GreaterThan, LessThanEqual, GreaterThanEqual
+            185 | 187 | 189 | 191 if count == 5 => {
+                let opposite = match op {
+                    185 => 190,
+                    187 => 188,
+                    189 => 186,
+                    _ => 184,
+                };
+                body.extend_from_slice(&[(5 << 16) | opposite, inst[1], bound, inst[3], inst[4]]);
+                body.extend_from_slice(&[(4 << 16) | 168, inst[1], inst[2], bound]); // OpLogicalNot
+                bound += 1;
+                continue;
+            }
+            _ => {}
+        }
+        match (meaning(inst), inst.get(1).and_then(|ty| ints.get(ty))) {
+            (Some((signed, operands)), Some(&(typed, n))) if signed != typed => {
+                let ty = shape(signed, n, &mut bound);
+                let mut changed = inst.to_vec();
+                for k in operands {
+                    changed[k] = cast(&mut body, &mut bound, ty, inst[k]);
+                }
+                changed[1] = ty;
+                changed[2] = bound;
+                bound += 1;
+                body.extend_from_slice(&changed);
+                body.extend_from_slice(&[(4 << 16) | 124, inst[1], inst[2], changed[2]]);
+            }
+            _ => body.extend_from_slice(inst),
+        }
+    }
+    let mut out: Vec<u32> = words[..5].to_vec();
+    let at = first_function.unwrap_or(body.len());
+    out.extend_from_slice(&body[..at]);
+    out.extend_from_slice(&added);
+    out.extend_from_slice(&body[at..]);
     out[3] = bound;
     out
 }
@@ -898,9 +1071,42 @@ fn read_only_buffers(module: &mut naga::Module) {
         if let AddressSpace::Storage { ref mut access } = var.space {
             if access.contains(StorageAccess::STORE) && !written.contains(&handle) {
                 *access = StorageAccess::LOAD;
+                var.ty = without_atomics(&mut module.types, var.ty);
             }
         }
     }
+}
+
+/// `ty` with plain scalars in place of its atomics. naga makes the elements of every buffer that
+/// shares a type atomic when a shader updates one of those buffers atomically, but WGSL allows
+/// atomics only in buffers the shader may write. Loads read either kind the same way.
+fn without_atomics(types: &mut naga::UniqueArena<naga::Type>, ty: naga::Handle<naga::Type>) -> naga::Handle<naga::Type> {
+    use naga::TypeInner;
+    let naga::Type { name, inner } = types[ty].clone();
+    let inner = match inner {
+        TypeInner::Atomic(scalar) => TypeInner::Scalar(scalar),
+        TypeInner::Array { base, size, stride } => {
+            let plain = without_atomics(types, base);
+            if plain == base {
+                return ty;
+            }
+            TypeInner::Array { base: plain, size, stride }
+        }
+        TypeInner::Struct { mut members, span } => {
+            let mut changed = false;
+            for member in &mut members {
+                let plain = without_atomics(types, member.ty);
+                changed |= plain != member.ty;
+                member.ty = plain;
+            }
+            if !changed {
+                return ty;
+            }
+            TypeInner::Struct { members, span }
+        }
+        _ => return ty,
+    };
+    types.insert(naga::Type { name, inner }, Default::default())
 }
 
 /// WebGPU texture format names -> naga storage formats.

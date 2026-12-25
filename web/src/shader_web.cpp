@@ -129,6 +129,7 @@ emscripten::val PrepareBindings(const IR::Program& program, const IR::ResourceSn
 		auto entry = emscripten::val::object();
 		entry.set("element", index);
 		entry.set("address", static_cast<double>(start));
+		entry.set("start", static_cast<double>(address));
 		entry.set("size", static_cast<double>(size + offset));
 		entry.set("written", metadata.written);
 		buffers.call<void>("push", entry);
@@ -494,8 +495,11 @@ emscripten::val CompileShader(const emscripten::val& code_js, int stage, bool wa
 		options.stage     = static_cast<ShaderType>(stage);
 		options.dump_ir   = want_ir;
 		options.user_data = user_data;
-		// WebGPU has no mesh shaders: KytyPS5's emitter makes them compute shaders instead.
-		static constexpr Spirv::Profile kWebProfile {.mesh_as_compute = true};
+		// WebGPU has no mesh shaders (KytyPS5's emitter makes them compute shaders instead), no 8 or
+		// 16-bit storage buffer elements (narrow loads and stores go through 32-bit words) and no
+		// signed atomics on unsigned words.
+		static constexpr Spirv::Profile kWebProfile {
+		    .narrow_storage = false, .signed_atomics = false, .mesh_as_compute = true};
 		options.profile   = &kWebProfile;
 		ShaderVertexInputInfo vertex {};
 		std::string           mesh_key;

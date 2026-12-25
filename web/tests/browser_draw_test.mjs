@@ -76,6 +76,114 @@ try {
 	assert.deepStrictEqual(compute.out, Array.from({ length: 64 }, (_, i) => i + 100), 'compute results in guest memory');
 	console.log(`OK: compute dispatch wrote 64 values back to guest memory (${compute.stats.writebacks} write-back) before its fence signalled`);
 
+	// Buffers of 8 and 16-bit elements (make_narrow_test.py), which the shader reads and writes
+	// through 32-bit words: bytes, sign-extended bytes, shorts and typed 8-bit elements loaded, then
+	// stored by threads that share words, up to the end of a buffer that ends mid-word. The second
+	// dispatch reads, through other buffers over the same memory, what the first wrote.
+	await page.selectOption('#program', 'narrow_test.elf');
+	await page.waitForFunction(() => /Loaded narrow_test[\s\S]*(exited|Error|crashed)/.test(document.getElementById('log').textContent), null, { timeout: 30000 });
+	const NARROW = { in: 0x800002400, out: 0x800002500, out2: 0x800002700 };
+	const narrowResult = (input, threads = 64) => {
+		const bytes = Uint8Array.from(input), shorts = new Uint16Array(bytes.buffer, 128, 64), want = new Uint8Array(0x200).fill(0xee);
+		for (let i = 0; i < threads; i++) {
+			new Uint32Array(want.buffer)[i] = 2 * bytes[i] + ((bytes[64 + i] << 24) >> 24) + shorts[i];
+			want[0x100 + i] = bytes[i] + 1;
+			new Uint16Array(want.buffer)[0xa0 + i] = shorts[i] ^ 0x5555;
+			if (i < 62) want[0x1c0 + i] = bytes[i] + 2;
+		}
+		return want;
+	};
+	{
+		const narrow = await page.evaluate(async (at) => {
+			await window.kytyGpu.writebacks;
+			return { errors: [...window.kytyGpu.drawErrors], log: document.getElementById('log').textContent,
+				out: [...window.kyty.readGuest(at.out, 0x200)], out2: [...window.kyty.readGuest(at.out2, 0x200)] };
+		}, NARROW);
+		assert.deepStrictEqual(narrow.errors, [], 'no dispatch was skipped');
+		const out = narrowResult(Uint8Array.from({ length: 256 }, (_, i) => 7 * i + 3));
+		assert.deepStrictEqual(narrow.out, [...out], '8 and 16-bit loads and stores');
+		const out2 = narrowResult(out.subarray(0, 256));
+		assert.deepStrictEqual(narrow.out2, [...out2], 'the same from what the first dispatch wrote');
+		assert.match(narrow.log, new RegExp(`exited with code ${out2[0x105]}\\b`), narrow.log);
+	}
+	console.log('OK: 8 and 16-bit buffer elements, loaded and stored through 32-bit words, and read back through overlapping buffers');
+
+	// What shaders wrote reaches guest memory without touching what the program wrote there
+	// meanwhile; a batch waits for the results of the one before it, and a draw that needs an earlier
+	// one's results in guest memory (here: a dispatch size counted in threads) waits for them. The
+	// test program has ended, but its shader is still in guest memory for these dispatches of it.
+	await page.evaluate(() => {
+		const vsharps = (src, dst) => [[src, 256, 0, 0x27, 3], [src, 256, 1, 5, 0], [dst, 0x200, 0, 0x27, 3], [dst + 0x1c0, 62, 1, 5, 0]]
+			.flatMap(([base, records, stride, format, oob]) => [base >>> 0, Math.floor(base / 2 ** 32) | (stride << 16), records, (oob << 28) | (format << 12) | 0xfac]);
+		window.narrow = {
+			dispatch: (src, dst, more = {}) => ({ kind: 1, csAddr: 0x800002100, csRsrc2: 32, threads: [64, 1, 1], groups: [1, 1, 1],
+				initiator: 1, indirectArgs: 0, csUserData: Uint32Array.from(vsharps(src, dst)), ...more }),
+			read: (address) => [...window.kyty.readGuest(address, 0x200)],
+			fill: (address) => window.kyty.writeGuest(address, new Uint8Array(0x200).fill(0xee)),
+		};
+	});
+	{
+		const input = Uint8Array.from({ length: 256 }, (_, i) => 255 - i), input2 = new Uint8Array(256);
+		input2.set([64, 1, 1], 64); // the first three sums: 64, 1 and 1 threads
+		const later = await page.evaluate(async ({ at, input, input2 }) => {
+			const { kyty, kytyGpu: g, narrow } = window, out = {};
+			narrow.fill(at.out);
+			narrow.fill(at.out2);
+			kyty.writeGuest(at.in, Uint8Array.from(input));
+			g.executeDraws([narrow.dispatch(at.in, at.out)]);
+			g.executeDraws([narrow.dispatch(at.in, at.out2)]);
+			// The first batch has its input by now; the second reads it when it starts.
+			kyty.writeGuest(at.out + 0x1fe, Uint8Array.from([1, 2]));
+			kyty.writeGuest(at.in, Uint8Array.from(input2));
+			await g.writebacks;
+			out.first = narrow.read(at.out);
+			out.second = narrow.read(at.out2);
+			narrow.fill(at.out);
+			narrow.fill(at.out2);
+			g.executeDraws([narrow.dispatch(at.in, at.out), narrow.dispatch(at.in, at.out2, { indirectArgs: at.out, initiator: 0x21 })]);
+			await g.writebacks;
+			return { ...out, counted: narrow.read(at.out2), errors: [...g.drawErrors], stats: g.stats };
+		}, { at: NARROW, input: [...input], input2: [...input2] });
+		assert.deepStrictEqual(later.errors, []);
+		const first = narrowResult(input);
+		first.set([1, 2], 0x1fe);
+		assert.deepStrictEqual(later.first, [...first], 'the program\'s own write during the batch stays');
+		assert.deepStrictEqual(later.second, [...narrowResult(input2)], 'a second batch waits for the first');
+		assert.deepStrictEqual(later.counted, [...narrowResult(input2)], 'a dispatch sized by an earlier one');
+		assert.strictEqual(later.stats.landedMidBatch, 1);
+	}
+	console.log('OK: shader results are merged into guest memory, batch by batch');
+
+	// A shader the browser refuses is reported with the browser's reason and skipped, and the
+	// draws around it still happen.
+	{
+		const refused = await page.evaluate(async (at) => {
+			const { kytyGpu: g, narrow } = window, convert = g.spirvToWgsl;
+			narrow.fill(at.out);
+			narrow.fill(at.out2);
+			g.spirvToWgsl = (...args) => {
+				const r = convert(...args);
+				return { ...r, wgsl: `${r.wgsl}\nvar<storage> wrong: array<atomic<u32>>;\n` };
+			};
+			// 32 threads make another variant of the shader, translated now.
+			const bad = narrow.dispatch(at.in, at.out, { threads: [32, 1, 1] }), good = narrow.dispatch(at.in, at.out2);
+			const drawn = g.stats.drawn;
+			g.executeDraws([bad, good]);
+			await g.writebacks;
+			await g.device.queue.onSubmittedWorkDone();
+			g.spirvToWgsl = convert;
+			const once = [...g.drawErrors];
+			await g.executeDraws([bad]);
+			return { once, twice: [...g.drawErrors], drawn: g.stats.drawn - drawn, out: narrow.read(at.out), out2: narrow.read(at.out2) };
+		}, NARROW);
+		assert.strictEqual(refused.once.length, 1, JSON.stringify(refused.once));
+		assert.match(refused.once[0][0], /^WebGPU refused a shader: error: .*atomic.* in "var<storage> wrong: array<atomic<u32>>;"$/);
+		assert.deepStrictEqual([refused.once[0][1], refused.twice.length, refused.twice[0][1], refused.drawn], [1, 1, 2, 1], 'counted as skipped');
+		assert.ok(refused.out.every((v) => v === 0xee), 'the refused dispatch wrote nothing');
+		assert.strictEqual(refused.out2[0x1c0 + 61], 2, 'the one after it ran');
+	}
+	console.log('OK: a shader the browser refuses is reported and skipped');
+
 	// Scissor, stencil and two colour targets: both targets are coloured only on the left half
 	// of the triangle (x < 32), the right half being cut by the scissor, then the stencil test.
 	await page.selectOption('#program', 'raster_test.elf');

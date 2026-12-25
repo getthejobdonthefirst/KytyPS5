@@ -77,6 +77,7 @@ export class GpuWeb {
 		this.componentSwizzle = device.features.has('texture-component-swizzle');
 		// The most a primitive shader draw's records take before it is split into several dispatches.
 		this.meshRecordsBudget = MESH_RECORDS_BYTES;
+		this.passes = 0; // counts the passes (dispatches and draws) encoded, across runs
 		this.reset(kyty);
 	}
 
@@ -97,20 +98,25 @@ export class GpuWeb {
 		this.retired = []; // textures replaced during a batch, destroyed once it is submitted
 		this.pendingCopies = []; // stand-ins to copy into their images after the pass
 		this.textures = new Map(); // T# -> { texture, address, size, hash, batch }
-		this.gpuBuffers = new Map(); // "address:size" -> GPUBuffer shaders wrote, until written back
-		this.pendingWrites = [];
+		this.guestBuffers = new Map(); // "address:size" -> this batch's copy of that guest memory (guestBuffer)
+		this.pendingWrites = new Set(); // the ones its shaders wrote, until land()
+		this.transient = []; // buffers destroyed once the batch is submitted
 		this.writebacks = Promise.resolve();
+		this.queue = { batches: 0 };
 		this.batch = 0;
 		// Guest address -> the WebGPU texture of what the GPU drew or wrote there (colour targets and
 		// storage images): { texture, width, height, depth, layers, levels, dimension, format, viewFormats }
 		this.targets = new Map();
 		this.depthTargets = new Map(); // guest depth buffer address -> { texture, width, height, format }
-		this.pipelines = new Map();
+		this.pipelines = new Map(); // key -> { pipeline, checked, refused } (pipelineFor)
 		this.vertexModules = new Map(); // vertex shaders linked to pixel shaders, primitive shaders' draws
+		this.refusedModules = new Map(); // shader module the browser refused -> why
+		this.isolate = 0; // batches left whose draws each get a command buffer
 		this.meshRecords?.destroy();
 		this.meshRecords = null; // primitive shaders' outputs (meshWork)
 		this.lastTarget = null;
 		this.drawErrors = new Map(); // message -> count
+		this.textureErrors = new Map();
 		this.stats = { compiled: 0, failed: 0 };
 	}
 
@@ -155,7 +161,7 @@ export class GpuWeb {
 					.replace('@compute', `@compute @subgroup_size(${waves.subgroupSize})`);
 			}
 			if (!this.clipDistances) wgsl = dropClipDistances(wgsl);
-			const module = this.device.createShaderModule({ code: wgsl });
+			const module = this.shaderModule(wgsl);
 			shader = { id: key, wgsl, module, spirvWords: compiled.spirv.length, bindings: out.bindings,
 				slots: bindingKinds(wgsl) };
 			// What WebGPU matches between stages: a pixel shader's inputs, a vertex shader's outputs.
@@ -264,22 +270,8 @@ export class GpuWeb {
 			if (binding === r.shaderDataBinding) words = r.shaderData;
 			else if (binding === r.flattenedSrtBinding) words = r.flattenedSrt;
 			else if (binding === r.buffersBinding) {
-				const b = r.buffers.find((x) => x.element === element);
-				const key = b && `${b.address}:${b.size}`;
-				const onGpu = key && this.gpuBuffers.get(key);
-				if (onGpu) {
-					entries.push({ binding: slot, resource: { buffer: onGpu } });
-					continue;
-				}
-				bytes = b && b.size ? this.kyty.readShaderMemory(b.address, b.size) : new Uint8Array(4);
-				if (b && b.size && b.written) {
-					// Shaders also write indirect draw and dispatch arguments and index buffers.
-					const buffer = this.upload(bytes, GPUBufferUsage.COPY_SRC | GPUBufferUsage.INDIRECT | GPUBufferUsage.INDEX);
-					this.gpuBuffers.set(key, buffer);
-					this.pendingWrites.push({ key, buffer, address: b.address, size: b.size, kyty: this.kyty });
-					entries.push({ binding: slot, resource: { buffer } });
-					continue;
-				}
+				entries.push({ binding: slot, resource: { buffer: this.guestBuffer(r.buffers.find((x) => x.element === element)) } });
+				continue;
 			} else if (r.images.some((x) => x.binding === binding)) {
 				const image = r.images.find((x) => x.binding === binding && x.element === element);
 				const kind = stage.slots?.get(slot);
@@ -383,6 +375,7 @@ export class GpuWeb {
 		whole[4] &= ~(0x1fff << 16);
 		const t = this.kyty.readTexture(whole, 0);
 		if (!t.ok) throw new Error(`storage image: ${t.error}`);
+		this.needGuestMemory(t.sourceAddress, t.sourceSize);
 		const largest = t.dimension === '3d' ? Math.max(t.width, t.height, t.slices) : Math.max(t.width, t.height);
 		const levels = t.levels.slice(0, Math.floor(Math.log2(largest)) + 1);
 		const old = s;
@@ -503,7 +496,7 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 	// which levels and layers, so that reads of them in the same pass read a copy.
 	prepareStorage(stages) {
 		this.writing = new Map(); // surface -> [{ baseMipLevel, baseArrayLayer, arrayLayerCount }]
-		this.passes = (this.passes || 0) + 1;
+		this.passes++;
 		for (const stage of stages) {
 			for (const image of stage.resources?.images ?? []) {
 				if (!image.storage || !image.plan || image.plan.missing) continue;
@@ -583,35 +576,141 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 		return t;
 	}
 
-	// Renders the draws a game's command buffers recorded. Returns how many were drawn; the
-	// reasons for the rest are counted in drawErrors.
+	// Renders a batch of draws that a game's command buffers recorded, at once when no batch is in
+	// progress, else after the ones before it, which may still have results on their way to guest
+	// memory. Returns this.writebacks, which resolves when every batch so far is done and guest
+	// memory has what its shaders wrote. stats.drawn counts the draws made, drawErrors the reasons
+	// for the rest.
 	executeDraws(records) {
-		let drawn = 0;
+		const { kyty, queue, drawErrors } = this;
+		const run = async () => { if (this.kyty === kyty) await this.runBatch(records); };
+		const batch = queue.batches++ ? this.writebacks.then(run) : run();
+		this.writebacks = batch.catch((e) => {
+			drawErrors.set(`a batch of draws failed: ${e.message || e}`, 1);
+		}).then(() => { queue.batches--; });
+		return this.writebacks;
+	}
+
+	async runBatch(records) {
+		const kyty = this.kyty;
+		let restarted = null;
 		this.batch++;
-		const encoder = this.device.createCommandEncoder();
-		this.encoder = encoder;
-		for (const d of records) {
+		if (this.isolate) this.isolate--;
+		this.beginCommands();
+		for (let i = 0; i < records.length; i++) {
+			const d = records[i];
+			if (this.commands.draws && (this.isolate || this.commands.unchecked.length)) this.nextCommands();
 			try {
-				if (d.kind === 1) this.encodeDispatch(encoder, d);
-				else this.encodeDraw(encoder, d);
-				drawn++;
+				if (d.kind === 1) this.encodeDispatch(d);
+				else this.encodeDraw(d);
+				this.commands.draws++;
+				this.stats.drawn = (this.stats.drawn || 0) + 1;
 			} catch (e) {
-				const key = String(e.message || e);
-				this.drawErrors.set(key, (this.drawErrors.get(key) || 0) + 1);
 				this.pendingCopies = [];
 				this.writing = null;
+				if (e === NEEDS_GUEST_MEMORY && restarted !== d) {
+					restarted = d;
+					await this.finishCommands();
+					if (this.kyty !== kyty) return; // another program runs now
+					this.stats.landedMidBatch = (this.stats.landedMidBatch || 0) + 1;
+					this.beginCommands();
+					i--;
+					continue;
+				}
+				const key = String(e.message || e);
+				this.drawErrors.set(key, (this.drawErrors.get(key) || 0) + 1);
 			}
 		}
-		this.encoder = null;
-		this.device.queue.submit([encoder.finish()]);
+		await this.finishCommands();
+	}
+
+	// Submits what is encoded, frees what only it used, and brings the shaders' results to guest
+	// memory. Until its first wait it runs at once, so a batch that writes no buffers needs none.
+	async finishCommands() {
+		this.submitCommands();
 		for (const t of this.retired.splice(0)) t.destroy();
-		this.stats.drawn = (this.stats.drawn || 0) + drawn;
-		this.writeBack();
-		return drawn;
+		await this.land();
+	}
+
+	// --- What the browser refuses ---
+	// WebGPU checks shaders, pipelines and commands in the background, and tells only who asks: work
+	// with a mistake in it just does nothing, and takes everything else in its command buffer along.
+	// So a new pipeline's draws get command buffers of their own until the browser has accepted it,
+	// a refused one is skipped from then on, and after any other refusal each draw is on its own for
+	// a while. Draws lost either way are counted in drawErrors with the browser's reason.
+
+	beginCommands() {
+		this.device.pushErrorScope('validation');
+		this.encoder = this.device.createCommandEncoder();
+		this.commands = { draws: 0, unchecked: [] };
+	}
+
+	submitCommands() {
+		const { commands, stats, drawErrors } = this;
+		this.device.queue.submit([this.encoder.finish()]);
+		this.encoder = this.commands = null;
+		this.device.popErrorScope().then((error) => {
+			if (!error || !commands.draws) return;
+			const refused = commands.unchecked.find((p) => p.refused);
+			const reason = refused ? refused.refused : `WebGPU refused a draw: ${browserReason(error.message)}`;
+			if (!refused && commands.draws > 1) this.isolate = ISOLATED_BATCHES;
+			drawErrors.set(reason, (drawErrors.get(reason) || 0) + commands.draws);
+			stats.drawn -= commands.draws;
+		}, () => {});
+	}
+
+	// Submits the draws encoded so far; the next ones go in another command buffer.
+	nextCommands() {
+		this.submitCommands();
+		this.beginCommands();
+	}
+
+	// What make() creates. refused(reason) is called if the browser turns out not to accept it.
+	checked(make, refused) {
+		this.device.pushErrorScope('validation');
+		try {
+			return make();
+		} finally {
+			this.device.popErrorScope().then((error) => refused(error && browserReason(error.message)), () => refused(null));
+		}
+	}
+
+	shaderModule(code) {
+		const module = this.checked(() => this.device.createShaderModule({ code }), (reason) => {
+			if (!reason) return;
+			this.refusedModules.set(module, reason);
+			this.stats.refusedShaders = (this.stats.refusedShaders || 0) + 1;
+		});
+		return module;
+	}
+
+	// The pipeline kept under `key`, made from the descriptor describe() returns (without its
+	// layout) when it is new. Throws once the browser has refused it.
+	pipelineFor(key, describe) {
+		let p = this.pipelines.get(key);
+		if (!p) {
+			const descriptor = { layout: 'auto', ...describe() };
+			p = { pipeline: null, checked: false, refused: null };
+			p.pipeline = this.checked(() => (descriptor.compute ? this.device.createComputePipeline(descriptor)
+				: this.device.createRenderPipeline(descriptor)), (reason) => {
+				p.checked = true;
+				if (!reason) return;
+				const shader = [descriptor.compute, descriptor.vertex, descriptor.fragment]
+					.map((stage) => this.refusedModules.get(stage?.module)).find(Boolean);
+				p.refused = shader ? `WebGPU refused a shader: ${shader}` : `WebGPU refused a pipeline: ${reason}`;
+			});
+			this.pipelines.set(key, p);
+		}
+		if (p.refused) throw new Error(p.refused);
+		if (!p.checked && !this.commands.unchecked.includes(p)) {
+			if (this.commands.draws) this.nextCommands();
+			this.commands.unchecked.push(p);
+		}
+		return p.pipeline;
 	}
 
 	// Compute dispatch (DISPATCH_DIRECT, DISPATCH_INDIRECT) with KytyPS5's compute input setup.
-	encodeDispatch(encoder, d) {
+	encodeDispatch(d) {
 		if (!d.csAddr) throw new Error('dispatch without a compute shader');
 		// DISPATCH_INITIATOR USE_THREAD_DIMENSIONS (bit 5): x, y and z count threads, not groups.
 		const threadDimensions = ((d.initiator >>> 5) & 1) !== 0;
@@ -619,7 +718,8 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 		if (d.indirectArgs) {
 			// Arguments a shader of this batch wrote are still on the GPU, and WebGPU reads them
 			// there. Thread counts need dividing, which KytyPS5 also does from guest memory.
-			onGpu = threadDimensions ? null : this.residentRange(d.indirectArgs, 12);
+			onGpu = this.residentRange(d.indirectArgs, 12);
+			if (onGpu && threadDimensions) throw NEEDS_GUEST_MEMORY;
 			if (!onGpu) groups = [...this.readWords(d.indirectArgs, 3)];
 			const key = onGpu ? 'indirectDispatchesOnGpu' : 'indirectDispatches';
 			this.stats[key] = (this.stats[key] || 0) + 1;
@@ -631,15 +731,10 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 		const cs = this.translate(code, ShaderStage.Compute, { userData: d.csUserData, shaderBase: d.csAddr,
 			compute: { threads: [...d.threads], rsrc2: d.csRsrc2, waveSize: (d.initiator >>> 15) & 1 ? 32 : 64,
 				...(dispatchThreads ? { dispatchThreads } : {}) } });
-		const key = `compute|${cs.id}`;
-		let pipeline = this.pipelines.get(key);
-		if (!pipeline) {
-			pipeline = this.device.createComputePipeline({ layout: 'auto', compute: { module: cs.module, entryPoint: 'main' } });
-			this.pipelines.set(key, pipeline);
-		}
+		const pipeline = this.pipelineFor(`compute|${cs.id}`, () => ({ compute: { module: cs.module, entryPoint: 'main' } }));
 		this.prepareStorage([cs]);
 		const entries = this.bindingEntries(cs);
-		const pass = encoder.beginComputePass();
+		const pass = this.encoder.beginComputePass();
 		pass.setPipeline(pipeline);
 		if (entries.length) pass.setBindGroup(0, this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries }));
 		if (onGpu) pass.dispatchWorkgroupsIndirect(onGpu.buffer, onGpu.offset);
@@ -648,16 +743,117 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 		this.finishStorage();
 	}
 
-	// The GPU buffer a shader wrote that holds guest address `address` (and the size bytes after
-	// it, as far as the buffer goes), while it hasn't been copied back to guest memory:
-	// { buffer, offset, size } with size the bytes from offset to the buffer's end, or null.
-	residentRange(address, size) {
-		for (const [key, buffer] of this.gpuBuffers) {
-			const [start, length] = key.split(':').map(Number);
-			if (address >= start && address < start + length && address + Math.min(size, 4) <= start + length)
-				return { buffer, offset: address - start, size: start + length - address };
+	// --- Guest buffers ---
+	// Shaders get copies of the guest memory their buffers cover, one per range and batch. What
+	// they write stays on the GPU for the draws after them, whose own copies of the same memory are
+	// brought up to date there, until the batch is done and land() puts it in guest memory.
+
+	// The GPU buffer for `b`, an entry of a shader's buffers: guest addresses start to address +
+	// size, copied from address, start rounded down to WebGPU's 256-byte binding offsets.
+	guestBuffer(b) {
+		if (!b?.size) return (this.noBuffer ??= this.upload(new Uint8Array(4), 0, true));
+		const key = `${b.address}:${b.size}`;
+		// Shaders also write indirect draw and dispatch arguments, and indices.
+		const usage = GPUBufferUsage.COPY_SRC | GPUBufferUsage.INDIRECT | GPUBufferUsage.INDEX;
+		// Whole words, which is what copies between buffers move. The bytes past the end are the
+		// guest's too, so that such a copy changes nothing there.
+		const contents = () => this.kyty.readShaderMemory(b.address, Math.ceil(b.size / 4) * 4);
+		if (!this.encoder) return this.upload(contents(), usage, true); // draw(), outside a batch
+		let g = this.guestBuffers.get(key);
+		if (!g) {
+			const bytes = contents();
+			g = { address: b.address, start: b.start - (b.start % 4), end: b.address + b.size, base: b.written ? bytes : null,
+				buffer: this.upload(bytes, usage), written: 0, synced: 0, bound: 0 };
+			this.guestBuffers.set(key, g);
 		}
-		return null;
+		this.syncBuffer(g);
+		if (g.bound === this.passes && (b.written || g.written === this.passes)) {
+			// WebGPU doesn't let a pass bind a buffer twice when it writes it: this use gets a copy, which
+			// becomes the current one if only it writes.
+			const buffer = this.upload(new Uint8Array(g.buffer.size), usage);
+			this.encoder.copyBufferToBuffer(g.buffer, 0, buffer, 0, buffer.size);
+			if (!b.written) return buffer;
+			const alone = g.written !== this.passes;
+			if (alone) this.pendingWrites.delete(g);
+			g = { ...g, buffer };
+			this.guestBuffers.set(alone ? key : `${key}/${this.guestBuffers.size}`, g);
+		}
+		g.bound = this.passes;
+		if (b.written) {
+			// Guest memory as the shaders found it, for land() to see what they changed. No guest code
+			// ran since the copy was made.
+			g.base ??= contents();
+			g.written = this.passes;
+			this.pendingWrites.add(g);
+		}
+		return g.buffer;
+	}
+
+	// Copies into g what earlier passes wrote in its range through other buffers since it was made
+	// or last synced. (Two that one pass wrote keep their own results; land() merges those.)
+	syncBuffer(g) {
+		const newer = [...this.pendingWrites].filter((x) => x !== g && x.written >= g.synced && x.written !== g.written &&
+			x.start < g.end && g.address < x.end).sort((a, b) => a.written - b.written);
+		for (const x of newer) {
+			const from = Math.max(x.start, g.address), to = Math.min(x.end, g.end);
+			this.encoder.copyBufferToBuffer(x.buffer, from - x.address, g.buffer, from - g.address, Math.ceil((to - from) / 4) * 4);
+			this.stats.bufferSyncs = (this.stats.bufferSyncs || 0) + 1;
+		}
+		g.synced = this.passes;
+	}
+
+	// Where shaders of this batch wrote guest address `address`: { buffer, offset, size } with size
+	// the bytes from offset to the buffer's end, or null. (size: the bytes the caller would like.)
+	residentRange(address, size) {
+		let found = null;
+		for (const x of this.pendingWrites)
+			if (address >= x.start && address + Math.min(size, 4) <= x.end && !(found?.written > x.written)) found = x;
+		return found && { buffer: found.buffer, offset: address - found.address, size: found.end - address };
+	}
+
+	// For work done from guest memory: stops the draw being encoded if passes before `pass` wrote
+	// there, for runBatch to bring their results to guest memory and start the draw again.
+	needGuestMemory(address, size, pass = this.passes) {
+		for (const x of this.pendingWrites)
+			if (x.written < pass && x.start < address + size && address < x.end) throw NEEDS_GUEST_MEMORY;
+	}
+
+	// Copies the bytes this batch's shaders changed in their buffers to guest memory, once the GPU is
+	// done, and drops the batch's buffers. Only those bytes: a buffer can cover memory the program
+	// writes while the GPU runs, or that another buffer's shader wrote.
+	async land() {
+		const writes = [...this.pendingWrites].sort((a, b) => a.written - b.written);
+		const buffers = this.transient;
+		this.pendingWrites = new Set();
+		this.guestBuffers = new Map();
+		this.transient = [];
+		if (!writes.length) {
+			for (const b of buffers) b.destroy();
+			return;
+		}
+		const { kyty, stats } = this;
+		const encoder = this.device.createCommandEncoder();
+		const staged = writes.map((g) => {
+			const staging = this.device.createBuffer({ size: g.buffer.size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+			encoder.copyBufferToBuffer(g.buffer, 0, staging, 0, g.buffer.size);
+			return { ...g, size: g.end - g.address, staging };
+		});
+		this.device.queue.submit([encoder.finish()]);
+		for (const b of buffers) b.destroy();
+		await Promise.all(staged.map((w) => w.staging.mapAsync(GPUMapMode.READ)));
+		staged.forEach((w, i) => {
+			const bytes = new Uint8Array(w.staging.getMappedRange(), 0, w.size);
+			for (const [from, to] of this.kyty === kyty ? changedSpans(bytes, w.base) : [])
+				kyty.writeGuestChanges(w.address + from, bytes.subarray(from, to), w.base.subarray(from, to));
+			// Where a later pass wrote through another buffer, it started from these results (syncBuffer).
+			for (const later of staged.slice(i + 1)) {
+				const from = Math.max(w.start, later.address), to = Math.min(w.end, later.end);
+				if (later.written > w.written && from < to) later.base.set(bytes.subarray(from - w.address, to - w.address), from - later.address);
+			}
+			w.staging.destroy();
+			stats.writebacks = (stats.writebacks || 0) + 1;
+			stats.bytesReadBack = (stats.bytesReadBack || 0) + w.size;
+		});
 	}
 
 	// count little-endian dwords of guest memory.
@@ -707,7 +903,7 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 	// first instance zeroed, and writes those offsets and the draw number into each draw's copy
 	// of shader_data where the shaders read the named user-data registers. Records past the
 	// count draw nothing. Returns { count, issue(pass, layout, entries) } for the render pass.
-	prepareIndirect(encoder, d, vs, ps, entries) {
+	prepareIndirect(d, vs, ps, entries) {
 		const indexed = d.indexAddr !== 0, words = indexed ? 5 : 4;
 		const args = this.residentRange(d.indirectArgs, words * 4);
 		let src = args, count = d.indirectCount, countSrc = null;
@@ -752,20 +948,22 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 			for (const s of stages) data.set(s.stage.resources.shaderData, i * slotWords + s.base);
 		const dataBuffer = this.upload(new Uint8Array(data.buffer));
 		const dst = this.device.createBuffer({ size: count * words * 4, usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.STORAGE });
+		this.transient.push(dst);
 		const params = new Uint32Array(40);
 		params.set([count, d.indirectStride / 4, src.offset / 4, words, countSrc ? countSrc.offset / 4 : 0xffffffff,
 			slotWords, patches.length, indexed ? 1 : 0]);
 		patches.slice(0, 8).forEach((p, k) => params.set([p.word, p.dword.base + p.at], 8 + 4 * k));
 		const uniform = this.device.createBuffer({ size: params.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+		this.transient.push(uniform);
 		this.device.queue.writeBuffer(uniform, 0, params);
 		const pipeline = this.indirectPipeline ??= this.device.createComputePipeline({ layout: 'auto',
 			compute: { module: this.device.createShaderModule({ code: INDIRECT_WGSL }), entryPoint: 'main' } });
-		const pass = encoder.beginComputePass();
+		const pass = this.encoder.beginComputePass();
 		pass.setPipeline(pipeline);
 		pass.setBindGroup(0, this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
 			{ binding: 0, resource: { buffer: uniform } },
 			{ binding: 1, resource: { buffer: src.buffer } },
-			{ binding: 2, resource: { buffer: countSrc ? countSrc.buffer : (this.zeroWords ??= this.upload(new Uint8Array(16))) } },
+			{ binding: 2, resource: { buffer: countSrc ? countSrc.buffer : (this.zeroWords ??= this.upload(new Uint8Array(16), 0, true)) } },
 			{ binding: 3, resource: { buffer: dst } },
 			{ binding: 4, resource: { buffer: dataBuffer } }] }));
 		pass.dispatchWorkgroups(Math.ceil(count / 64));
@@ -790,35 +988,7 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 		};
 	}
 
-	// Buffers shaders wrote stay on the GPU for later draws in the batch and are copied back to
-	// guest memory once the GPU is done (asynchronously, so the game may still read stale
-	// data if it looks before then). this.writebacks resolves when the copies have landed.
-	writeBack() {
-		if (!this.pendingWrites.length) return;
-		const writes = this.pendingWrites;
-		this.pendingWrites = [];
-		const encoder = this.device.createCommandEncoder();
-		const staged = writes.map((w) => {
-			const staging = this.device.createBuffer({ size: w.buffer.size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
-			encoder.copyBufferToBuffer(w.buffer, 0, staging, 0, w.buffer.size);
-			return { ...w, staging };
-		});
-		this.device.queue.submit([encoder.finish()]);
-		const done = staged.map(async (w) => {
-			await w.staging.mapAsync(GPUMapMode.READ);
-			const bytes = new Uint8Array(w.staging.getMappedRange()).slice(0, w.size);
-			w.staging.unmap();
-			w.staging.destroy();
-			if (this.kyty === w.kyty) this.kyty.writeGuest(w.address, bytes);
-			if (this.gpuBuffers.get(w.key) === w.buffer) this.gpuBuffers.delete(w.key);
-			this.stats.writebacks = (this.stats.writebacks || 0) + 1;
-		});
-		this.writebacks = Promise.all([this.writebacks, ...done]).catch((e) => {
-			this.drawErrors.set(`write back failed: ${e.message || e}`, 1);
-		});
-	}
-
-	encodeDraw(encoder, d) {
+	encodeDraw(d) {
 		if (!d.vsAddr || !d.psAddr) throw new Error('draw without vertex or pixel shader');
 		// A primitive (NGG) shader runs as compute work, then a draw of the primitives it made.
 		const primitiveShader = isPrimitiveShaderDraw(d);
@@ -826,22 +996,22 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 			const draws = this.indirectRecords(d);
 			if (draws) {
 				this.stats.indirectDraws = (this.stats.indirectDraws || 0) + 1;
-				for (const draw of draws) this.encodeDraw(encoder, draw);
+				for (const draw of draws) this.encodeDraw(draw);
 				return;
 			}
-			if (primitiveShader) throw new Error('indirect primitive shader draws with arguments on the GPU not supported yet');
+			if (primitiveShader) throw NEEDS_GUEST_MEMORY;
 		}
 		// Rectangle lists run the vertex shader three times per vertex (rectVertexModule); triangle
 		// fans, polygons, quads and line loops become lists of indices (expandPrimitives).
 		const rect = !primitiveShader && isRectList(d.primType);
 		let expanded = null;
 		if (!primitiveShader && !rect && !TOPOLOGIES[d.primType]) {
-			if (d.indirectArgs) throw new Error(`indirect draws of primitive type ${d.primType} with arguments on the GPU not supported yet`);
+			if (d.indirectArgs) throw NEEDS_GUEST_MEMORY;
 			expanded = expandPrimitives(d.primType, d.indexAddr ? this.guestIndices(d) : Uint32Array.from({ length: d.vertexCount }, (_, i) => i));
 			if (!expanded) throw new Error(`primitive type ${d.primType} not supported yet`);
 			this.stats.expandedDraws = (this.stats.expandedDraws || 0) + 1;
 		}
-		if (rect && d.indirectArgs) throw new Error('indirect rectangle list draws with arguments on the GPU not supported yet');
+		if (rect && d.indirectArgs) throw NEEDS_GUEST_MEMORY;
 		let topology = primitiveShader ? null : rect ? 'triangle-list' : expanded ? expanded.topology : TOPOLOGIES[d.primType];
 		// Rectangles are drawn without culling, as KytyPS5 draws them.
 		const cull = rect ? 0 : ((d.modeCntl & 1) ? 1 : 0) | ((d.modeCntl & 2) ? 2 : 0);
@@ -926,25 +1096,22 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 		const pipeKey = [vs.id, ps.id, primitiveShader ? `mesh${provokingLast ? 1 : 0}` : rect ? `rect${d.indexAddr ? 1 : 0}` : '',
 			topology, strip.stripIndexFormat || '',
 			primitive.frontFace, primitive.cullMode, JSON.stringify(fragmentTargets), JSON.stringify(depthStencil)].join('|');
-		let pipeline = this.pipelines.get(pipeKey);
-		if (!pipeline) {
-			const vertexModule = primitiveShader ? this.meshVertexModule(vs, ps, provokingLast)
+		const pipeline = this.pipelineFor(pipeKey, () => {
+			const module = primitiveShader ? this.meshVertexModule(vs, ps, provokingLast)
 				: rect ? this.rectVertexModule(vs, ps, !!d.indexAddr) : this.linkedVertexModule(vs, ps);
-			pipeline = this.device.createRenderPipeline({
-				layout: 'auto',
-				vertex: { module: vertexModule, entryPoint: 'main' },
+			return {
+				vertex: { module, entryPoint: 'main' },
 				fragment: { module: ps.module, entryPoint: 'main', targets: fragmentTargets },
 				primitive,
 				...(depthStencil ? { depthStencil } : {}),
-			});
-			this.pipelines.set(pipeKey, pipeline);
-		}
+			};
+		});
 		this.prepareStorage([vs, ps]);
 		const work = primitiveShader ? this.meshWork(d, vs) : null;
 		const entries = primitiveShader ? this.bindingEntries(ps) : [...this.bindingEntries(vs), ...this.bindingEntries(ps)];
 		if (rect && d.indexAddr)
 			entries.push({ binding: RECT_INDICES_SLOT, resource: { buffer: this.upload(new Uint8Array(Uint32Array.from(this.guestIndices(d)).buffer)) } });
-		const indirect = d.indirectArgs && !primitiveShader ? this.prepareIndirect(encoder, d, vs, ps, entries) : null;
+		const indirect = d.indirectArgs && !primitiveShader ? this.prepareIndirect(d, vs, ps, entries) : null;
 		if ((indirect && !indirect.count) || (primitiveShader && !work)) {
 			this.finishStorage();
 			this.currentTargets = null;
@@ -973,7 +1140,7 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 					stencilClearValue: d.stencilClear & 0xff, stencilStoreOp: 'store' });
 				depth.fresh = false;
 			}
-			const pass = encoder.beginRenderPass({ colorAttachments, ...(depth ? { depthStencilAttachment } : {}) });
+			const pass = this.encoder.beginRenderPass({ colorAttachments, ...(depth ? { depthStencilAttachment } : {}) });
 			if (usesBlendConstant) pass.setBlendConstant([...d.blendConst]);
 			if (stencil) pass.setStencilReference(stencil.reference);
 			pass.setPipeline(pipeline);
@@ -994,7 +1161,7 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 			const layout = pipeline.getBindGroupLayout(0);
 			const m = vs.mesh;
 			work.chunks.forEach((chunk, i) => {
-				this.encodeMeshDispatch(encoder, work, chunk);
+				this.encodeMeshDispatch(work, chunk);
 				const pass = begin(i === 0);
 				pass.setBindGroup(0, this.device.createBindGroup({ layout, entries: [
 					{ binding: 0, resource: { buffer: work.records } },
@@ -1005,40 +1172,18 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 			});
 			this.stats.primitiveShaderDraws = (this.stats.primitiveShaderDraws || 0) + 1;
 		} else {
+			const indices = rect ? null : expanded ? this.indexBuffer(expanded.indices) : d.indexAddr ? this.drawIndices(d, !!strip.stripIndexFormat) : null;
 			const pass = begin(true);
 			if (entries.length) pass.setBindGroup(0, this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries }));
-			const indexBuffer = (data) => {
-				const buffer = this.device.createBuffer({ size: Math.max(4, (data.byteLength + 3) & ~3), usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST, mappedAtCreation: true });
-				new Uint8Array(buffer.getMappedRange()).set(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
-				buffer.unmap();
-				return buffer;
-			};
+			if (indices) pass.setIndexBuffer(indices.buffer, indexFormat, indices.offset, indices.size);
 			if (rect) {
 				// Six vertices (two triangles) per rectangle of three.
 				pass.draw(Math.floor(d.vertexCount / 3) * 6, d.instanceCount);
 				this.stats.rectListDraws = (this.stats.rectListDraws || 0) + 1;
-			} else if (expanded) {
-				if (expanded.indices.length) {
-					pass.setIndexBuffer(indexBuffer(expanded.indices), 'uint32');
-					pass.drawIndexed(expanded.indices.length, d.instanceCount);
-				}
-			} else if (d.indexAddr) {
-				const bytes = d.vertexCount * ((d.indexType & 3) === 1 ? 4 : 2);
-				// Indices a shader of this batch wrote are read where they are, on the GPU.
-				const onGpu = bytes && (d.indexType & 3) !== 2 && this.residentRange(d.indexAddr, bytes);
-				if (onGpu && onGpu.size >= bytes) {
-					pass.setIndexBuffer(onGpu.buffer, indexFormat, onGpu.offset, bytes);
-				} else if ((d.indexType & 3) === 2) {
-					// 8-bit indices as 16-bit ones; 0xff restarts a strip as 0xffff does.
-					const restart = !!strip.stripIndexFormat;
-					pass.setIndexBuffer(indexBuffer(Uint16Array.from(this.guestIndices(d), (v) => (restart && v === 0xff ? 0xffff : v))), 'uint16');
-				} else {
-					pass.setIndexBuffer(indexBuffer(this.kyty.readShaderMemory(d.indexAddr, bytes)), indexFormat);
-				}
-				if (indirect) indirect.issue(pass, pipeline.getBindGroupLayout(0));
-				else pass.drawIndexed(d.vertexCount, d.instanceCount);
 			} else if (indirect) {
 				indirect.issue(pass, pipeline.getBindGroupLayout(0));
+			} else if (indices) {
+				pass.drawIndexed(expanded ? expanded.indices.length : d.vertexCount, d.instanceCount);
 			} else {
 				pass.draw(d.vertexCount, d.instanceCount);
 			}
@@ -1080,7 +1225,7 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 		// The guest's indices (VGT_INDEX_TYPE: 16-bit, 32-bit, 8-bit), which the program reads in
 		// whole dwords: from where a shader of this batch wrote them, or uploaded from guest memory.
 		const elementSize = d.indexAddr ? [2, 4, 1][d.indexType] ?? 2 : 0;
-		let indices = { buffer: this.zeroWords ??= this.upload(new Uint8Array(16)) }, indexOffset = 0;
+		let indices = { buffer: this.zeroWords ??= this.upload(new Uint8Array(16), 0, true) }, indexOffset = 0;
 		if (elementSize) {
 			const bytes = count * elementSize, align = limits.minStorageBufferOffsetAlignment;
 			const onGpu = this.residentRange(d.indexAddr, bytes);
@@ -1089,6 +1234,7 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 				indices = { buffer: onGpu.buffer, offset: start };
 				indexOffset = onGpu.offset - start;
 			} else {
+				this.needGuestMemory(d.indexAddr, bytes);
 				const start = d.indexAddr - (d.indexAddr % 4);
 				indices = { buffer: this.upload(this.kyty.readShaderMemory(start, Math.ceil((d.indexAddr + bytes - start) / 4) * 4)) };
 				indexOffset = d.indexAddr - start;
@@ -1111,12 +1257,7 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 			const size = Math.min(budget, Math.max(needed, 2 * (this.meshRecords?.size ?? 0), 1 << 20));
 			this.meshRecords = this.device.createBuffer({ size: Math.ceil(size / 4) * 4, usage: GPUBufferUsage.STORAGE });
 		}
-		const key = `mesh|${vs.id}`;
-		let pipeline = this.pipelines.get(key);
-		if (!pipeline) {
-			pipeline = this.device.createComputePipeline({ layout: 'auto', compute: { module: vs.module, entryPoint: 'main' } });
-			this.pipelines.set(key, pipeline);
-		}
+		const pipeline = this.pipelineFor(`mesh|${vs.id}`, () => ({ compute: { module: vs.module, entryPoint: 'main' } }));
 		const extra = new Map([[m.drawBinding, { buffer: params, offset: 0, size: m.drawDwords * 4 }],
 			[m.recordsBinding, { buffer: this.meshRecords }], [m.indicesBinding, indices]]);
 		const entries = this.bindingEntries(vs, extra);
@@ -1125,10 +1266,10 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 	}
 
 	// One dispatch of a primitive shader draw's compute work.
-	encodeMeshDispatch(encoder, work, chunk) {
+	encodeMeshDispatch(work, chunk) {
 		const entries = work.entries.map((e) => (e.binding === work.drawSlot
 			? { binding: e.binding, resource: { ...e.resource, offset: chunk.offset } } : e));
-		const pass = encoder.beginComputePass();
+		const pass = this.encoder.beginComputePass();
 		pass.setPipeline(work.pipeline);
 		pass.setBindGroup(0, this.device.createBindGroup({ layout: work.pipeline.getBindGroupLayout(0), entries }));
 		pass.dispatchWorkgroups(chunk.groups, chunk.instances, 1);
@@ -1143,7 +1284,7 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 		let module = this.vertexModules.get(key);
 		if (!module) {
 			const code = meshVertexShader(vs.mesh, inputs, { provokingLast, clipDistances: this.clipDistances });
-			module = this.device.createShaderModule({ code });
+			module = this.shaderModule(code);
 			this.vertexModules.set(key, module);
 		}
 		return module;
@@ -1152,10 +1293,30 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 	// A draw's indices from guest memory (VGT_INDEX_TYPE 0: 16-bit, 1: 32-bit, 2: 8-bit).
 	guestIndices(d) {
 		const size = [2, 4, 1, 2][d.indexType & 3], bytes = d.vertexCount * size;
-		if (bytes && this.residentRange(d.indexAddr, bytes))
-			throw new Error(`indices a shader wrote, for primitive type ${d.primType} or 8-bit, not supported yet`);
+		if (bytes) this.needGuestMemory(d.indexAddr, bytes, Infinity);
 		const data = this.kyty.readShaderMemory(d.indexAddr, bytes).slice();
 		return size === 4 ? new Uint32Array(data.buffer, 0, d.vertexCount) : size === 2 ? new Uint16Array(data.buffer, 0, d.vertexCount) : data;
+	}
+
+	// An indexed draw's index buffer: where a shader of this batch wrote it, else a copy of guest
+	// memory. restart: 0xffff ends a strip.
+	drawIndices(d, restart) {
+		const type = d.indexType & 3;
+		// WebGPU has no 8-bit indices: as 16-bit ones, 0xff ending a strip as 0xffff does.
+		if (type === 2) return this.indexBuffer(Uint16Array.from(this.guestIndices(d), (v) => (restart && v === 0xff ? 0xffff : v)));
+		const size = d.vertexCount * (type === 1 ? 4 : 2);
+		const onGpu = size && this.residentRange(d.indexAddr, size);
+		if (onGpu && onGpu.size >= size) return { buffer: onGpu.buffer, offset: onGpu.offset, size };
+		if (size) this.needGuestMemory(d.indexAddr, size, Infinity);
+		return this.indexBuffer(this.kyty.readShaderMemory(d.indexAddr, size));
+	}
+
+	indexBuffer(data) {
+		const buffer = this.device.createBuffer({ size: Math.max(4, Math.ceil(data.byteLength / 4) * 4), usage: GPUBufferUsage.INDEX, mappedAtCreation: true });
+		new Uint8Array(buffer.getMappedRange()).set(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+		buffer.unmap();
+		this.transient.push(buffer);
+		return { buffer, offset: 0, size: buffer.size };
 	}
 
 	// The vertex shader that draws `vs` as a rectangle list for `ps` (rectListVertexShader).
@@ -1166,7 +1327,7 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 		const key = `rect|${vs.id}|${interfaceKey(inputs)}|${indexed ? 1 : 0}`;
 		let module = this.vertexModules.get(key);
 		if (!module) {
-			module = this.device.createShaderModule({ code: rectListVertexShader(vs.wgsl, iface, inputs, { indexed }) });
+			module = this.shaderModule(rectListVertexShader(vs.wgsl, iface, inputs, { indexed }));
 			this.vertexModules.set(key, module);
 		}
 		return module;
@@ -1183,7 +1344,7 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 		const key = `link|${vs.id}|${interfaceKey(inputs)}`;
 		let module = this.vertexModules.get(key);
 		if (!module) {
-			module = this.device.createShaderModule({ code: linkVertexShader(vs.wgsl, iface, inputs) });
+			module = this.shaderModule(linkVertexShader(vs.wgsl, iface, inputs));
 			this.vertexModules.set(key, module);
 			this.stats.linkedVertexShaders = (this.stats.linkedVertexShaders || 0) + 1;
 		}
@@ -1286,12 +1447,14 @@ struct Out { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		// at most once per batch of draws.
 		const key = `${Array.prototype.join.call(w, ',')}/${dim ?? 0}`;
 		const cached = this.textures.get(key);
+		if (cached) this.needGuestMemory(cached.address, cached.size);
 		if (cached && (cached.batch === this.batch || this.kyty.hashGuestMemory(cached.address, cached.size) === cached.hash)) {
 			cached.batch = this.batch;
 			return cached.view;
 		}
 		const t = this.kyty.readTexture(w, dim);
 		if (!t.ok) return this.missingTexture(t.error, viewDimension, kind);
+		this.needGuestMemory(t.sourceAddress, t.sourceSize);
 		if (cached) this.retire(cached.texture);
 		// Block-compressed textures are a whole number of 4x4 blocks in WebGPU.
 		const block = t.format.startsWith('bc') ? 4 : 1;
@@ -1365,6 +1528,9 @@ struct Out { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 	missingTexture(error, viewDimension = '2d', kind = 'f32') {
 		this.stats.textureErrors = (this.stats.textureErrors || 0) + 1;
 		this.lastTextureError = error;
+		if (this.textureErrors.size < 100 || this.textureErrors.has(error)) {
+			this.textureErrors.set(error, (this.textureErrors.get(error) || 0) + 1);
+		}
 		this.missing ??= {};
 		if (kind === 'depth' && viewDimension !== '2d-array') viewDimension = '2d';
 		const key = `${viewDimension}/${kind}`;
@@ -1418,11 +1584,15 @@ struct Out { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		return sampler;
 	}
 
-	upload(bytes, extraUsage = 0) {
+	// A storage buffer holding `bytes`. One made while a batch is encoded goes away with it, unless
+	// it is to be kept.
+	upload(bytes, extraUsage = 0, keep = false) {
 		const size = Math.max(16, (bytes.byteLength + 3) & ~3);
 		const buffer = this.device.createBuffer({ size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | extraUsage, mappedAtCreation: true });
 		new Uint8Array(buffer.getMappedRange()).set(bytes);
 		buffer.unmap();
+		if (this.encoder && !keep) this.transient.push(buffer);
+		this.stats.bytesUploaded = (this.stats.bytesUploaded || 0) + size;
 		return buffer;
 	}
 
@@ -1438,9 +1608,42 @@ struct Out { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 	}
 }
 
+// The [from, to) parts of `bytes` that hold what differs from `base`, in steps of 64 KB.
+export function changedSpans(bytes, base) {
+	const STEP = 65536, size = bytes.length;
+	const a = new Uint32Array(bytes.buffer, bytes.byteOffset, size >>> 2), b = new Uint32Array(base.buffer, base.byteOffset, size >>> 2);
+	const spans = [];
+	for (let from = 0; from < size; from += STEP) {
+		const to = Math.min(from + STEP, size);
+		let i = from >>> 2, end = to >>> 2;
+		while (i < end && a[i] === b[i]) i++;
+		let changed = i < end;
+		for (let k = to & ~3; !changed && k < to; k++) changed = bytes[k] !== base[k];
+		if (!changed) continue;
+		if (spans.length && spans[spans.length - 1][1] === from) spans[spans.length - 1][1] = to;
+		else spans.push([from, to]);
+	}
+	return spans;
+}
+
 const COMPARE = ['never', 'less', 'equal', 'less-equal', 'greater', 'not-equal', 'greater-equal', 'always'];
 
 const MESH_RECORDS_BYTES = 32 << 20;
+
+// Thrown while a draw is encoded that needs, in guest memory, what earlier draws of its batch wrote.
+const NEEDS_GUEST_MEMORY = new Error('needs what earlier shaders wrote in guest memory');
+
+// How many batches encode each draw in its own command buffer after the browser refused one.
+const ISOLATED_BATCHES = 300;
+
+// The useful part of a WebGPU validation message, in one line. A WGSL error keeps the line of
+// code it is about.
+function browserReason(message) {
+	const lines = String(message).split('\n').map((l) => l.trim()).filter(Boolean);
+	const wgsl = /^Error while parsing WGSL: *:\d+:\d+ (.*)$/.exec(lines[0] ?? '');
+	const text = wgsl ? `${wgsl[1]}${lines[1] ? ` in "${lines[1].slice(0, 160)}"` : ''}` : lines.slice(0, 2).join(' ');
+	return text.slice(0, 400);
+}
 
 // Whether KytyPS5 runs a draw's vertex program as a mesh shader (PrepareProgram): when
 // VGT_SHADER_STAGES_EN merges stages (bit 5), or when the program is a GS program (as

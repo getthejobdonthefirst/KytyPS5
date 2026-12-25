@@ -1,6 +1,7 @@
 // A program that crashes the way NHL's UI overlay thread did: a function reads a field of the
 // object it was given, and the object is null. tests/crash_test.mjs checks what the crash report
-// says about it: the fault, the calls that led there and the thread's own last system calls.
+// says about it: the fault, the calls that led there, their code, the memory they work on, the
+// thread's own last system calls and the ones that failed.
 
 #include "hle_abi.h"
 
@@ -19,19 +20,34 @@ struct Imports {
 #define IMPORTS ((volatile struct Imports*)KYTY_WEB_IMPORT_TABLE_ADDR)
 
 #define GET_PROCESS_TIME "4J2sUJmuHZQ" // sceKernelGetProcessTime
+#define OPEN             "1G3lF1Gg1k8" // sceKernelOpen
 
-// The count 0x30 bytes into the object: movzwl 0x30(%rdi), as in NHL.
-__attribute__((noinline)) static int Count(const u16* object) {
+typedef u64 (*GetTime)(void);
+
+// The object that Show hands to Count, null here, is in a holder that only Show knows.
+struct Holder {
+	const char* name;
+	const u16*  object;
+	u64         shown;
+};
+static struct Holder holder = {"scoreboard", 0, 7};
+static struct Holder* volatile the_holder = &holder;
+
+// The count 0x30 bytes into the object: movzwl 0x30(%rbx), like NHL's movzwl 0x30(%rdi).
+__attribute__((noinline)) static int Count(const u16* object, GetTime get_time) {
+	get_time();
 	return object[0x18];
 }
-__attribute__((noinline)) static int Show(const u16* object) {
-	return Count(object) + 1;
+__attribute__((noinline)) static int Show(struct Holder* h, GetTime get_time) {
+	return Count(h->object, get_time) + (int)h->shown;
 }
 
 void _start(void) {
-	u64 (*get_time)(void) = (u64(*)(void))IMPORTS->resolve(GET_PROCESS_TIME);
+	GetTime get_time = (GetTime)IMPORTS->resolve(GET_PROCESS_TIME);
+	int (*open)(const char*, int, int) = (int (*)(const char*, int, int))IMPORTS->resolve(OPEN);
+	for (int i = 0; i < 3; i++) {
+		open("/app0/no_such_file.dat", 0, 0);
+	}
 	get_time();
-	get_time();
-	const u16* volatile nothing = 0;
-	IMPORTS->exit(Show(nothing));
+	IMPORTS->exit(Show(the_holder, get_time));
 }

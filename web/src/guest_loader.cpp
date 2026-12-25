@@ -748,6 +748,40 @@ struct ThreadCalls {
 };
 std::vector<ThreadCalls> g_thread_calls;
 
+// The calls that failed: how often each function returned each error (a PS5 error code, 0x80......,
+// or -1), and the last such call, in the order they first happened.
+struct CallFailure {
+	uint64_t    count = 0;
+	uint64_t    caller = 0;
+	size_t      thread = 0;
+	CallRecord  last;
+};
+std::vector<CallFailure> g_failures;
+constexpr size_t         kMaxFailures = 400;
+
+void RecordFailure(const CallRecord& c, uint64_t caller) {
+	const auto low = static_cast<uint32_t>(c.result);
+	if ((low >> 24) != 0x80 && low != UINT32_MAX) {
+		return;
+	}
+	const auto high = static_cast<uint32_t>(c.result >> 32);
+	if (high != 0 && high != UINT32_MAX) {
+		return;
+	}
+	for (auto& f: g_failures) {
+		if (f.last.import == c.import && f.last.result == c.result) {
+			f.count++;
+			f.caller = caller;
+			f.thread = WebHle::CurrentThreadIndex();
+			f.last   = c;
+			return;
+		}
+	}
+	if (g_failures.size() < kMaxFailures) {
+		g_failures.push_back({1, caller, WebHle::CurrentThreadIndex(), c});
+	}
+}
+
 void RecordCall(uint32_t import, const uint64_t* args, uint64_t result, bool handled, bool pending = false) {
 	CallRecord c;
 	c.import = import;
@@ -756,6 +790,11 @@ void RecordCall(uint32_t import, const uint64_t* args, uint64_t result, bool han
 	c.handled = handled;
 	c.pending = pending;
 	c.note    = WebHle::TakeCallNote();
+	if (handled && !pending) {
+		uint64_t caller = 0;
+		kyty_cpu_read(kyty_cpu_get_sp(), &caller, 8);
+		RecordFailure(c, caller);
+	}
 	if (g_calls.size() < kCallHistory) {
 		g_calls.push_back(c);
 	} else {
@@ -842,6 +881,7 @@ std::string LoadGuestImpl(const std::string& path) {
 	g_calls_next = 0;
 	g_call_counts.clear();
 	g_thread_calls.clear();
+	g_failures.clear();
 
 	g_linker = std::make_unique<Linker>();
 	Linker& linker = *g_linker;
@@ -1274,6 +1314,36 @@ emscripten::val ActivityReport() {
 	return o;
 }
 
+emscripten::val CallValue(const CallRecord& c);
+
+// Guest memory the GPU changed (WebHle::GetGpuWrites) for the page's log.
+emscripten::val GpuWrites() {
+	auto arr = emscripten::val::array();
+	for (const auto& w: WebHle::GetGpuWrites()) {
+		auto e = emscripten::val::object();
+		e.set("start", Hex(w.start));
+		e.set("end", Hex(w.end));
+		e.set("count", static_cast<double>(w.count));
+		e.set("by", std::string(w.by));
+		arr.call<void>("push", e);
+	}
+	return arr;
+}
+
+// The failed calls (g_failures) for the page's log.
+emscripten::val FailedCalls() {
+	auto arr = emscripten::val::array();
+	for (const auto& f: g_failures) {
+		auto e = CallValue(f.last);
+		e.set("count", static_cast<double>(f.count));
+		const auto where = Where(f.caller);
+		e.set("caller", where.empty() ? Hex(f.caller) : where);
+		e.set("thread", static_cast<int>(f.thread + 1));
+		arr.call<void>("push", e);
+	}
+	return arr;
+}
+
 emscripten::val CallValue(const CallRecord& c) {
 	auto e = emscripten::val::object();
 	e.set("import", c.import);
@@ -1342,9 +1412,352 @@ std::string CallSiteText(uint64_t ret, size_t before) {
 	return (where.empty() ? Hex(first) : where) + ": " + text;
 }
 
+// --- The code and data around a crash ---
+
+// The instruction at `p`, with where it jumps or the global it uses: "je +0x831d020" (from the
+// base of the module it is in), "mov 0x50(%rip),%rdi {+0xd354d20 = 0x0}".
+std::string CodeText(uint64_t p, const Module* m) {
+	const auto place = [m](uint64_t a) {
+		return m != nullptr && ModuleAt(a) == m ? "+" + Hex(a - m->base) : Where(a).empty() ? Hex(a) : Where(a);
+	};
+	std::string text = DisasmText(p);
+	uint64_t    to   = 0;
+	const int   kind = kyty_cpu_insn_reference(p, &to);
+	if (kind == 1) {
+		text = text.substr(0, text.find(' ')) + " " + place(to);
+	} else if (kind == 2) {
+		uint64_t   v       = 0;
+		const bool is_code = m != nullptr && std::any_of(m->segments.begin(), m->segments.end(), [&](const auto& seg) {
+			return (seg.prot & KYTY_CPU_PROT_EXEC) != 0 && to >= seg.addr && to < seg.addr + seg.size;
+		});
+		text += " {" + place(to) + (!is_code && kyty_cpu_read(to, &v, 8) == 0 ? " = " + Hex(v) : "") + "}";
+	}
+	return text;
+}
+
+// The start of the function `ip` is in: the nearest target of the direct calls that `returns`
+// (return addresses) follow, or a "push %rbp; mov %rsp,%rbp" at a multiple of 16. 0 if not found.
+uint64_t FunctionStart(uint64_t ip, const std::vector<uint64_t>& returns) {
+	constexpr uint64_t kReach = 0x4000;
+	uint64_t           best   = 0;
+	for (const uint64_t ret: returns) {
+		uint64_t to = 0;
+		if (ret > 5 && kyty_cpu_insn_length(ret - 5, nullptr) == 5 && kyty_cpu_insn_reference(ret - 5, &to) == 1 && to <= ip &&
+		    ip - to < kReach) {
+			best = std::max(best, to);
+		}
+	}
+	for (uint64_t p = ip & ~15ull; p > best && ip - p < kReach; p -= 16) {
+		uint8_t b[4] = {};
+		if (kyty_cpu_read(p, b, 4) != 0) {
+			break;
+		}
+		if (b[0] == 0x55 && b[1] == 0x48 && b[2] == 0x89 && b[3] == 0xe5) {
+			return p;
+		}
+	}
+	return best;
+}
+
+// The code around `ip`, some instructions to a line, each line after its first one's address:
+// from the function's start (at most `before` instructions back, leaving the middle out), to
+// `after` instructions past ip, whose own is marked ">>".
+std::vector<std::string> CodeAround(uint64_t ip, uint64_t start, size_t before, size_t after) {
+	std::vector<uint64_t> at;
+	const auto            decode = [&](uint64_t from) {
+		at.clear();
+		uint64_t p = from;
+		while (p < ip) {
+			const uint32_t n = kyty_cpu_insn_length(p, nullptr);
+			if (n == 0) {
+				return false;
+			}
+			at.push_back(p);
+			p += n;
+		}
+		return p == ip;
+	};
+	bool whole = start != 0 && start <= ip && decode(start);
+	if (!whole) {
+		// Decoding from a little earlier falls in step with the instructions before ip.
+		for (uint64_t from = ip - std::min<uint64_t>(ip, 4 * before); from <= ip && !decode(from); from++) {
+		}
+	}
+	const size_t head = whole && at.size() > before ? before / 4 : 0;
+	const size_t skip = at.size() > before ? at.size() - before + head : 0;
+	if (skip > head) {
+		at.erase(at.begin() + static_cast<ptrdiff_t>(head), at.begin() + static_cast<ptrdiff_t>(skip));
+	}
+	uint64_t p = ip;
+	for (size_t i = 0; i <= after; i++) {
+		// Up to where the next function starts, or the zeros after the last one.
+		uint8_t b[4] = {};
+		kyty_cpu_read(p, b, 4);
+		const uint32_t n = kyty_cpu_insn_length(p, nullptr);
+		if (n == 0 || (b[0] == 0 && b[1] == 0) || (i != 0 && p % 16 == 0 && b[0] == 0x55 && b[1] == 0x48 && b[2] == 0x89 && b[3] == 0xe5)) {
+			break;
+		}
+		at.push_back(p);
+		p += n;
+	}
+	const Module*      m = g_linker != nullptr ? ModuleAt(ip) : nullptr;
+	std::set<uint64_t> targets;
+	for (const uint64_t a: at) {
+		uint64_t to = 0;
+		if (kyty_cpu_insn_reference(a, &to) == 1) {
+			targets.insert(to);
+		}
+	}
+	std::vector<std::string> lines;
+	size_t                   on_line = 0;
+	uint64_t                 next    = 0;
+	for (const uint64_t a: at) {
+		if (next != 0 && a != next) {
+			lines.push_back("...");
+			on_line = 0;
+		}
+		next = a + kyty_cpu_insn_length(a, nullptr);
+		if (on_line == 0 || on_line >= 6 || a == ip || targets.contains(a)) {
+			lines.push_back((a == ip ? ">> " : "") + (m != nullptr ? "+" + Hex(a - m->base) : Hex(a)) + ": ");
+			on_line = 0;
+		} else {
+			lines.back() += "; ";
+		}
+		lines.back() += CodeText(a, m);
+		on_line = a == ip ? 6 : on_line + 1;
+	}
+	return lines;
+}
+
+// A qword in a crash report: 0, the module address it holds, or a number, and the text it points
+// to or holds.
+std::string ValueText(uint64_t v) {
+	if (v == 0) {
+		return "0";
+	}
+	const auto  where = Where(v);
+	std::string out   = where.empty() ? Hex(v) : where;
+	char        text[41] = {};
+	size_t      n        = 0;
+	const auto  printable = [](char c) { return c >= ' ' && c <= '~'; };
+	while (v >= 0x10000 && n < sizeof(text) - 1 && kyty_cpu_read(v + n, &text[n], 1) == 0 && printable(text[n])) {
+		n++;
+	}
+	if (n >= 4 && (n == sizeof(text) - 1 || text[n] == 0)) {
+		return out + " \"" + std::string(text, n) + "\"";
+	}
+	std::memcpy(text, &v, 8);
+	n = static_cast<size_t>(std::find_if_not(text, text + 8, printable) - text);
+	const bool ends = std::all_of(text + n, text + 8, [](char c) { return c == 0; });
+	return n >= 4 && ends ? out + " '" + std::string(text, n) + "'" : out;
+}
+
+// Memory from `start` to `end` as lines of four qwords, each after its address and the names of
+// the registers that point into it. Runs of lines that are all zeros become one.
+void MemoryLines(uint64_t start, uint64_t end, const std::vector<std::pair<uint64_t, std::string>>& names,
+                 std::vector<std::string>* out) {
+	uint64_t zeros = 0;
+	for (uint64_t row = start; row < end; row += 32) {
+		uint64_t q[4] = {};
+		size_t   got  = 0;
+		while (got < 4 && kyty_cpu_read(row + got * 8, &q[got], 8) == 0) {
+			got++;
+		}
+		std::string label;
+		for (const auto& [address, name]: names) {
+			if (address >= row && address < row + 32) {
+				label += (label.empty() ? " (" : ", ") + name + (address != row ? " +" + Hex(address - row) : "");
+			}
+		}
+		if (got == 0) {
+			break;
+		}
+		const bool zero = std::all_of(q, q + got, [](uint64_t v) { return v == 0; });
+		if (zero && label.empty()) {
+			zeros += got * 8;
+			continue;
+		}
+		if (zeros != 0) {
+			out->push_back("... " + Hex(zeros) + " bytes of zeros");
+			zeros = 0;
+		}
+		std::string line = Hex(row) + (label.empty() ? "" : label + ")") + ":";
+		for (size_t i = 0; i < got; i++) {
+			line += " " + ValueText(q[i]) + (i + 1 < got ? "," : "");
+		}
+		out->push_back(line);
+	}
+	if (zeros != 0) {
+		out->push_back("... " + Hex(zeros) + " bytes of zeros");
+	}
+}
+
+struct Frame {
+	uint64_t                                         ip    = 0; // where it is; a return address in callers
+	uint64_t                                         start = 0; // its function's start, or 0
+	std::vector<std::pair<uint64_t, std::string>>    registers; // values it had, as far as known
+};
+
+// The crashed function and the ones that called it, by frame pointers (rbp), which PS5 programs
+// keep. A function's prologue tells where it saved its caller's registers.
+std::vector<Frame> Frames(const uint64_t* st, size_t max) {
+	static const char*    kNames[16] = {"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+	                                    "r8",  "r9",  "r10", "r11", "r12", "r13", "r14", "r15"};
+	const uint64_t        sp         = st[4];
+	std::vector<uint64_t> returns;
+	const auto            after_call = [](uint64_t ret) {
+		for (uint64_t len: {5, 2, 3, 6, 7, 4}) {
+			int is_call = 0;
+			if (ret > len && kyty_cpu_insn_length(ret - len, &is_call) == len && is_call != 0) {
+				return true;
+			}
+		}
+		return false;
+	};
+	for (uint64_t off = 0; off < 0x2000; off += 8) {
+		uint64_t v = 0;
+		if (kyty_cpu_read(sp + off, &v, 8) != 0) {
+			break;
+		}
+		if (g_linker != nullptr && ModuleAt(v) != nullptr && after_call(v)) {
+			returns.push_back(v);
+		}
+	}
+	std::vector<Frame> frames(1);
+	frames[0].ip    = st[16];
+	frames[0].start = FunctionStart(st[16], returns);
+	std::map<int, uint64_t> regs; // callee-saved registers, as the frame has them
+	for (int r: {3, 5, 12, 13, 14, 15}) {
+		regs[r] = st[r];
+	}
+	for (int r = 0; r < 16; r++) {
+		if (r != 4) {
+			frames[0].registers.emplace_back(st[r], kNames[r]);
+		}
+	}
+	while (frames.size() < max) {
+		const uint64_t start = frames.back().start;
+		uint8_t        b[32] = {};
+		uint64_t       ret   = 0;
+		const bool     code  = start != 0 && kyty_cpu_read(start, b, sizeof(b)) == 0;
+		std::map<int, uint64_t> caller = regs;
+		if (code && b[0] != 0x55 && frames.size() == 1) {
+			// A leaf function without a frame of its own: its return address is on top of the stack.
+			if (kyty_cpu_read(sp, &ret, 8) != 0 || ModuleAt(ret) == nullptr || !after_call(ret)) {
+				break;
+			}
+		} else {
+			const uint64_t rbp = regs[5];
+			uint64_t       up  = 0;
+			if (rbp < sp || rbp - sp > 0x800000 || kyty_cpu_read(rbp, &up, 8) != 0 || kyty_cpu_read(rbp + 8, &ret, 8) != 0 ||
+			    ModuleAt(ret) == nullptr || !after_call(ret)) {
+				break;
+			}
+			caller[5] = up;
+			if (code) {
+				// push %rbp; mov %rsp,%rbp; push %r15; push %r14; ...
+				uint64_t slot = rbp;
+				size_t   i    = b[0] == 0x55 && b[1] == 0x48 && b[2] == 0x89 && b[3] == 0xe5 ? 4 : sizeof(b);
+				while (i + 1 < sizeof(b)) {
+					const int rex = b[i] == 0x41 ? 8 : 0;
+					const int op  = b[i + (rex != 0 ? 1 : 0)];
+					if (op < 0x50 || op > 0x57) {
+						break;
+					}
+					slot -= 8;
+					uint64_t v = 0;
+					if (kyty_cpu_read(slot, &v, 8) == 0) {
+						caller[rex + op - 0x50] = v;
+					}
+					i += rex != 0 ? 2 : 1;
+				}
+			}
+		}
+		regs = caller;
+		Frame f;
+		f.ip    = ret;
+		f.start = FunctionStart(ret, returns);
+		for (int r: {3, 12, 13, 14, 15}) {
+			f.registers.emplace_back(regs[r], std::string(kNames[r]) + " " + std::to_string(frames.size()) + " up");
+		}
+		frames.push_back(std::move(f));
+	}
+	return frames;
+}
+
+// The code of the crashed function and its callers, and the memory their registers point to.
+void DescribeFrames(const uint64_t* st, emscripten::val* o) {
+	const auto frames = Frames(st, 5);
+	auto       code   = emscripten::val::array();
+	for (size_t i = 0; i < frames.size(); i++) {
+		const auto& f = frames[i];
+		auto        e = emscripten::val::object();
+		e.set("where", Where(f.ip));
+		e.set("start", f.start != 0 ? Where(f.start) : std::string());
+		auto lines = emscripten::val::array();
+		for (const auto& line: CodeAround(f.ip, f.start, i == 0 ? 160 : 48, i == 0 ? 24 : 6)) {
+			lines.call<void>("push", line);
+		}
+		e.set("lines", lines);
+		code.call<void>("push", e);
+	}
+	o->set("code", code);
+
+	// The objects: what the registers point to in data, the crashed function's first. Ranges that
+	// meet become one. The stack is shown apart.
+	const uint64_t                                                                           sp = st[4], bp = st[5];
+	std::vector<std::pair<uint64_t, std::string>>                                            names;
+	std::vector<std::pair<uint64_t, uint64_t>>                                               ranges;
+	for (size_t i = 0; i < frames.size() && i < 3; i++) {
+		for (const auto& [v, name]: frames[i].registers) {
+			if (v < 0x10000 || kyty_cpu_query(v) < 0 || (kyty_cpu_query(v) & KYTY_CPU_PROT_EXEC) != 0 ||
+			    (v + 0x1000 >= sp && v < sp + 0x100000)) {
+				continue;
+			}
+			const bool known = std::any_of(names.begin(), names.end(), [&](const auto& n) { return n.first == v; });
+			if (!known) {
+				ranges.emplace_back(v & ~31ull, (v & ~31ull) + (i == 0 ? 0x100 : 0x140));
+			}
+			names.emplace_back(v, name);
+		}
+	}
+	std::sort(ranges.begin(), ranges.end());
+	for (const auto& w: WebHle::GetGpuWrites()) {
+		for (const auto& [from, to]: ranges) {
+			if (w.start < to && w.end > from) {
+				names.emplace_back(std::max(w.start, from), "written by the GPU, " + std::string(w.by) + " " + Hex(w.start) + " to " +
+				                                                Hex(w.end) + ", " + std::to_string(w.count) + " times");
+				break;
+			}
+		}
+	}
+	std::vector<std::string> lines;
+	for (size_t i = 0; i < ranges.size() && lines.size() < 120;) {
+		uint64_t end = ranges[i].second;
+		size_t   k   = i + 1;
+		while (k < ranges.size() && ranges[k].first <= end) {
+			end = std::max(end, ranges[k++].second);
+		}
+		MemoryLines(ranges[i].first, end, names, &lines);
+		i = k;
+	}
+	auto objects = emscripten::val::array();
+	for (const auto& line: lines) {
+		objects.call<void>("push", line);
+	}
+	o->set("objects", objects);
+	lines.clear();
+	MemoryLines(sp, bp > sp && bp - sp < 0x200 ? bp + 16 : sp + 0x100, {{sp, "rsp"}, {bp, "rbp"}}, &lines);
+	auto locals = emscripten::val::array();
+	for (const auto& line: lines) {
+		locals.call<void>("push", line);
+	}
+	o->set("locals", locals);
+}
+
 // What the page shows after a crash: where it happened, the instruction, the registers, likely
-// return addresses on the stack, the calls that led there and the last system calls (as import
-// indices for the page to name).
+// return addresses on the stack, the calls that led there, their code and the memory they work
+// on, and the last system calls (as import indices for the page to name).
 emscripten::val CrashReport() {
 	auto           o  = emscripten::val::object();
 	const uint64_t ip = kyty_cpu_get_ip();
@@ -1424,6 +1837,7 @@ emscripten::val CrashReport() {
 		}
 	}
 	o.set("callSites", sites);
+	DescribeFrames(st, &o);
 
 	auto calls = emscripten::val::array();
 	for (size_t k = 0; k < g_calls.size(); k++) {
@@ -1623,6 +2037,42 @@ int ImportCount() {
 bool WriteGuest(double addr, const emscripten::val& bytes_js) {
 	const auto bytes = emscripten::convertJSArrayToNumberVector<uint8_t>(bytes_js);
 	return kyty_cpu_write(static_cast<uint64_t>(addr), bytes.data(), bytes.size()) == 0;
+}
+
+// Writes the bytes of a Uint8Array that differ from another one of its length: what shaders changed
+// in a buffer, given its contents and those they started from. True if all of it landed.
+bool WriteGuestChanges(double addr, const emscripten::val& bytes_js, const emscripten::val& base_js) {
+	const auto bytes = emscripten::convertJSArrayToNumberVector<uint8_t>(bytes_js);
+	const auto base  = emscripten::convertJSArrayToNumberVector<uint8_t>(base_js);
+	const auto size  = std::min(bytes.size(), base.size());
+	const auto start = static_cast<uint64_t>(addr);
+	bool       ok    = true;
+	size_t     at    = 0;
+	size_t     first = 0, last = 0; // changes near each other, for crash reports
+	while (at < size) {
+		if (at + 64 <= size && std::memcmp(&bytes[at], &base[at], 64) == 0) {
+			at += 64;
+			continue;
+		}
+		if (bytes[at] == base[at]) {
+			at++;
+			continue;
+		}
+		size_t end = at + 1;
+		while (end < size && bytes[end] != base[end]) end++;
+		ok = kyty_cpu_write(start + at, &bytes[at], end - at) == 0 && ok;
+		if (last != 0 && at - last >= 4096) {
+			WebHle::NoteGpuWrite(start + first, last - first, "shaders");
+			last = 0;
+		}
+		first = last == 0 ? at : first;
+		last  = end;
+		at    = end;
+	}
+	if (last != 0) {
+		WebHle::NoteGpuWrite(start + first, last - first, "shaders");
+	}
+	return ok;
 }
 
 emscripten::val ReadGuest(double addr, double size) {
@@ -1892,8 +2342,11 @@ EMSCRIPTEN_BINDINGS(kyty_web_guest) {
 	emscripten::function("guestIp", &GuestIp);
 	emscripten::function("faultInfo", &FaultInfo);
 	emscripten::function("crashReport", &CrashReport);
+	emscripten::function("failedCalls", &FailedCalls);
+	emscripten::function("gpuWrites", &GpuWrites);
 	emscripten::function("activityReport", &ActivityReport);
 	emscripten::function("readGuest", &ReadGuest);
 	emscripten::function("writeGuest", &WriteGuest);
+	emscripten::function("writeGuestChanges", &WriteGuestChanges);
 	emscripten::function("readGuestString", &ReadGuestString);
 }

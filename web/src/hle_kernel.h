@@ -206,6 +206,15 @@ struct GpuQueueStats {
 GpuQueueStats GetGpuQueueStats();
 // Runs GPU submissions whose wait is over (called whenever the guest calls a system function).
 void PumpGpu();
+
+// Guest memory the GPU changed, for the page's logs: which part, by what ("shaders", "DMA_DATA"
+// and the like) and how often. Writes near each other count as one range.
+struct GpuWrite {
+	uint64_t    start = 0, end = 0, count = 0;
+	const char* by = "";
+};
+void                  NoteGpuWrite(uint64_t addr, uint64_t size, const char* by);
+std::vector<GpuWrite> GetGpuWrites();
 double NowMsForReport(); // the clock GpuWait::since uses
 
 // Controller state from the page (ScePadData fields; sticks 0..255 with 128 centered).
