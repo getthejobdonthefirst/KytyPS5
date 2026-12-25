@@ -137,6 +137,9 @@ void     CloseAudioPort(uint64_t handle);
 // A command buffer for a driver queue (0x20..0x57: compute; otherwise graphics, or the first
 // compute queue when `compute`).
 void GpuSubmit(uint64_t addr, uint32_t num_dw, uint32_t driver_queue, bool compute);
+// sceAgcSuspendPoint: the graphics queue's registers go back to their defaults once it gets
+// here. False while it hasn't got to the point before this one, which KytyPS5 waits for.
+bool GpuSuspendPoint();
 // A flip VideoOut has reserved: shown with VideoOutShowFlip once the draws submitted before it
 // are drawn, which is at once when there are none. `gpu` for a flip a command buffer carries.
 void QueueFlip(int handle, int index, int64_t arg, uint64_t generation, bool gpu);

@@ -118,7 +118,8 @@ bool TakeFrame(Frame* out);
 // color target and the viewport (registers named as in KytyPS5's pm4.h).
 struct DrawRecord {
 	// kind 1 is a compute dispatch (DISPATCH_DIRECT): vs_addr / vs_user_data hold the compute
-	// shader (COMPUTE_PGM_*, COMPUTE_USER_DATA_*), plus the fields at the end.
+	// shader (COMPUTE_PGM_*, COMPUTE_USER_DATA_*), plus the fields at the end. kind 2 is a memory
+	// operation (WRITE_DATA, DMA_DATA, COPY_DATA) for RunGpuMemoryOp: only the memory_ fields.
 	uint32_t kind = 0;
 	uint64_t vs_addr = 0, ps_addr = 0;
 	uint32_t vs_user_data[32] {}, ps_user_data[32] {};
@@ -172,16 +173,33 @@ struct DrawRecord {
 	uint32_t shader_stages = 0, gs_rsrc1 = 0, gs_rsrc2 = 0, ge_cntl = 0, ge_max_output = 0;
 	uint32_t ngg_subgrp_cntl = 0, gs_out_prim_type = 0, gs_max_vert_out = 0, primitive_id_en = 0;
 	uint32_t ge_user_vgpr_en = 0, vs_out_cntl = 0, vs_type = 0xff;
+	// A memory operation: its number, the bytes it writes, the ones it copies (0: none) and whether
+	// it writes only zeros.
+	uint64_t memory_dst = 0, memory_src = 0;
+	uint32_t memory_op = 0, memory_size = 0;
+	bool     memory_zero = false;
 };
 // sceAgcCreateShader and fused halves: the ShaderBinaryType of the program at an address.
 void NoteShaderProgram(uint64_t address, uint8_t type);
 // Draws recorded since the last call (at most 4096 are kept).
 void TakeDraws(std::vector<DrawRecord>* out);
-// With deferral on, GPU fences (label writes and graphics events) behind recorded draws wait for
-// CompleteDrawBatch(n), n being DrawBatch() right after the TakeDraws that took those draws.
+// With deferral on, GPU fences (label writes and graphics events) and flips behind recorded draws
+// wait for CompleteDrawBatch(n), n being DrawBatch() right after the TakeDraws that took those
+// draws, and memory operations are recorded among the draws. The page carries each out when it
+// gets there, or leaves it to CompleteDrawBatch.
 void     SetGpuFenceDeferral(bool enabled);
 uint32_t DrawBatch();
 void     CompleteDrawBatch(uint32_t batch);
+// Carries out memory operation `number` (DrawRecord::memory_op), and the fences and flips before
+// it. With bytes, those are what it writes.
+void RunGpuMemoryOp(uint32_t number, const uint8_t* bytes = nullptr, size_t size = 0);
+// For an operation that has to wait for the results of shaders before it: puts what it writes in
+// memory for the draws after it, until ReleaseGpuMemoryOps brings back what was there, before the
+// program runs again. What it writes is settled here. False if it can't be done.
+bool HoldGpuMemoryOp(uint32_t number);
+void ReleaseGpuMemoryOps();
+// What a held operation, or a fill, writes.
+std::vector<uint8_t> GpuMemoryOpData(uint32_t number);
 
 struct GpuStats {
 	uint64_t submits = 0, packets = 0, draws = 0, dispatches = 0, labels = 0;
@@ -189,10 +207,11 @@ struct GpuStats {
 GpuStats GetGpuStats();
 
 // A GPU queue's submission waiting on memory: WAIT_REG_MEM (value & mask compared with ref by
-// func, as TestWaitRegMemValue), a MEM_SEMAPHORE wait (the counter at addr to be non-zero) or a
-// REWIND (the packet at addr to be marked valid).
+// func, as TestWaitRegMemValue), a MEM_SEMAPHORE wait (the counter at addr to be non-zero), a
+// REWIND (the packet at addr to be marked valid) or a SET_PREDICATION on an occlusion query
+// (the counters at addr to be ready).
 struct GpuWait {
-	enum Kind : uint8_t { kNone, kRegMem32, kRegMem64, kSemaphore, kRewind };
+	enum Kind : uint8_t { kNone, kRegMem32, kRegMem64, kSemaphore, kRewind, kOcclusion };
 	uint64_t addr = 0, ref = 0, mask = 0;
 	uint32_t func  = 0;
 	Kind     kind  = kNone;

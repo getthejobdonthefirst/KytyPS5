@@ -1283,8 +1283,8 @@ emscripten::val ActivityReport() {
 		auto e = emscripten::val::object();
 		e.set("queue", w.queue);
 		e.set("submissions", w.pending);
-		static const char* kKinds[] = {"", "WAIT_REG_MEM", "WAIT_REG_MEM_64", "MEM_SEMAPHORE", "REWIND"};
-		e.set("kind", std::string(kKinds[w.kind < 5 ? w.kind : 0]));
+		static const char* kKinds[] = {"", "WAIT_REG_MEM", "WAIT_REG_MEM_64", "MEM_SEMAPHORE", "REWIND", "SET_PREDICATION"};
+		e.set("kind", std::string(kKinds[w.kind < 6 ? w.kind : 0]));
 		e.set("address", Hex(w.addr));
 		const auto where = Where(w.addr);
 		e.set("where", where);
@@ -2187,6 +2187,15 @@ emscripten::val TakeDraws() {
 	for (const auto& d: draws) {
 		auto o = emscripten::val::object();
 		o.set("kind", d.kind);
+		if (d.kind == 2) {
+			o.set("op", d.memory_op);
+			o.set("dst", static_cast<double>(d.memory_dst));
+			o.set("src", static_cast<double>(d.memory_src));
+			o.set("size", d.memory_size);
+			o.set("zero", d.memory_zero);
+			out.call<void>("push", o);
+			continue;
+		}
 		if (d.kind == 1) {
 			o.set("csAddr", static_cast<double>(d.vs_addr));
 			o.set("csUserData", u32s(d.vs_user_data, 16));
@@ -2281,6 +2290,20 @@ emscripten::val TakeDraws() {
 	return out;
 }
 
+// Memory operations takeDraws() gave (kind 2), see hle_kernel.h. `bytes` is a Uint8Array or null.
+void RunGpuMemoryOp(uint32_t op, const emscripten::val& bytes) {
+	if (bytes.isUndefined() || bytes.isNull()) {
+		WebHle::RunGpuMemoryOp(op);
+		return;
+	}
+	const auto data = emscripten::convertJSArrayToNumberVector<uint8_t>(bytes);
+	WebHle::RunGpuMemoryOp(op, data.data(), data.size());
+}
+emscripten::val GpuMemoryOpData(uint32_t op) {
+	const auto bytes = WebHle::GpuMemoryOpData(op);
+	return emscripten::val(emscripten::typed_memory_view(bytes.size(), bytes.data())).call<emscripten::val>("slice");
+}
+
 // A shader's code: DWORDs from addr up to and including the first S_ENDPGM (at most 64K).
 emscripten::val ReadShaderCode(double addr) {
 	std::vector<uint32_t> code;
@@ -2309,6 +2332,10 @@ EMSCRIPTEN_BINDINGS(kyty_web_guest) {
 	emscripten::function("drawBatch", &WebHle::DrawBatch);
 	emscripten::function("completeDrawBatch", &WebHle::CompleteDrawBatch);
 	emscripten::function("setGpuFenceDeferral", &WebHle::SetGpuFenceDeferral);
+	emscripten::function("runGpuMemoryOp", &RunGpuMemoryOp);
+	emscripten::function("holdGpuMemoryOp", &WebHle::HoldGpuMemoryOp);
+	emscripten::function("releaseGpuMemoryOps", &WebHle::ReleaseGpuMemoryOps);
+	emscripten::function("gpuMemoryOpData", &GpuMemoryOpData);
 	emscripten::function("readShaderCode", &ReadShaderCode);
 	emscripten::function("setPad", &SetPad);
 	emscripten::function("addLazyFile", &AddLazyFile);

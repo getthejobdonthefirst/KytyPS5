@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -40,6 +41,33 @@ uint32_t ReadShaderMemory(uint64_t address) {
 	if (address >= g_test_base && (address - g_test_base) / 4u < g_test_words.size())
 		return g_test_words[(address - g_test_base) / 4u];
 	return 0;
+}
+
+// Guest memory that shaders of the batch being encoded write, whose results only the GPU has yet:
+// start -> end, apart from each other. Descriptors read from there would be old ones.
+std::map<uint64_t, uint64_t> g_gpu_only;
+bool                         g_read_gpu_only = false;
+
+void NoteGpuOnly(double start_js, double end_js) {
+	auto start = static_cast<uint64_t>(start_js), end = static_cast<uint64_t>(end_js);
+	auto it    = g_gpu_only.upper_bound(start);
+	if (it != g_gpu_only.begin() && std::prev(it)->second >= start) --it;
+	while (it != g_gpu_only.end() && it->first <= end) {
+		start = std::min(start, it->first);
+		end   = std::max(end, it->second);
+		it    = g_gpu_only.erase(it);
+	}
+	g_gpu_only.emplace(start, end);
+}
+
+void ForgetGpuOnly() { g_gpu_only.clear(); }
+
+uint32_t ReadDescriptorMemory(uint64_t address) {
+	if (!g_gpu_only.empty()) {
+		const auto it = g_gpu_only.upper_bound(address);
+		if (it != g_gpu_only.begin() && std::prev(it)->second > address) g_read_gpu_only = true;
+	}
+	return ReadShaderMemory(address);
 }
 
 void SetShaderMemory(double base, const emscripten::val& words) {
@@ -70,8 +98,10 @@ emscripten::val ReadShaderMemoryRange(double address, double size) {
 std::string HashGuestMemory(double address, double size) {
 	XXH3_state_t* state = XXH3_createState();
 	XXH3_64bits_reset(state);
-	std::vector<uint8_t> chunk(1u << 20u);
-	for (uint64_t at = 0, total = static_cast<uint64_t>(size); at < total; at += chunk.size()) {
+	const auto                  total = static_cast<uint64_t>(size);
+	static std::vector<uint8_t> chunk;
+	chunk.resize(1u << 20u);
+	for (uint64_t at = 0; at < total; at += chunk.size()) {
 		const uint64_t n = std::min<uint64_t>(chunk.size(), total - at);
 		ReadGuestBytes(static_cast<uint64_t>(address) + at, chunk.data(), n);
 		XXH3_64bits_update(state, chunk.data(), n);
@@ -391,7 +421,8 @@ std::string ShaderKey(int stage, const std::vector<uint32_t>& code, const Shader
 emscripten::val CompileShader(const emscripten::val& code_js, int stage, bool want_ir,
                               const emscripten::val& options_js) {
 	auto result = emscripten::val::object();
-	IR::SetSrtGuestRead(ReadShaderMemory);
+	IR::SetSrtGuestRead(ReadDescriptorMemory);
+	g_read_gpu_only = false;
 	try {
 		const auto            code = emscripten::convertJSArrayToNumberVector<uint32_t>(code_js);
 		// options_js: user data (a Uint32Array), or { userData, shaderBase, pixel: { inputNum,
@@ -593,6 +624,7 @@ emscripten::val CompileShader(const emscripten::val& code_js, int stage, bool wa
 		result.set("ok", false);
 		result.set("error", std::string(e.what()));
 	}
+	if (g_read_gpu_only) result.set("readGpuOnly", true);
 	return result;
 }
 
@@ -607,6 +639,8 @@ EMSCRIPTEN_BINDINGS(kyty_shader) {
 	});
 	emscripten::function("setShaderMemory", &SetShaderMemory);
 	emscripten::function("readShaderMemory", &ReadShaderMemoryRange);
+	emscripten::function("noteGpuOnly", &NoteGpuOnly);
+	emscripten::function("forgetGpuOnly", &ForgetGpuOnly);
 	emscripten::function("readTexture", &ReadTextureJs);
 	emscripten::function("readTexture", +[](const emscripten::val& words) { return ReadTextureJs(words, emscripten::val::undefined()); });
 	emscripten::function("hashGuestMemory", &HashGuestMemory);

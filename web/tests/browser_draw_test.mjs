@@ -184,6 +184,33 @@ try {
 	}
 	console.log('OK: a shader the browser refuses is reported and skipped');
 
+	// Memory commands among dispatches (make_order_test.py): a copy of what a shader wrote, a fill of
+	// part of it, and values and V#s that change between the dispatches that read them, all without
+	// waiting for the GPU. It has to twice, where a shader wrote the V#s or the thread counts of a
+	// dispatch. The program doesn't see what a command wrote before the results of the shaders before it.
+	await page.selectOption('#program', 'order_test.elf');
+	await page.waitForFunction(() => /Loaded order_test[\s\S]*(exited|Error|crashed)/.test(document.getElementById('log').textContent), null, { timeout: 30000 });
+	{
+		const order = await page.evaluate(async () => {
+			const { kyty, kytyGpu: g } = window;
+			await g.writebacks;
+			const buffer = (i) => [...new Uint32Array(kyty.readGuest(0x800002600 + 0x100 * i, 256).slice().buffer)];
+			const word = (address) => new DataView(kyty.readGuest(address, 4).slice().buffer).getUint32(0, true);
+			return { errors: [...g.drawErrors], stats: g.stats, log: document.getElementById('log').textContent,
+				buffers: [0, 1, 2, 3, 4, 5, 6, 7, 9].map(buffer), early: word(0x800002080), keep: word(0x800002088) };
+		});
+		assert.deepStrictEqual(order.errors, [], 'no dispatch was skipped');
+		const list = (f) => Array.from({ length: 64 }, (_, i) => f(i));
+		const first = list((i) => (i ? 10 * i : 1000) + 100), last = (one) => list((i) => (i === 1 ? one : first[i] - 100));
+		const want = { IN: last(11), A: list((i) => (i < 32 ? 0 : first[i])), B: first, C: list((i) => first[i] + 100),
+			D: list((i) => (i < 32 ? 100 : first[i] + 100)), E: last(7).map((v) => v + 100), F: last(9).map((v) => v + 100), G: last(9).map((v) => v + 100), H: last(11).map((v) => v + 100) };
+		assert.deepStrictEqual(Object.fromEntries(Object.keys(want).map((k, i) => [k, order.buffers[i]])), want);
+		assert.match(order.log, /exited with code 250\b/, order.log);
+		assert.deepStrictEqual([order.early, order.keep], [0, 109]);
+		assert.deepStrictEqual([order.stats.landedMidBatch, order.stats.descriptorLandings], [2, 1]);
+	}
+	console.log('OK: memory commands in order with the dispatches around them');
+
 	// Scissor, stencil and two colour targets: both targets are coloured only on the left half
 	// of the triangle (x < 32), the right half being cut by the scissor, then the stencil test.
 	await page.selectOption('#program', 'raster_test.elf');

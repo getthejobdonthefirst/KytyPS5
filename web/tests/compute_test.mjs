@@ -44,7 +44,8 @@ assert.ok(c.bindings.buffers[0].written, 'the output buffer is marked written');
 const w = toWgsl(c.spirv, 0);
 assert.ok(w.ok, w.error);
 assert.match(w.wgsl, /@compute @workgroup_size\(64, 1, 1\)/);
-// With fence deferral on (as run.html sets it), the label waits for completeDrawBatch.
+// With fence deferral on (as run.html sets it), the label waits for completeDrawBatch, and so does
+// the WRITE_DATA behind it.
 const m2 = await factory({ print: () => {}, printErr: () => {} });
 m2.FS.mkdirTree('/app0');
 m2.FS.writeFile('/app0/eboot.bin', fs.readFileSync(path.join(dir, 'eboot.bin')));
@@ -52,14 +53,17 @@ assert.ok(JSON.parse(m2.loadGuest('/app0/eboot.bin')).ok);
 m2.setGpuFenceDeferral(true);
 assert.strictEqual(m2.runGuest(1e6), 0, 'still spinning on the label');
 // The wait for the label doesn't hold the queue: WebGPU runs the batch's work in order.
-assert.strictEqual(mark(m2), 0x600d, 'a wait on a held label passes');
-assert.strictEqual(m2.takeDraws().length, 1);
+const held = m2.takeDraws();
+assert.deepStrictEqual(held.map((d) => d.kind), [1, 2], 'a wait on a held label passes');
+assert.deepStrictEqual([held[1].dst, held[1].size], [BASE + DATA + 0x70, 4]);
+assert.strictEqual(mark(m2), 0);
 const batch = m2.drawBatch();
 assert.strictEqual(m2.runGuest(1e6), 0, 'the label stays unsignalled until the batch completes');
 const results = new Uint8Array(256);
 for (let i = 0; i < 64; i++) new DataView(results.buffer).setUint32(i * 4, 100 + i, true);
 assert.ok(m2.writeGuest(BASE + DATA + 0x400, results));
 m2.completeDrawBatch(batch);
+assert.strictEqual(mark(m2), 0x600d);
 assert.strictEqual(m2.runGuest(1e6), 1);
 assert.strictEqual(m2.hleIndex(), 4);
 assert.strictEqual(m2.hleArg(0), 105);

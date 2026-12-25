@@ -1621,17 +1621,27 @@ constexpr int16_t kEvfiltVideoOut = -13;
 constexpr int16_t kEvfiltHrTimer  = -15;
 constexpr int16_t kEvfiltAmpr     = -25;
 
+// KernelEvent flags.
+constexpr uint16_t kEvAdd     = 0x01;
+constexpr uint16_t kEvOneshot = 0x10; // gone once delivered
+constexpr uint16_t kEvClear   = 0x20; // triggered until delivered; a user event without it, until deleted
+
 struct QueuedEvent {
 	uint64_t ident  = 0;
 	int16_t  filter = 0;
+	uint16_t flags  = 0;
+	uint32_t fflags = 0; // video-out and graphics events count their triggers here
 	uint64_t data   = 0;
 	uint64_t udata  = 0;
 	bool     triggered = false;
-	uint32_t fflags    = 0; // video-out events count their triggers here
 	// Timers: when it next fires, and the period (0 for a one-shot HR timer).
 	double deadline_ms = 0, interval_ms = 0;
-	// AMPR events fired again before the guest took the last one: their data, oldest first.
-	std::deque<uint64_t> pending;
+	// AMPR and graphics events fired again before the guest took the last one, oldest first.
+	struct Pending {
+		uint64_t data   = 0;
+		uint32_t fflags = 0;
+	};
+	std::deque<Pending> pending;
 };
 std::map<uint64_t, std::vector<QueuedEvent>> g_equeues; // handle -> events
 
@@ -1667,93 +1677,95 @@ void TriggerTimers() {
 }
 
 Action CreateEqueue(const uint64_t* a, uint64_t* r) { // (eq*, name)
+	if (a[0] == 0 || a[1] == 0) {
+		*r = kErrInval;
+		return Action::Return;
+	}
 	const uint64_t h = NewObject(16);
 	g_equeues[h];
 	*r = h != 0 && Write64(a[0], h) ? kOk : kErrNomem;
 	return Action::Return;
 }
 Action DeleteEqueue(const uint64_t* a, uint64_t* r) {
-	g_equeues.erase(a[0]);
-	*r = kOk;
+	*r = g_equeues.erase(a[0]) != 0 ? kOk : kErrBadf;
 	return Action::Return;
 }
-void AddEvent(uint64_t eq, int16_t filter, uint64_t ident, uint64_t udata) {
-	auto& events = g_equeues[eq];
-	for (auto& e: events) {
-		if (e.filter == filter && e.ident == ident) {
-			e.udata = udata;
-			return;
+QueuedEvent* FindEvent(uint64_t eq, int16_t filter, uint64_t ident) {
+	if (auto it = g_equeues.find(eq); it != g_equeues.end()) {
+		for (auto& e: it->second) {
+			if (e.filter == filter && e.ident == ident) {
+				return &e;
+			}
 		}
 	}
-	events.push_back({ident, filter, 0, udata, false});
+	return nullptr;
+}
+// KernelEqueuePrivate::AddEvent: adding an event again changes its user data (and a timer's time).
+uint64_t AddEvent(uint64_t eq, const QueuedEvent& event) {
+	auto it = g_equeues.find(eq);
+	if (it == g_equeues.end()) {
+		return kErrBadf;
+	}
+	if (QueuedEvent* e = FindEvent(eq, event.filter, event.ident); e != nullptr) {
+		TriggerTimers();
+		e->deadline_ms = event.deadline_ms;
+		e->interval_ms = event.interval_ms;
+		e->udata       = event.udata;
+	} else {
+		it->second.push_back(event);
+	}
+	return kOk;
+}
+uint64_t DeleteEvent(uint64_t eq, int16_t filter, uint64_t ident) {
+	auto it = g_equeues.find(eq);
+	if (it == g_equeues.end()) {
+		return kErrBadf;
+	}
+	return std::erase_if(it->second, [&](const QueuedEvent& e) { return e.filter == filter && e.ident == ident; }) != 0 ? kOk : kErrNoent;
 }
 Action AddUserEvent(const uint64_t* a, uint64_t* r) { // (eq, id)
-	AddEvent(a[0], kEvfiltUser, static_cast<uint32_t>(a[1]), 0);
-	*r = kOk;
+	*r = AddEvent(a[0], {.ident = static_cast<uint32_t>(a[1]), .filter = kEvfiltUser, .flags = kEvAdd});
+	return Action::Return;
+}
+Action AddUserEventEdge(const uint64_t* a, uint64_t* r) { // (eq, id)
+	*r = AddEvent(a[0], {.ident = static_cast<uint32_t>(a[1]), .filter = kEvfiltUser, .flags = kEvAdd | kEvClear});
 	return Action::Return;
 }
 Action TriggerUserEvent(const uint64_t* a, uint64_t* r) { // (eq, id, udata)
-	for (auto& e: g_equeues[a[0]]) {
-		if (e.filter == kEvfiltUser && e.ident == static_cast<uint32_t>(a[1])) {
-			e.triggered = true;
-			e.udata     = a[2];
-		}
+	QueuedEvent* e = FindEvent(a[0], kEvfiltUser, static_cast<uint32_t>(a[1]));
+	if (e != nullptr) {
+		e->triggered = true;
+		e->data      = a[2];
+		e->udata     = a[2];
 	}
-	*r = kOk;
+	*r = e != nullptr ? kOk : g_equeues.contains(a[0]) ? kErrNoent : kErrBadf;
 	return Action::Return;
 }
-Action DeleteUserEvent(const uint64_t* a, uint64_t* r) {
-	auto& events = g_equeues[a[0]];
-	events.erase(std::remove_if(events.begin(), events.end(),
-	                            [&](const QueuedEvent& e) {
-		                            return e.filter == kEvfiltUser && e.ident == static_cast<uint32_t>(a[1]);
-	                            }),
-	             events.end());
-	*r = kOk;
+Action DeleteUserEvent(const uint64_t* a, uint64_t* r) { // (eq, id)
+	*r = DeleteEvent(a[0], kEvfiltUser, static_cast<uint32_t>(a[1]));
 	return Action::Return;
 }
 // sceKernelAddAmprEvent(eq, id, udata) and the System variant: Ampr command buffers fire them
 // (WriteKernelEventQueue), with their data.
 Action AddAmprEvent(const uint64_t* a, uint64_t* r) {
-	if (a[0] != 0) {
-		AddEvent(a[0], kEvfiltAmpr, static_cast<uint32_t>(a[1]), a[2]);
-	}
+	AddEvent(a[0], {.ident = static_cast<uint32_t>(a[1]), .filter = kEvfiltAmpr, .flags = kEvAdd | kEvClear, .udata = a[2]});
 	*r = kOk;
 	return Action::Return;
 }
 Action DeleteAmprEvent(const uint64_t* a, uint64_t* r) { // (eq, id)
-	if (auto it = g_equeues.find(a[0]); it != g_equeues.end()) {
-		auto& events = it->second;
-		events.erase(std::remove_if(events.begin(), events.end(),
-		                            [&](const QueuedEvent& e) {
-			                            return e.filter == kEvfiltAmpr && e.ident == static_cast<uint32_t>(a[1]);
-		                            }),
-		             events.end());
-	}
+	DeleteEvent(a[0], kEvfiltAmpr, static_cast<uint32_t>(a[1]));
 	*r = kOk;
 	return Action::Return;
 }
 // sceKernelAddTimerEvent(eq, id, usec, udata): fires every `usec`.
 // sceKernelAddHRTimerEvent(eq, id, const timespec*, udata): fires once.
 Action AddTimer(uint64_t eq, uint64_t id, double ms, bool periodic, uint64_t udata, uint64_t* r) {
-	auto it = g_equeues.find(eq);
-	if (it == g_equeues.end()) {
-		*r = kErrBadf;
-		return Action::Return;
-	}
-	const int16_t filter = periodic ? kEvfiltTimer : kEvfiltHrTimer;
-	auto&         events = it->second;
-	events.erase(std::remove_if(events.begin(), events.end(),
-	                            [&](const QueuedEvent& e) { return e.filter == filter && e.ident == id; }),
-	             events.end());
-	QueuedEvent e;
-	e.ident       = id;
-	e.filter      = filter;
-	e.udata       = udata;
-	e.deadline_ms = NowMs() + ms;
-	e.interval_ms = periodic ? std::max(ms, 0.001) : 0;
-	events.push_back(e);
-	*r = kOk;
+	*r = AddEvent(eq, {.ident       = id,
+	                   .filter      = periodic ? kEvfiltTimer : kEvfiltHrTimer,
+	                   .flags       = static_cast<uint16_t>(kEvAdd | (periodic ? kEvClear : kEvOneshot)),
+	                   .udata       = udata,
+	                   .deadline_ms = NowMs() + ms,
+	                   .interval_ms = periodic ? std::max(ms, 0.001) : 0});
 	return Action::Return;
 }
 Action AddTimerEvent(const uint64_t* a, uint64_t* r) {
@@ -1773,25 +1785,13 @@ Action AddHrTimerEvent(const uint64_t* a, uint64_t* r) {
 	return AddTimer(a[0], static_cast<uint32_t>(a[1]),
 	                static_cast<double>(sec) * 1000.0 + static_cast<double>(nsec) / 1e6, false, a[3], r);
 }
-Action DeleteTimerImpl(uint64_t eq, uint64_t id, int16_t filter, uint64_t* r) {
-	auto it = g_equeues.find(eq);
-	if (it == g_equeues.end()) {
-		*r = kErrBadf;
-		return Action::Return;
-	}
-	auto&       events = it->second;
-	const auto  before = events.size();
-	events.erase(std::remove_if(events.begin(), events.end(),
-	                            [&](const QueuedEvent& e) { return e.filter == filter && e.ident == id; }),
-	             events.end());
-	*r = events.size() != before ? kOk : kErrNoent;
+Action DeleteTimerEvent(const uint64_t* a, uint64_t* r) {
+	*r = DeleteEvent(a[0], kEvfiltTimer, static_cast<uint32_t>(a[1]));
 	return Action::Return;
 }
-Action DeleteTimerEvent(const uint64_t* a, uint64_t* r) {
-	return DeleteTimerImpl(a[0], static_cast<uint32_t>(a[1]), kEvfiltTimer, r);
-}
 Action DeleteHrTimerEvent(const uint64_t* a, uint64_t* r) {
-	return DeleteTimerImpl(a[0], static_cast<uint32_t>(a[1]), kEvfiltHrTimer, r);
+	*r = DeleteEvent(a[0], kEvfiltHrTimer, static_cast<uint32_t>(a[1]));
+	return Action::Return;
 }
 // KernelEvent: ident at 0, filter (i16) at 8, flags (u16) at 10, fflags (u32) at 12, data at 16.
 Action GetEventFflags(const uint64_t* a, uint64_t* r) {
@@ -1807,54 +1807,47 @@ Action GetEventError(const uint64_t* a, uint64_t* r) { // data, if EV_ERROR is s
 Action WaitEqueue(const uint64_t* a, uint64_t* r) {
 	VideoOutTick();
 	TriggerTimers();
-	auto it = g_equeues.find(a[0]);
-	if (it == g_equeues.end()) {
-		*r = kErrBadf;
+	const auto num = static_cast<int32_t>(a[2]);
+	auto       it  = g_equeues.find(a[0]);
+	if (it == g_equeues.end() || a[1] == 0 || num < 1) {
+		WaitDone();
+		*r = it == g_equeues.end() ? kErrBadf : a[1] == 0 ? kErrFault : kErrInval;
 		return Action::Return;
 	}
-	uint32_t n = 0;
-	for (auto& e: it->second) {
-		if (!e.triggered || n >= static_cast<uint32_t>(a[2])) {
-			continue;
+	auto&   events = it->second;
+	int32_t n      = 0;
+	// GetTriggeredEvents: an event that fired more than once is there more than once; a user event
+	// added without the edge flag stays triggered, for the next wait to deliver again.
+	for (size_t i = 0; i < events.size() && n < num; ++i) {
+		QueuedEvent& e = events[i];
+		while (e.triggered && n < num) {
+			uint8_t ev[32] = {};
+			std::memcpy(ev, &e.ident, 8);
+			std::memcpy(ev + 8, &e.filter, 2);
+			std::memcpy(ev + 10, &e.flags, 2);
+			std::memcpy(ev + 12, &e.fflags, 4);
+			std::memcpy(ev + 16, &e.data, 8);
+			std::memcpy(ev + 24, &e.udata, 8);
+			kyty_cpu_write(a[1] + 32ull * static_cast<uint32_t>(n++), ev, sizeof(ev));
+			if ((e.flags & kEvOneshot) != 0) {
+				events.erase(events.begin() + static_cast<ptrdiff_t>(i--));
+				break;
+			}
+			if ((e.flags & kEvClear) == 0 && e.filter == kEvfiltUser) {
+				break;
+			}
+			e.triggered = !e.pending.empty();
+			e.fflags    = e.triggered ? e.pending.front().fflags : 0;
+			e.data      = e.triggered ? e.pending.front().data : 0;
+			if (e.triggered) {
+				e.pending.pop_front();
+			}
 		}
-		uint8_t ev[32] = {};
-		std::memcpy(ev, &e.ident, 8);
-		std::memcpy(ev + 8, &e.filter, 2);
-		std::memcpy(ev + 12, &e.fflags, 4);
-		std::memcpy(ev + 16, &e.data, 8);
-		std::memcpy(ev + 24, &e.udata, 8);
-		kyty_cpu_write(a[1] + 32ull * n, ev, sizeof(ev));
-		e.triggered = false; // all events here are edge/clear events
-		if (e.filter == kEvfiltTimer) {
-			e.data = 0; // EV_CLEAR: counts start again
-		}
-		if (e.filter == kEvfiltVideoOut) { // ResetVideoOutEvent
-			e.fflags = 0;
-			e.data   = 0;
-		}
-		if (!e.pending.empty()) { // the next AMPR event waits for the next call
-			e.data = e.pending.front();
-			e.pending.pop_front();
-			e.triggered = true;
-		}
-		n++;
 	}
-	// One-shot HR timers go away once delivered.
-	it->second.erase(std::remove_if(it->second.begin(), it->second.end(),
-	                                [](const QueuedEvent& e) {
-		                                return e.filter == kEvfiltHrTimer && e.deadline_ms == 0 && !e.triggered;
-	                                }),
-	                 it->second.end());
-	if (n != 0 || (a[4] != 0 && Read32(a[4]) == 0)) {
+	if (n != 0 || WaitTimedOut(a[0] ^ 0x5157, a[4])) {
 		WaitDone();
-		Write32(a[3], n);
-		*r = kOk;
-		return Action::Return;
-	}
-	if (WaitTimedOut(a[0] ^ 0x5157, a[4])) {
-		WaitDone();
-		Write32(a[3], 0);
-		*r = kErrTimedout;
+		Write32(a[3], static_cast<uint32_t>(n));
+		*r = n != 0 ? kOk : kErrTimedout;
 		return Action::Return;
 	}
 	return Action::Block;
@@ -2128,10 +2121,9 @@ Action AudioOutGetSystemState(const uint64_t* a, uint64_t* r) { // (SceAudioOutS
 
 // --- GPU command processor front end (src/libs/agc.cpp submits, pm4Handlers.cpp) ---
 //
-// Command buffers the program submits are walked packet by packet, as CommandProcessor does. The
-// packets that touch memory the CPU can see are carried out here: WRITE_DATA, DMA_DATA copies and
-// fills, and RELEASE_MEM / EVENT_WRITE_EOP labels and interrupts, so programs waiting on GPU fences
-// carry on. Draws and dispatches are only counted: rendering them needs the WebGPU renderer.
+// Command buffers the program submits are walked packet by packet, as CommandProcessor does.
+// Draws and dispatches are recorded for the page's WebGPU renderer (TakeDraws); what the other
+// packets do to memory is carried out here.
 
 constexpr int16_t kEvfiltGraphics = -14;
 
@@ -2140,72 +2132,230 @@ uint64_t g_gpu_labels = 0, g_gpu_unknown = 0;
 
 std::map<uint64_t, GpuWrite> g_gpu_writes; // by start
 
-void GpuReleaseMemNow(uint32_t data_sel, uint32_t int_sel, uint64_t addr, uint64_t data) {
-	g_gpu_labels++;
-	if (addr != 0 && int_sel != 4) {
-		if (data_sel >= 1 && data_sel <= 3) NoteGpuWrite(addr, data_sel == 1 ? 4 : 8, "fences");
-		switch (data_sel) {
-			case 1: Write32(addr, static_cast<uint32_t>(data)); break;
-			case 3: data = NowNs() / 10; [[fallthrough]]; // 100 MHz reference clock
-			case 2: Write64(addr, data); break;
-			default: break;
-		}
-	}
-	if (int_sel != 0 && int_sel != 3) {
-		for (auto& [h, events]: g_equeues) {
-			for (auto& e: events) {
-				if (e.filter == kEvfiltGraphics) {
-					e.triggered = true;
-				}
-			}
-		}
-	}
+// --- What the GPU does to memory, in its order ---
+//
+// Command buffers are walked well before the browser GPU has made the draws in them. With one
+// (SetGpuFenceDeferral), what else they do waits here for the draws before it:
+//   - fences (RELEASE_MEM, EVENT_WRITE_EOP), occlusion query results and flips, until the page
+//     reports the batch with those draws finished, with the shaders' results in guest memory
+//     (CompleteDrawBatch);
+//   - WRITE_DATA, DMA_DATA and COPY_DATA, until the page gets to them: they stand among the draws
+//     as DrawRecords of kind 2, so that the draws on either side find the memory they should
+//     (RunGpuMemoryOp).
+// With nothing before it, everything happens at once.
+
+// A WRITE_DATA, DMA_DATA or COPY_DATA into memory.
+struct GpuMemoryOp {
+	uint64_t             dst = 0, src = 0; // src: the memory to copy, if it isn't 0
+	uint32_t             size = 0;
+	std::vector<uint8_t> data;             // else what to write, over and over up to size
+	bool                 clock = false;    // or the reference clock when it happens
+	const char*          by    = "";       // for NoteGpuWrite
+};
+
+struct GpuEvent {
+	enum Kind : uint8_t { kFence, kOcclusion, kFlip, kMemory };
+	Kind     kind  = kFence;
+	uint32_t batch = 0; // the batch of draws it waits for; 0: draws not taken yet
+	// kFence: the label's address, value and kind (RELEASE_MEM's DATA_SEL, 0 for none), and the
+	// interrupt. kOcclusion: address and value. kFlip: the port's generation and the argument.
+	uint64_t addr = 0, data = 0;
+	uint32_t data_sel   = 0;
+	bool     interrupt  = false;
+	uint32_t event_id   = 0, context_id = 0;
+	int      port = 0, index = 0;
+	bool     from_gpu = false;
+	GpuMemoryOp memory;
+};
+
+std::vector<DrawRecord> g_draws;
+bool                    g_defer_fences = false;
+std::deque<GpuEvent>    g_gpu_events;             // oldest first
+uint32_t                g_gpu_events_gone = 0;    // the number of the first one
+uint32_t                g_draw_batch = 0, g_draw_batch_done = 0; // last batch taken, last finished
+// The memory that operations changed for the draws after them (HoldGpuMemoryOp), as it was.
+std::vector<std::pair<uint64_t, std::vector<uint8_t>>> g_held_memory;
+
+constexpr uint32_t kOcclusionCounters = 16; // one per DB, 16 bytes apart (begin and end pairs)
+uint64_t           g_occlusion_counter = 0; // what the next occlusion query report says
+
+uint64_t ReferenceClock() { return NowNs() / 10; } // 100 MHz
+
+uint32_t LabelSize(const GpuEvent& e) { return e.data_sel == 1 ? 4 : e.data_sel == 2 || e.data_sel == 3 ? 8 : 0; }
+
+// Whether something before what comes now is still to happen.
+bool GpuBehind() { return g_defer_fences && (!g_draws.empty() || !g_gpu_events.empty() || g_draw_batch_done != g_draw_batch); }
+
+void QueueGpuEvent(GpuEvent e) {
+	e.batch = g_draws.empty() ? g_draw_batch : 0;
+	g_gpu_events.push_back(std::move(e));
 }
 
-// Fences that wait for the browser GPU (SetGpuFenceDeferral): a RELEASE_MEM / EVENT_WRITE_EOP
-// behind recorded draws is held until the page reports that batch finished, write-backs included.
-struct DeferredRelease {
-	uint32_t data_sel, int_sel;
-	uint64_t addr, data;
-	uint32_t batch;    // 0 while its draws are still waiting to be taken
-	bool     flip = false; // a flip the command buffer carries: buffer index in data_sel, arg in data
-};
-std::vector<DrawRecord>      g_draws;
-bool                         g_defer_fences = false;
-std::vector<DeferredRelease> g_deferred;
-uint32_t                     g_draw_batch = 0;
-
-void GpuReleaseMem(uint32_t data_sel, uint32_t int_sel, uint64_t addr, uint64_t data) {
-	if (g_defer_fences && (!g_draws.empty() || !g_deferred.empty())) {
-		g_deferred.push_back({data_sel, int_sel, addr, data, 0});
+// The bytes [offset, offset + size) of what a memory operation that copies nothing writes.
+void GpuMemoryOpBytes(const GpuMemoryOp& op, uint64_t offset, uint8_t* out, uint32_t size) {
+	if (op.clock) {
+		const uint64_t now = ReferenceClock();
+		std::memcpy(out, reinterpret_cast<const uint8_t*>(&now) + offset, size);
 		return;
 	}
-	GpuReleaseMemNow(data_sel, int_sel, addr, data);
+	if (offset + size <= op.data.size()) {
+		std::memcpy(out, op.data.data() + offset, size);
+		return;
+	}
+	for (uint32_t i = 0; i < size; ++i) out[i] = op.data[(offset + i) % op.data.size()];
 }
 
-void GpuDmaData(const uint32_t* b) {
-	const uint32_t control = b[0], control2 = b[5];
-	const uint64_t src = b[1] | (static_cast<uint64_t>(b[2]) << 32u);
-	const uint64_t dst = b[3] | (static_cast<uint64_t>(b[4]) << 32u);
-	const uint32_t n   = control2 & 0x03ffffffu;
-	const uint32_t dst_sel = ((control >> 20u) & 0x3u) | ((control2 >> 25u) & 0x4u) | ((control2 >> 26u) & 0x8u);
-	const uint32_t src_sel = ((control >> 29u) & 0x3u) | ((control2 >> 24u) & 0x4u) | ((control2 >> 25u) & 0x8u);
-	if (dst_sel != 0 || n == 0 || n > (64u << 20u)) {
-		return; // only memory destinations
-	}
-	std::vector<uint8_t> buf(n);
-	if (src_sel == 0) {
-		kyty_cpu_read(src, buf.data(), n);
-	} else if (src_sel == 2) { // fill with the 32-bit value in the source address field
-		const uint32_t v = b[1];
-		for (uint32_t i = 0; i + 4 <= n; i += 4) {
-			std::memcpy(buf.data() + i, &v, 4);
+// Guest memory as the command processor finds it: with what the events before it (or the first
+// `events` of them) are still to write. False when it isn't mapped.
+bool GpuPeek(uint64_t addr, void* out, uint32_t size, size_t events = SIZE_MAX) {
+	auto* bytes = static_cast<uint8_t*>(out);
+	if (kyty_cpu_read(addr, bytes, size) != 0) return false;
+	events = std::min(events, g_gpu_events.size());
+	for (size_t i = 0; i < events; ++i) {
+		const GpuEvent& e = g_gpu_events[i];
+		const uint64_t  start = e.kind == GpuEvent::kMemory ? e.memory.dst : e.addr;
+		const uint64_t  bytes_written = e.kind == GpuEvent::kFence ? LabelSize(e)
+		                                : e.kind == GpuEvent::kOcclusion ? kOcclusionCounters * 16u
+		                                : e.kind == GpuEvent::kMemory ? e.memory.size : 0;
+		const uint64_t from = std::max(addr, start), to = std::min(addr + size, start + bytes_written);
+		if (from >= to) continue;
+		uint8_t* at = bytes + (from - addr);
+		if (e.kind == GpuEvent::kMemory) {
+			const auto n = static_cast<uint32_t>(to - from);
+			if (e.memory.src != 0) GpuPeek(e.memory.src + (from - start), at, n, i);
+			else GpuMemoryOpBytes(e.memory, from - start, at, n);
+			continue;
 		}
+		const uint64_t value = e.kind == GpuEvent::kFence && e.data_sel == 3 ? ReferenceClock() : e.data;
+		for (uint64_t a = from; a < to; ++a) {
+			const uint64_t offset = (a - start) % 16u; // the end counters aren't written
+			if (offset < 8) bytes[a - addr] = static_cast<uint8_t>(value >> (8u * offset));
+		}
+	}
+	return true;
+}
+
+void WriteMemoryOp(const GpuMemoryOp& op) {
+	constexpr uint32_t   kChunk = 1u << 20u;
+	std::vector<uint8_t> bytes(op.src != 0 ? op.size : std::min(op.size, kChunk));
+	if (op.src != 0) {
+		if (kyty_cpu_read(op.src, bytes.data(), op.size) == 0) kyty_cpu_write(op.dst, bytes.data(), op.size);
+		return;
+	}
+	for (uint32_t at = 0; at < op.size; at += kChunk) {
+		const uint32_t n = std::min(kChunk, op.size - at);
+		GpuMemoryOpBytes(op, at, bytes.data(), n);
+		kyty_cpu_write(op.dst + at, bytes.data(), n);
+	}
+}
+
+void RunMemoryOp(const GpuMemoryOp& op) {
+	WriteMemoryOp(op);
+	NoteGpuWrite(op.dst, op.size, op.by);
+}
+
+void GpuMemory(GpuMemoryOp op) {
+	if (op.dst == 0 || op.size == 0) return;
+	if (!GpuBehind()) {
+		RunMemoryOp(op);
+		return;
+	}
+	DrawRecord d;
+	d.kind      = 2;
+	d.memory_op = g_gpu_events_gone + static_cast<uint32_t>(g_gpu_events.size());
+	d.memory_dst  = op.dst;
+	d.memory_src  = op.src;
+	d.memory_size = op.size;
+	d.memory_zero = op.src == 0 && !op.clock && std::all_of(op.data.begin(), op.data.end(), [](uint8_t b) { return b == 0; });
+	g_draws.push_back(d);
+	QueueGpuEvent({.kind = GpuEvent::kMemory, .memory = std::move(op)});
+}
+
+// RenderContext::TriggerInterrupt: event `event_id` of every event queue that has it. Interrupts
+// the program hasn't taken yet add up while their data is the same (InterruptEventTriggerFunc).
+void TriggerGraphicsEvent(uint32_t event_id, uint32_t context_id) {
+	const uint64_t data = (static_cast<uint64_t>(context_id) << 16u) | event_id;
+	for (auto& [handle, events]: g_equeues) {
+		QueuedEvent* e = FindEvent(handle, kEvfiltGraphics, event_id);
+		if (e == nullptr) continue;
+		if (!e->triggered) {
+			e->triggered = true;
+			e->fflags++;
+			e->data = data;
+		} else if (e->pending.empty() ? e->data == data : e->pending.back().data == data) {
+			(e->pending.empty() ? e->fflags : e->pending.back().fflags)++;
+		} else {
+			e->pending.push_back({data, e->fflags + 1});
+		}
+	}
+}
+
+// Carries out an event whose turn has come.
+void RunGpuEvent(const GpuEvent& e) {
+	switch (e.kind) {
+		case GpuEvent::kFence:
+			g_gpu_labels++;
+			if (const uint32_t size = LabelSize(e); size != 0) {
+				const uint64_t value = e.data_sel == 3 ? ReferenceClock() : e.data;
+				kyty_cpu_write(e.addr, &value, size);
+				NoteGpuWrite(e.addr, size, "fences");
+			}
+			if (e.interrupt) TriggerGraphicsEvent(e.event_id, e.context_id);
+			break;
+		case GpuEvent::kOcclusion:
+			for (uint32_t i = 0; i < kOcclusionCounters; ++i) Write64(e.addr + 16ull * i, e.data);
+			NoteGpuWrite(e.addr, kOcclusionCounters * 16u, "occlusion queries");
+			break;
+		case GpuEvent::kFlip: VideoOutShowFlip(e.port, e.index, static_cast<int64_t>(e.data), e.addr, e.from_gpu); break;
+		case GpuEvent::kMemory: RunMemoryOp(e.memory); break;
+	}
+}
+
+// Carries out the oldest event.
+void RunNextGpuEvent() {
+	const GpuEvent e = std::move(g_gpu_events.front());
+	g_gpu_events.pop_front();
+	g_gpu_events_gone++;
+	RunGpuEvent(e);
+}
+
+// Now, or once what comes before it has happened.
+void GpuDo(GpuEvent e) {
+	if (GpuBehind()) {
+		QueueGpuEvent(std::move(e));
+	} else {
+		RunGpuEvent(e);
+	}
+}
+
+// CommandProcessor::ReleaseMem. int_sel is QueuedInterrupt (kNone, kOnly, kAfterWriteConfirm,
+// kDataAfterWriteConfirm, kSendIntCtx): the last has no label, and kOnly writes none on the
+// graphics queue.
+void GpuReleaseMem(uint32_t queue, uint32_t data_sel, uint32_t int_sel, uint64_t addr, uint64_t data, uint32_t context_id) {
+	GpuEvent e {.kind = GpuEvent::kFence, .addr = addr, .data = data, .data_sel = data_sel};
+	if (addr == 0 || int_sel == 4 || (int_sel == 1 && queue == 0)) e.data_sel = 0;
+	e.interrupt  = int_sel != 0 && int_sel != 3;
+	e.event_id   = queue == 0 ? 0 : 0x20 + queue - 1; // ComputeQueueBase
+	e.context_id = context_id;
+	GpuDo(std::move(e));
+}
+
+// CommandProcessor::DmaData. The selectors: an address, plain (0) or through the GPU's L2 cache (3),
+// GDS (1), nowhere (2, for a prefetch), and for a source the packet's own 32-bit value (2).
+void GpuDmaData(uint32_t dst_sel, uint64_t dst, uint32_t src_sel, uint64_t src, uint32_t size) {
+	if (dst_sel != 0 && dst_sel != 3) return;
+	GpuMemoryOp op {.dst = dst, .size = size};
+	if (src_sel == 2) {
+		op.data.resize(4);
+		std::memcpy(op.data.data(), &src, op.data.size());
+		op.by = "DMA_DATA fills";
+	} else if (src != 0 && (src_sel == 0 || src_sel == 3)) {
+		op.src = src;
+		op.by  = "DMA_DATA copies";
 	} else {
 		return;
 	}
-	kyty_cpu_write(dst, buf.data(), n);
-	NoteGpuWrite(dst, n, src_sel == 2 ? "DMA_DATA fills" : "DMA_DATA copies");
+	GpuMemory(std::move(op));
 }
 
 // Register state for draws (pm4Handlers.cpp CpOpSetShaderReg / CpOpSetContextReg and friends).
@@ -2222,6 +2372,7 @@ struct GpuRegisters {
 	// After an indirect draw, NUM_INSTANCES is the last record's instance count, read when the
 	// next draw needs it (CommandProcessor::NumInstances).
 	uint64_t instances_addr = 0;
+	bool     predicate_skip = false; // SET_PREDICATION: packets with the predicate bit are skipped
 };
 // One register file per queue, as KytyPS5 has a CommandProcessor per queue (GetProcessor).
 std::map<uint32_t, GpuRegisters> g_queue_regs;
@@ -2309,7 +2460,7 @@ std::array<int32_t, 4> GpuFinalScissor() {
 uint32_t GpuNumInstances() {
 	if (g_regs->instances_addr != 0) {
 		uint32_t n = 1;
-		if (kyty_cpu_read(g_regs->instances_addr, &n, 4) == 0) g_regs->instances = n;
+		if (GpuPeek(g_regs->instances_addr, &n, 4)) g_regs->instances = n;
 		g_regs->instances_addr = 0;
 	}
 	return std::max<uint32_t>(g_regs->instances, 1);
@@ -2424,7 +2575,7 @@ void GpuRecordIndirectDraw(uint32_t data_offset, uint32_t count, uint64_t count_
 	uint32_t n = count;
 	if (count_addr != 0) {
 		uint32_t value = 0;
-		if (kyty_cpu_read(count_addr, &value, 4) == 0) n = std::min(n, value);
+		if (GpuPeek(count_addr, &value, 4)) n = std::min(n, value);
 	}
 	if (n != 0) g_regs->instances_addr = args + static_cast<uint64_t>(n - 1) * stride + 4;
 }
@@ -2450,15 +2601,9 @@ void GpuRecordDispatch(const uint32_t* b, uint64_t indirect_args = 0) {
 }  // namespace
 
 // A flip VideoOut reserved (sceVideoOutSubmitFlip, or a command buffer's sceAgcDcbSetFlip): shown
-// once the draws before it are drawn. A held flip keeps its port in int_sel (bit 31: from the
-// GPU), its buffer index in data_sel, its argument in data and the port's generation in addr.
+// once the draws before it are drawn.
 void QueueFlip(int handle, int index, int64_t arg, uint64_t generation, bool gpu) {
-	if (g_defer_fences && (!g_draws.empty() || !g_deferred.empty())) {
-		g_deferred.push_back({static_cast<uint32_t>(index), static_cast<uint32_t>(handle) | (gpu ? 0x80000000u : 0u), generation,
-		                      static_cast<uint64_t>(arg), 0, true});
-		return;
-	}
-	VideoOutShowFlip(handle, index, arg, generation, gpu);
+	GpuDo({.kind = GpuEvent::kFlip, .addr = generation, .data = static_cast<uint64_t>(arg), .port = handle, .index = index, .from_gpu = gpu});
 }
 
 namespace {
@@ -2547,10 +2692,10 @@ bool GpuCompare(uint64_t value, uint64_t ref, uint64_t mask, uint32_t func) {
 // MEM_SEMAPHORE wait, a REWIND not yet valid) suspends its submission at that packet, as
 // CommandProcessor::SuspendPm4 does, and the queue's later submissions wait behind it. PumpGpu
 // runs it again once the condition holds: it is checked whenever the guest calls a system
-// function and when the page finishes a batch of GPU work. A label that a fence still held for
-// the browser GPU will write counts as written, since WebGPU runs the batches in order. A wait
-// that nothing satisfies for kGpuWaitTimeoutMs is let through and reported, so that a label this
-// build never writes doesn't stop the GPU for good.
+// function and when the page finishes a batch of GPU work. Labels that fences and memory
+// operations still waiting for the browser GPU will write count as written (GpuPeek), since
+// WebGPU runs the batches in order. A wait that nothing satisfies for kGpuWaitTimeoutMs is let
+// through and reported, so that a label this build never writes doesn't stop the GPU for good.
 
 struct GpuCursor {
 	uint64_t              addr   = 0;
@@ -2561,6 +2706,7 @@ struct GpuCursor {
 struct GpuExecution {
 	std::vector<GpuCursor> stack; // indirect buffers called, innermost last
 	uint32_t               queue   = 0;
+	bool                   suspend_point = false; // sceAgcSuspendPoint: no commands
 	bool                   blocked = false;
 	bool                   force   = false; // the wait timed out: let it pass once
 	GpuWait                wait;
@@ -2570,32 +2716,20 @@ size_t                                       g_gpu_queued = 0; // submissions no
 uint64_t g_gpu_waits = 0, g_gpu_waits_timed_out = 0, g_gpu_steps = 0;
 constexpr double kGpuWaitTimeoutMs = 5000;
 
-// The value a fence held for the browser GPU will write at addr (DeferredRelease), if any.
-bool GpuPendingLabel(uint64_t addr, uint64_t* value) {
-	bool found = false;
-	for (const auto& r: g_deferred) {
-		if (r.flip || r.addr != addr || r.int_sel == 4) continue;
-		if (r.data_sel == 1) *value = static_cast<uint32_t>(r.data), found = true;
-		else if (r.data_sel == 2) *value = r.data, found = true;
-		else if (r.data_sel == 3) *value = NowNs() / 10, found = true;
-	}
-	return found;
-}
-
 bool GpuWaitPasses(const GpuWait& w) {
 	switch (w.kind) {
 		case GpuWait::kRegMem32:
 		case GpuWait::kRegMem64: {
-			uint64_t       value = 0;
-			const uint32_t bytes = w.kind == GpuWait::kRegMem64 ? 8 : 4;
-			if (kyty_cpu_read(w.addr, &value, bytes) != 0) return true; // unmapped: nothing will come
-			if (GpuCompare(value, w.ref, w.mask, w.func)) return true;
-			uint64_t pending = 0;
-			if (!GpuPendingLabel(w.addr, &pending)) return false;
-			if (bytes == 4) pending &= 0xffffffffu;
-			return GpuCompare(pending, w.ref, w.mask, w.func);
+			uint64_t value = 0;
+			if (!GpuPeek(w.addr, &value, w.kind == GpuWait::kRegMem64 ? 8 : 4)) return true; // unmapped: nothing will come
+			return GpuCompare(value, w.ref, w.mask, w.func);
 		}
 		case GpuWait::kSemaphore: return Read64(w.addr) != 0;
+		case GpuWait::kOcclusion: {
+			uint64_t counters[kOcclusionCounters * 2] {};
+			if (!GpuPeek(w.addr, counters, sizeof(counters))) return true;
+			return std::all_of(std::begin(counters), std::end(counters), [](uint64_t c) { return (c >> 63u) != 0; });
+		}
 		case GpuWait::kRewind: return (Read32(w.addr) & 0x80000000u) != 0;
 		default: return true;
 	}
@@ -2604,6 +2738,12 @@ bool GpuWaitPasses(const GpuWait& w) {
 // Runs a submission until it ends (true) or has to wait (false).
 bool GpuExecute(GpuExecution& ex) {
 	g_regs             = &g_queue_regs[ex.queue];
+	if (ex.suspend_point) { // CommandProcessor::Reset
+		*g_regs = {};
+		g_saved_cx.reset();
+		g_gpu_steps++;
+		return true;
+	}
 	const bool compute = ex.queue != 0;
 	while (!ex.stack.empty()) {
 		GpuCursor& cur = ex.stack.back();
@@ -2649,21 +2789,24 @@ bool GpuExecute(GpuExecution& ex) {
 			const uint32_t* b  = cur.data.data() + dw + 1;
 			const uint32_t avail = num_dw - dw - 1;
 			g_gpu_packets++;
+			if ((header & 1u) != 0 && g_regs->predicate_skip) { // a predicated packet
+				cur.offset = dw + std::max<uint32_t>(size, 1);
+				continue;
+			}
 			switch (op) {
 				case 0x37: // WRITE_DATA: control, addr lo, addr hi, data... (CommandProcessor::WriteData)
 					if (avail >= 3 && size >= 4) {
 						const uint32_t sel = ((b[0] >> 30u) & 1u) | ((b[0] >> 7u) & 0x1eu);
-						const uint64_t dst = b[1] | (static_cast<uint64_t>(b[2]) << 32u);
 						const uint32_t n   = std::min(size - 4, avail - 3);
-						if (sel == 6 || n == 0) {
-							// A GDS destination: there is no GDS here.
-						} else if ((b[0] & 0x10000u) != 0) {
-							kyty_cpu_write(dst, b + 3 + n - 1, 4); // all to one address: the last stays
-							NoteGpuWrite(dst, 4, "WRITE_DATA");
-						} else {
-							kyty_cpu_write(dst, b + 3, n * 4ull);
-							NoteGpuWrite(dst, n * 4ull, "WRITE_DATA");
-						}
+						if (sel == 6 || n == 0) break; // a GDS destination: there is no GDS here
+						GpuMemoryOp op;
+						op.dst = b[1] | (static_cast<uint64_t>(b[2]) << 32u);
+						// Bit 16: every value goes to the one address, where the last one stays.
+						const auto* values = reinterpret_cast<const uint8_t*>(b + 3);
+						op.data.assign((b[0] & 0x10000u) != 0 ? values + (n - 1) * 4ull : values, values + n * 4ull);
+						op.size = static_cast<uint32_t>(op.data.size());
+						op.by   = "WRITE_DATA";
+						GpuMemory(std::move(op));
 					}
 					break;
 				case 0x40: // COPY_DATA: control, src lo, src hi, dst lo, dst hi (CpOpCopyData)
@@ -2674,28 +2817,95 @@ bool GpuExecute(GpuExecution& ex) {
 						const uint64_t src     = b[1] | (static_cast<uint64_t>(b[2]) << 32u);
 						const uint64_t dst     = b[3] | (static_cast<uint64_t>(b[4]) << 32u);
 						if (dst_sel != 2 && dst_sel != 4) break; // to memory only: no GDS or registers
-						uint64_t value = 0;
-						if (src_sel == 9 || src_sel == 18) value = NowNs() / 10; // GPU and reference clocks
-						else if (src_sel == 2 || src_sel == 4 || src_sel == 5) kyty_cpu_read(src, &value, bytes);
-						else if (src_sel == 10 || src_sel == 11) value = b[1]; // immediate
-						else break;
-						kyty_cpu_write(dst, &value, bytes);
-						NoteGpuWrite(dst, bytes, "COPY_DATA");
+						GpuMemoryOp op {.dst = dst, .size = bytes, .by = "COPY_DATA"};
+						if (src_sel == 9 || src_sel == 18) { // the GPU and reference clocks
+							op.clock = true;
+						} else if (src != 0 && (src_sel == 2 || src_sel == 4 || src_sel == 5)) { // memory
+							op.src = src;
+						} else if (src_sel == 10 || src_sel == 11) { // the packet's own value
+							op.data.resize(bytes);
+							std::memcpy(op.data.data(), &src, bytes);
+						} else {
+							break;
+						}
+						GpuMemory(std::move(op));
 					}
 					break;
-				case 0x50: if (avail >= 6) GpuDmaData(b); break;
+				case 0x50: // DMA_DATA: control, src lo, src hi, dst lo, dst hi, size and more selector bits
+					if (avail >= 6) {
+						GpuDmaData(((b[0] >> 20u) & 3u) | ((b[5] >> 25u) & 4u) | ((b[5] >> 26u) & 8u), b[3] | (static_cast<uint64_t>(b[4]) << 32u),
+						           ((b[0] >> 29u) & 3u) | ((b[5] >> 24u) & 4u) | ((b[5] >> 25u) & 8u), b[1] | (static_cast<uint64_t>(b[2]) << 32u),
+						           b[5] & 0x03ffffffu);
+					}
+					break;
 				case 0x49: // RELEASE_MEM
 					if (avail >= 6) {
-						GpuReleaseMem((b[1] >> 29u) & 7u, (b[1] >> 24u) & 7u,
+						GpuReleaseMem(ex.queue, (b[1] >> 29u) & 7u, (b[1] >> 24u) & 7u,
 						              (b[2] & ~3u) | (static_cast<uint64_t>(b[3]) << 32u),
-						              b[4] | (static_cast<uint64_t>(b[5]) << 32u));
+						              b[4] | (static_cast<uint64_t>(b[5]) << 32u), avail >= 7 && size >= 8 ? b[6] & 0x07ffffffu : 0);
 					}
 					break;
 				case 0x47: // EVENT_WRITE_EOP: event, addr lo, addr hi | sel, data lo, data hi
 					if (avail >= 5) {
-						GpuReleaseMem((b[2] >> 29u) & 7u, (b[2] >> 24u) & 3u,
+						GpuReleaseMem(ex.queue, (b[2] >> 29u) & 7u, (b[2] >> 24u) & 3u,
 						              (b[1] & ~3u) | (static_cast<uint64_t>(b[2] & 0xffffu) << 32u),
-						              b[3] | (static_cast<uint64_t>(b[4]) << 32u));
+						              b[3] | (static_cast<uint64_t>(b[4]) << 32u), 0);
+					}
+					break;
+				case 0x46: // EVENT_WRITE: event, and for ZPASS_DONE the address of the query's counters
+					// Every draw counts as visible, as in KytyPS5 without --occlusion-queries: the counters
+					// go up by one at each report, and bit 63 says that they are ready.
+					if (avail >= 3 && size == 4 && (b[0] & 0x3fu) == 0x39u && (b[1] | b[2]) != 0) {
+						GpuDo({.kind = GpuEvent::kOcclusion, .addr = b[1] | (static_cast<uint64_t>(b[2]) << 32u), .data = (1ull << 63u) | g_occlusion_counter++});
+					}
+					break;
+				case 0x20: // SET_PREDICATION: control, addr lo, addr hi; or addr lo, addr hi | control
+					if (avail >= 2 && size >= 3) {
+						const bool     wide    = size >= 4 && avail >= 3 && (b[0] & ~0x00071100u) == 0 && b[2] <= 0xffffu;
+						const uint32_t control = wide ? b[0] : b[1];
+						const uint64_t addr    = wide ? (static_cast<uint64_t>(b[2]) << 32u) | (b[1] & ~0xfu)
+						                              : (static_cast<uint64_t>(b[1] & 0xffu) << 32u) | (b[0] & ~0xfu);
+						const uint32_t kind    = (control >> 16u) & 7u;
+						uint64_t       value   = 0;
+						g_regs->predicate_skip = false;
+						if (addr == 0) break;
+						if (kind == 1) { // an occlusion query: begin and end counters, with bit 63 once they are ready
+							const GpuWait w {.addr = addr, .kind = GpuWait::kOcclusion};
+							if (!GpuWaitPasses(w)) {
+								if ((control & 0x1000u) == 0 && must_wait(w)) return false;
+								break; // draws that don't wait for the result are made
+							}
+							uint64_t counters[kOcclusionCounters * 2] {};
+							GpuPeek(addr, counters, sizeof(counters));
+							for (uint32_t i = 0; i < kOcclusionCounters; ++i) value += counters[i * 2 + 1] - counters[i * 2];
+						} else if (kind == 3) { // a value in memory
+							GpuPeek(addr, &value, 8);
+						} else {
+							break;
+						}
+						g_regs->predicate_skip = (control & 0x100u) != 0 ? value == 0 : value != 0;
+					}
+					break;
+				case 0x8E: // GET_LOD_STATS: size, addr lo, addr hi, reset (CpOpGetLodStats)
+					// No mip statistics: every slot reports its id and mip 15, no samples, and the first
+					// word that the report is complete.
+					if (avail >= 4) {
+						const uint64_t dst   = (b[1] & 0xffffffc0u) | (static_cast<uint64_t>(b[2]) << 32u);
+						const uint32_t slots = b[0] >= 64 ? std::min((b[0] - 64) / 8, 256u) : 0;
+						if (dst == 0 || b[0] < 64) break;
+						GpuMemoryOp op;
+						op.dst  = dst + 64;
+						op.size = slots * 8;
+						op.by   = "GET_LOD_STATS";
+						std::vector<uint32_t> words(slots * 2ull);
+						for (uint32_t i = 0; i < slots; ++i) {
+							words[i * 2ull]      = i << 24u;
+							words[i * 2ull + 1u] = 15u << 24u;
+						}
+						op.data.resize(op.size);
+						std::memcpy(op.data.data(), words.data(), op.size);
+						GpuMemory(std::move(op));
+						GpuMemory({.dst = dst, .size = 4, .data = {1, 0, 0, 0}, .by = "GET_LOD_STATS"});
 					}
 					break;
 				case 0x3C: // WAIT_REG_MEM: control, addr lo, addr hi, reference, mask, interval
@@ -2744,7 +2954,7 @@ bool GpuExecute(GpuExecution& ex) {
 						// sceAgcCbBranch: a compare picks the "then" or (mode 2) the "else" buffer, chained.
 						const uint64_t compare = (b[1] & 0xfffffff8u) | (static_cast<uint64_t>(b[2]) << 32u);
 						uint64_t       value   = 0;
-						if (compare != 0 && kyty_cpu_read(compare, &value, 8) == 0) {
+						if (compare != 0 && GpuPeek(compare, &value, 8)) {
 							const uint64_t mask = b[3] | (static_cast<uint64_t>(b[4]) << 32u);
 							const uint64_t ref  = b[5] | (static_cast<uint64_t>(b[6]) << 32u);
 							if (GpuCompare(value, ref, mask, (b[0] >> 8u) & 7u)) {
@@ -2760,7 +2970,7 @@ bool GpuExecute(GpuExecution& ex) {
 					if (avail >= 4) {
 						const uint64_t cond = (b[0] & 0xfffffffcu) | (static_cast<uint64_t>(b[1]) << 32u);
 						uint32_t       value = 1;
-						if (cond != 0) kyty_cpu_read(cond, &value, 4);
+						if (cond != 0) GpuPeek(cond, &value, 4);
 						if (value == 0) size += b[3] & 0x3fffu;
 					}
 					break;
@@ -2786,6 +2996,7 @@ bool GpuExecute(GpuExecution& ex) {
 					break;
 				case 0x63: if (avail >= 4) GpuSetRegsIndirect(g_regs->sh.data(), 0x400, b); break; // SET_SH_REG_INDIRECT
 				case 0x9F: if (avail >= 4) GpuSetRegsIndirect(g_regs->cx.data(), 0x400, b, g_regs->cx_set.data()); break; // SET_CONTEXT_REG_INDIRECT
+				case 0x64: if (avail >= 4) GpuSetRegsIndirect(g_regs->uc.data(), 0x1000, b); break; // SET_UCONFIG_REG_INDIRECT
 				case 0x26: if (avail >= 2) g_regs->index_base = b[0] | (static_cast<uint64_t>(b[1]) << 32u); break; // INDEX_BASE
 				case 0x13: if (avail >= 1) g_regs->index_size = b[0]; break; // INDEX_BUFFER_SIZE
 				case 0x12: GpuContextState(0); break; // CLEAR_STATE
@@ -2912,6 +3123,21 @@ void GpuEnqueue(uint64_t addr, uint32_t num_dw, uint32_t queue) {
 	PumpGpuQueues();
 }
 
+}  // namespace
+
+bool GpuSuspendPoint() {
+	auto& queue = g_gpu_queues[0];
+	if (std::any_of(queue.begin(), queue.end(), [](const GpuExecution& ex) { return ex.suspend_point; })) return false;
+	GpuExecution ex;
+	ex.suspend_point = true;
+	queue.push_back(std::move(ex));
+	g_gpu_queued++;
+	PumpGpuQueues();
+	return true;
+}
+
+namespace {
+
 // KytyPS5's queue number for a driver queue: 0x20..0x57 are compute queues 1 and on.
 uint32_t GpuQueueFor(uint32_t driver_queue, bool compute) {
 	if (driver_queue >= 0x20 && driver_queue < 0x58) return 1 + driver_queue - 0x20;
@@ -2972,13 +3198,12 @@ Action AgcDriverSubmitAcb(const uint64_t* a, uint64_t* r) { // (queue, packet)
 	return Action::Return;
 }
 Action AgcDriverAddEqEvent(const uint64_t* a, uint64_t* r) { // (eq, id, udata)
-	AddEvent(a[0], kEvfiltGraphics, static_cast<uint32_t>(a[1]), a[2]);
-	for (auto& e: g_equeues[a[0]]) {
-		if (e.filter == kEvfiltGraphics && e.ident == static_cast<uint32_t>(a[1])) {
-			e.data = static_cast<uint32_t>(a[1]);
-		}
-	}
-	*r = kOk;
+	const auto id = static_cast<uint32_t>(a[1]);
+	*r = AddEvent(a[0], {.ident = id, .filter = kEvfiltGraphics, .data = id, .udata = a[2]});
+	return Action::Return;
+}
+Action AgcDriverDeleteEqEvent(const uint64_t* a, uint64_t* r) { // (eq, id)
+	*r = DeleteEvent(a[0], kEvfiltGraphics, static_cast<uint32_t>(a[1]));
 	return Action::Return;
 }
 Action AgcDriverGetEqEventType(const uint64_t* a, uint64_t* r) {
@@ -5100,7 +5325,7 @@ const std::map<std::string, Handler>& Table() {
 	    {"jpFjmgAC5AE", DeleteEqueue},             // sceKernelDeleteEqueue
 	    {"fzyMKs9kim0", WaitEqueue},               // sceKernelWaitEqueue
 	    {"4R6-OvI2cEA", AddUserEvent},             // sceKernelAddUserEvent
-	    {"WDszmSbWuDk", AddUserEvent},             // sceKernelAddUserEventEdge
+	    {"WDszmSbWuDk", AddUserEventEdge},         // sceKernelAddUserEventEdge
 	    {"F6e0kwo4cnk", TriggerUserEvent},         // sceKernelTriggerUserEvent
 	    {"LJDwdSNTnDg", DeleteUserEvent},          // sceKernelDeleteUserEvent
 	    {"kwGyyjohI50", GetEventData},             // sceKernelGetEventData
@@ -5115,7 +5340,7 @@ const std::map<std::string, Handler>& Table() {
 	    {"gSRnr79F8tQ", AgcDriverSubmitAcb},                 // sceAgcDriverSubmitAcb
 	    {"w2rJhmD+dsE", AgcDriverAddEqEvent},                // sceAgcDriverAddEqEvent
 	    {"5CdQTZIQPxM", AgcDriverGetEqEventType},            // sceAgcDriverGetEqEventType
-	    {"DL2RXaXOy88", ReturnZero},                         // sceAgcDriverDeleteEqEvent
+	    {"DL2RXaXOy88", AgcDriverDeleteEqEvent},             // sceAgcDriverDeleteEqEvent
 	    {"Ddwk4gLT5j0", ReturnZero},                         // sceAgcDriverIsCaptureInProgress
 	    // AudioOut
 	    {"JfEPXVxhFqA", ReturnZero},               // sceAudioOutInit
@@ -5445,8 +5670,11 @@ void Reset(const Context& ctx) {
 	g_gpu_queued = 0;
 	g_gpu_waits = g_gpu_waits_timed_out = 0;
 	g_draws.clear();
-	g_deferred.clear();
-	g_draw_batch = 0;
+	g_gpu_events.clear();
+	g_gpu_events_gone = 0;
+	g_occlusion_counter = 0;
+	g_draw_batch = g_draw_batch_done = 0;
+	g_held_memory.clear();
 	g_saved_cx.reset();
 	for (auto& p: g_audio) {
 		p = {};
@@ -5548,30 +5776,79 @@ void TakeDraws(std::vector<DrawRecord>* out) {
 	out->swap(g_draws);
 	g_draws.clear();
 	g_draw_batch++;
-	for (auto& r: g_deferred)
-		if (r.batch == 0) r.batch = g_draw_batch;
+	for (auto& e: g_gpu_events)
+		if (e.batch == 0) e.batch = g_draw_batch;
 }
 
 uint32_t DrawBatch() { return g_draw_batch; }
 
 void SetGpuFenceDeferral(bool enabled) {
 	g_defer_fences = enabled;
-	if (!enabled) CompleteDrawBatch(UINT32_MAX);
+	if (enabled) {
+		g_draw_batch_done = g_draw_batch; // nobody said when the batches taken so far were done
+		return;
+	}
+	for (auto& e: g_gpu_events) e.batch = std::max(e.batch, 1u);
+	CompleteDrawBatch(UINT32_MAX);
 }
 
 void CompleteDrawBatch(uint32_t batch) {
-	size_t done = 0;
-	while (done < g_deferred.size() && g_deferred[done].batch != 0 && g_deferred[done].batch <= batch) {
-		const auto& r = g_deferred[done++];
-		if (r.flip) {
-			VideoOutShowFlip(static_cast<int>(r.int_sel & 0x7fffffffu), static_cast<int32_t>(r.data_sel), static_cast<int64_t>(r.data), r.addr,
-			                 (r.int_sel & 0x80000000u) != 0);
-		} else {
-			GpuReleaseMemNow(r.data_sel, r.int_sel, r.addr, r.data);
-		}
-	}
-	g_deferred.erase(g_deferred.begin(), g_deferred.begin() + static_cast<ptrdiff_t>(done));
+	g_held_memory.clear(); // of a batch that failed
+	while (!g_gpu_events.empty() && g_gpu_events.front().batch != 0 && g_gpu_events.front().batch <= batch) RunNextGpuEvent();
+	g_draw_batch_done = std::max(g_draw_batch_done, std::min(batch, g_draw_batch));
 	PumpGpu(); // submissions waiting on those labels
+}
+
+namespace {
+// A memory operation still to be carried out, by its number.
+GpuMemoryOp* PendingMemoryOp(uint32_t number) {
+	const uint32_t i = number - g_gpu_events_gone;
+	return i < g_gpu_events.size() && g_gpu_events[i].kind == GpuEvent::kMemory ? &g_gpu_events[i].memory : nullptr;
+}
+} // namespace
+
+void RunGpuMemoryOp(uint32_t number, const uint8_t* bytes, size_t size) {
+	GpuMemoryOp* op = PendingMemoryOp(number);
+	if (op == nullptr) return;
+	if (bytes != nullptr) {
+		op->src   = 0;
+		op->clock = false;
+		op->data.assign(bytes, bytes + std::min<size_t>(size, op->size));
+	}
+	while (g_gpu_events_gone != number) RunNextGpuEvent();
+	RunNextGpuEvent();
+}
+
+bool HoldGpuMemoryOp(uint32_t number) {
+	GpuMemoryOp* op = PendingMemoryOp(number);
+	if (op == nullptr) return false;
+	std::vector<uint8_t> before(op->size), bytes;
+	if (kyty_cpu_read(op->dst, before.data(), op->size) != 0) return false;
+	if (op->src != 0 || op->clock) {
+		bytes.resize(op->size);
+		if (op->src == 0) GpuMemoryOpBytes(*op, 0, bytes.data(), op->size);
+		else if (kyty_cpu_read(op->src, bytes.data(), op->size) != 0) return false;
+		op->src   = 0;
+		op->clock = false;
+		op->data  = std::move(bytes);
+	}
+	g_held_memory.emplace_back(op->dst, std::move(before));
+	WriteMemoryOp(*op);
+	return true;
+}
+
+void ReleaseGpuMemoryOps() {
+	for (; !g_held_memory.empty(); g_held_memory.pop_back()) {
+		const auto& [address, before] = g_held_memory.back();
+		kyty_cpu_write(address, before.data(), before.size());
+	}
+}
+
+std::vector<uint8_t> GpuMemoryOpData(uint32_t number) {
+	const GpuMemoryOp*   op = PendingMemoryOp(number);
+	std::vector<uint8_t> bytes(op != nullptr ? op->size : 0);
+	if (op != nullptr) GpuMemoryOpBytes(*op, 0, bytes.data(), op->size);
+	return bytes;
 }
 
 GpuStats GetGpuStats() {
@@ -6032,73 +6309,41 @@ uint64_t StatHostPath(const std::string& host_path, uint64_t out) {
 	return IsLazyDir(host_path) ? WriteStat(true, 0, out) : kErrNoent;
 }
 uint64_t TriggerAmprEvent(uint64_t eq, uint64_t ident, uint64_t data) {
-	auto it = g_equeues.find(eq);
-	if (it == g_equeues.end()) {
-		return kErrBadf;
+	QueuedEvent* e = FindEvent(eq, kEvfiltAmpr, ident);
+	if (e == nullptr) {
+		return g_equeues.contains(eq) ? kErrNoent : kErrBadf;
 	}
-	for (auto& e: it->second) {
-		if (e.filter == kEvfiltAmpr && e.ident == ident) {
-			if (e.triggered) {
-				e.pending.push_back(data); // AmprEventTriggerFunc keeps each one
-			} else {
-				e.triggered = true;
-				e.data      = data;
-			}
-			return kOk;
-		}
+	if (e->triggered) {
+		e->pending.push_back({data, 0}); // AmprEventTriggerFunc keeps each one
+	} else {
+		e->triggered = true;
+		e->data      = data;
 	}
-	return kErrNoent;
+	return kOk;
 }
 
 int AddVideoOutEvent(uint64_t eq, uint64_t ident, uint64_t udata, bool triggered, uint64_t payload) {
-	auto it = g_equeues.find(eq);
-	if (it == g_equeues.end()) {
-		return -1;
-	}
-	for (auto& e: it->second) {
-		if (e.filter == kEvfiltVideoOut && e.ident == ident) {
-			e.udata = udata; // KernelEqueuePrivate::AddEvent keeps the rest
-			return 0;
-		}
-	}
-	QueuedEvent e;
-	e.ident  = ident;
-	e.filter = kEvfiltVideoOut;
-	e.udata  = udata;
+	QueuedEvent e {.ident = ident, .filter = kEvfiltVideoOut, .udata = udata};
 	if (triggered) {
 		e.triggered = true;
 		e.fflags    = 1;
 		e.data      = VideoOutEventData(0, payload);
 	}
-	it->second.push_back(e);
-	return 0;
+	return AddEvent(eq, e) == kOk ? 0 : -1;
 }
 int TriggerVideoOutEvent(uint64_t eq, uint64_t ident, uint64_t payload) {
-	auto it = g_equeues.find(eq);
-	if (it == g_equeues.end()) {
-		return -1;
+	QueuedEvent* e = FindEvent(eq, kEvfiltVideoOut, ident);
+	if (e == nullptr) {
+		return g_equeues.contains(eq) ? -2 : -1;
 	}
-	for (auto& e: it->second) {
-		if (e.filter == kEvfiltVideoOut && e.ident == ident) { // TriggerVideoOutEvent
-			e.fflags    = std::min(e.fflags + 1u, 0xfu);
-			e.data      = VideoOutEventData(e.data, payload);
-			e.triggered = true;
-			return 0;
-		}
-	}
-	return -2;
+	e->fflags    = std::min(e->fflags + 1u, 0xfu); // TriggerVideoOutEvent
+	e->data      = VideoOutEventData(e->data, payload);
+	e->triggered = true;
+	return 0;
 }
 int DeleteKernelEvent(uint64_t eq, int16_t filter, uint64_t ident) {
-	auto it = g_equeues.find(eq);
-	if (it == g_equeues.end()) {
-		return -1;
-	}
-	auto&      events = it->second;
-	const auto before = events.size();
-	events.erase(std::remove_if(events.begin(), events.end(),
-	                            [&](const QueuedEvent& e) { return e.filter == filter && e.ident == ident; }),
-	             events.end());
-	return events.size() != before ? 0 : -2;
+	const uint64_t result = DeleteEvent(eq, filter, ident);
+	return result == kOk ? 0 : result == kErrBadf ? -1 : -2;
 }
 
 void SleepUntilUs(uint64_t elapsed_us) {

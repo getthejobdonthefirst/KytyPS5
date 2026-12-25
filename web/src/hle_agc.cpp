@@ -818,7 +818,7 @@ HLE(AgcJumpPatchSetTarget_0300) {
 }
 
 HLE(AgcSuspendPoint) {
-	return Ret(r, kOk);
+	return GpuSuspendPoint() ? Ret(r, kOk) : Action::Block;
 }
 
 // sceAgcDcbContextStateOp: the operation rides on a NOP (R_CONTEXT_STATE) the command processor
