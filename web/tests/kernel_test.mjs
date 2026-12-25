@@ -94,6 +94,11 @@ for (const jit of [true, false]) {
   const mode = jit ? 'translator' : 'interpreter';
   assert.ok(out.endsWith('done\n'), `no "done" (${mode}):\n${out}`);
   assert.strictEqual(code, 0, `failures (${mode}):\n${out}`);
+  if ((process.argv[2] || 'kernel_test.elf') === 'kernel_test.elf') {
+    // The path it looked for that isn't there: twice (open, stat), in the report of what it does.
+    const missing = m.activityReport().missingPaths;
+    assert.ok(missing.some(([p, n]) => p === '/app0/not-there.bin' && n === 2), `missing paths (${mode}): ${JSON.stringify(missing)}`);
+  }
   if (process.argv[2] === 'audio2_test.elf') {
     // The grains it played: (0.25, -0.5) from the channel port, (0, 0.5) from an object on the right.
     const chunks = m.takeAudio();

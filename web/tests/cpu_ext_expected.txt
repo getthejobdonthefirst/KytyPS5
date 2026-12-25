@@ -25,4 +25,9 @@ extrq insertq (immediate): 2f584d0e30ffa8dd
 extrq insertq (register): 02cb765a9be908c3
 xsavec xrstor: registers restored, xcomp_bv 8000000000000007
 clzero monitorx mwaitx: ok
+movbe in a loop: 0147591f19d2ab4b
+movzx movsx from ah ch dh bh: da7cb4cab4c06338
+cmpxchg16b: e4d9f78d95d9508c
+vtestps vtestpd: af36446506019124
+movntdqa vmovntdqa: 10b9f2a267ad5a89
 done

@@ -494,6 +494,123 @@ static void TestAmd(void) {
 #endif
 }
 
+// --- Instructions games run hot, in loops long enough for the translator to take them over ---
+
+// movbe of every width, as loads and stores.
+static void TestMovbeLoop(void) {
+	static u8 m[32];
+	g_seed = 0x2545f4914f6cdd1dull + 0; // the same inputs however many tests ran before
+	HashStart();
+	for (int i = 0; i < 64; i++) {
+		const u64 v = Random();
+		u64       r[4] = {Random(), Random(), 0, 0};
+		Copy(m, &v, 8);
+		asm volatile("movbe %1, %w0" : "+r"(r[0]) : "m"(*(u16*)(m + 1)));
+		asm volatile("movbe %1, %k0" : "+r"(r[1]) : "m"(*(u32*)(m + 2)));
+		asm volatile("movbe %1, %0" : "=r"(r[2]) : "m"(*(u64*)m));
+		asm volatile("movbe %w1, %0" : "=m"(*(u16*)(m + 9)) : "r"(v));
+		asm volatile("movbe %k1, %0" : "=m"(*(u32*)(m + 12)) : "r"(v));
+		asm volatile("movbe %1, %0" : "=m"(*(u64*)(m + 17)) : "r"(v));
+		Hash(r, sizeof(r));
+		Hash(m, sizeof(m));
+	}
+	HashLine("movbe in a loop");
+}
+
+// movzx and movsx from ah, ch, dh and bh.
+static void TestHighBytes(void) {
+	g_seed = 0x2545f4914f6cdd1dull + 1; // the same inputs however many tests ran before
+	HashStart();
+	for (int i = 0; i < 64; i++) {
+		const u64 a = Value(i), c = Random(), d = Value(i + 3), b = Random();
+		u64       r[6] = {Random(), Random(), Random(), Random(), Random(), Random()};
+		asm volatile("movzbl %%ch, %%eax" : "=a"(r[0]) : "c"(c));
+		asm volatile("movzbl %%ah, %%ecx" : "=c"(r[1]) : "a"(a));
+		asm volatile("movsbl %%dh, %%esi" : "=S"(r[2]) : "d"(d));
+		asm volatile("movsbl %%bh, %%edi" : "=D"(r[3]) : "b"(b));
+		asm volatile("movzbw %%bh, %%si" : "+S"(r[4]) : "b"(d));
+		asm volatile("movsbw %%ah, %%di" : "+D"(r[5]) : "a"(b));
+		Hash(r, sizeof(r));
+	}
+	HashLine("movzx movsx from ah ch dh bh");
+}
+
+// cmpxchg16b that matches and that doesn't, from flags with and without ZF: ZF alone changes.
+static void TestCmpxchg16b(void) {
+	static u64 m[2] __attribute__((aligned(16)));
+	g_seed = 0x2545f4914f6cdd1dull + 2; // the same inputs however many tests ran before
+	HashStart();
+	for (int i = 0; i < 64; i++) {
+		const int match = (i % 3) != 0;
+		m[0]            = Random();
+		m[1]            = Random();
+		u64 lo = match ? m[0] : m[0] ^ ((u64)1 << (i & 63)), hi = m[1];
+		if (i % 5 == 0) hi ^= 0x100;
+		const u64 nlo = Random(), nhi = Random();
+		const u64 init = (i & 1) != 0 ? 0x895 : 0x840; // CF PF AF SF OF, or ZF OF
+		u64       fl   = 0;
+		asm volatile("pushq %[init]\n\tpopfq\n\tlock cmpxchg16b %[m]\n\tpushfq\n\tpopq %[f]"
+		             : [m] "+m"(*(u64(*)[2])m), "+a"(lo), "+d"(hi), [f] "=&r"(fl)
+		             : [init] "r"(init), "b"(nlo), "c"(nhi)
+		             : "cc");
+		const u64 out[5] = {m[0], m[1], lo, hi, fl & 0x8d5};
+		Hash(out, sizeof(out));
+	}
+	HashLine("cmpxchg16b");
+}
+
+// vtestps and vtestpd on xmm and ymm registers and memory: ZF and CF from the sign bits, the
+// other arithmetic flags cleared.
+static void TestVtest(void) {
+	static u32 a[8] __attribute__((aligned(32))), b[8] __attribute__((aligned(32)));
+	g_seed = 0x2545f4914f6cdd1dull + 3; // the same inputs however many tests ran before
+	HashStart();
+	for (int i = 0; i < 64; i++) {
+		for (int k = 0; k < 8; k++) {
+			const u64 r = Random();
+			// Sign bits that often agree or don't, over random lower bits.
+			a[k] = (u32)r & 0x7fffffffu;
+			b[k] = (u32)(r >> 32) & 0x7fffffffu;
+			if ((r >> (k + 3)) & (i & 1 ? 1 : 3)) a[k] |= 0x80000000u;
+			if ((r >> (k + 13)) & (i & 2 ? 1 : 3)) b[k] |= 0x80000000u;
+		}
+		u64 fl[6];
+		asm volatile("vmovdqu %[a], %%ymm0\n\tvmovdqu %[b], %%ymm1\n\t"
+		             "vtestps %%xmm1, %%xmm0\n\tpushfq\n\tpopq %[f0]\n\t"
+		             "vtestps %%ymm1, %%ymm0\n\tpushfq\n\tpopq %[f1]\n\t"
+		             "vtestpd %%xmm1, %%xmm0\n\tpushfq\n\tpopq %[f2]\n\t"
+		             "vtestpd %%ymm1, %%ymm0\n\tpushfq\n\tpopq %[f3]\n\t"
+		             "vtestps %[b], %%ymm0\n\tpushfq\n\tpopq %[f4]\n\t"
+		             "vtestps %%xmm0, %%xmm0\n\tpushfq\n\tpopq %[f5]\n\tvzeroupper"
+		             : [f0] "=&r"(fl[0]), [f1] "=&r"(fl[1]), [f2] "=&r"(fl[2]), [f3] "=&r"(fl[3]), [f4] "=&r"(fl[4]),
+		               [f5] "=&r"(fl[5])
+		             : [a] "m"(*(u32(*)[8])a), [b] "m"(*(u32(*)[8])b)
+		             : "xmm0", "xmm1", "cc");
+		for (int k = 0; k < 6; k++) fl[k] &= 0x8d5;
+		Hash(fl, sizeof(fl));
+	}
+	HashLine("vtestps vtestpd");
+}
+
+// movntdqa and vmovntdqa (xmm, which clears the upper half of the ymm, and ymm).
+static void TestMovntdqa(void) {
+	static u8 m[32] __attribute__((aligned(32)));
+	static u8 out[96];
+	g_seed = 0x2545f4914f6cdd1dull + 4; // the same inputs however many tests ran before
+	HashStart();
+	for (int i = 0; i < 64; i++) {
+		for (int k = 0; k < 32; k++) m[k] = (u8)Random();
+		asm volatile("vpcmpeqd %%ymm3, %%ymm3, %%ymm3\n\tvmovntdqa %[m], %%xmm3\n\tvmovdqu %%ymm3, %[o]"
+		             : [o] "=m"(*(u8(*)[32])out) : [m] "m"(*(u8(*)[16])m) : "xmm3");
+		asm volatile("vmovntdqa %[m], %%ymm4\n\tvmovdqu %%ymm4, %[o]\n\tvzeroupper"
+		             : [o] "=m"(*(u8(*)[32])(out + 32)) : [m] "m"(*(u8(*)[32])m) : "xmm4");
+		asm volatile("movntdqa %[m], %%xmm5\n\tmovdqu %%xmm5, %[o]"
+		             : [o] "=m"(*(u8(*)[16])(out + 64)) : [m] "m"(*(u8(*)[16])(m + 16)) : "xmm5");
+		Hash(out, 80);
+	}
+	HashLine("movntdqa vmovntdqa");
+}
+
 static void RunAll(void) {
 	TestMovbe();
 	TestAndn();
@@ -514,6 +631,11 @@ static void RunAll(void) {
 	TestSse4a();
 	TestXsavec();
 	TestAmd();
+	TestMovbeLoop();
+	TestHighBytes();
+	TestCmpxchg16b();
+	TestVtest();
+	TestMovntdqa();
 	Put("done\n");
 	Flush();
 }

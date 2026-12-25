@@ -11,7 +11,7 @@ namespace Jit::X64 {
 enum class Kind : uint8_t {
 	Unsupported,
 	Nop,
-	Mov,     // dst = src (width), 32-bit writes zero-extend
+	Mov,     // dst = src (width), 32-bit writes zero-extend; movbe (variant 0xbe) reverses the bytes
 	MovZx,   // dst = zero-extended src (src_width)
 	MovSx,   // dst = sign-extended src (src_width)
 	Lea,     // dst = effective address
@@ -34,6 +34,7 @@ enum class Kind : uint8_t {
 	Xchg,      // swap dst (r/m) and src (register)
 	Xadd,      // dst (r/m) += src; src = the old dst; flags as add
 	Cmpxchg,   // accumulator == dst (r/m) ? dst = src : accumulator = dst; flags as cmp
+	Cmpxchg16b, // rdx:rax == dst (m128) ? dst = rcx:rbx : rdx:rax = dst; ZF alone
 	Widen,     // cbw/cwde/cdqe: the accumulator's low half sign-extended to `width`
 	SignSplit, // cwd/cdq/cqo: rdx (`width` bits) = the sign of the accumulator
 	MulDiv,    // mul/imul/div/idiv of rdx:rax by dst (r/m), see MulOp

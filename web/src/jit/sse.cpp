@@ -989,20 +989,22 @@ void EmitSse(Emitter& e, const X64::Insn& in, uint64_t at, uint64_t next, uint32
 				break;
 			}
 			// ZF = (dst & src) == 0, CF = (~dst & src) == 0; PF (lazily), AF, SF and OF = 0.
+			// vtestps/vtestpd (variant 32/64) test only each lane's sign bit.
+			const uint32_t any = in.variant == 32 ? S::I32x4Bitmask : in.variant == 64 ? S::I64x2Bitmask : S::V128AnyTrue;
 			for (int h = 0; h < halves; h++) {
 				e.LoadVec(in.dst.reg, h), s.Src(h), c.Simd(S::V128And);
 				if (h != 0) {
 					c.Simd(S::V128Or);
 				}
 			}
-			c.Simd(S::V128AnyTrue), c.Op(O::I32Eqz), c.Set(kT);
+			c.Simd(any), c.Op(O::I32Eqz), c.Set(kT);
 			for (int h = 0; h < halves; h++) {
 				s.Src(h), e.LoadVec(in.dst.reg, h), c.Simd(S::V128AndNot);
 				if (h != 0) {
 					c.Simd(S::V128Or);
 				}
 			}
-			c.Simd(S::V128AnyTrue), c.Op(O::I32Eqz), c.Set(kCf);
+			c.Simd(any), c.Op(O::I32Eqz), c.Set(kCf);
 			e.UpdateFlags(kCF | kAF | kZF | kSF | kOF | kLazyParity, [&]() {
 				c.Get(kCf), c.Get(kT), c.I32(6), c.Op(O::I32Shl), c.Op(O::I32Or);
 				c.I32(1 << 24), c.Op(O::I32Or);
@@ -1475,7 +1477,7 @@ void EmitSse(Emitter& e, const X64::Insn& in, uint64_t at, uint64_t next, uint32
 			c.Get(a), c.Get(a), c.Op(ne), c.Get(b), c.Get(b), c.Op(ne), c.Op(O::I32Or), c.Set(kT);
 			e.FlagsStoreBegin();
 			e.LoadFlags();
-			c.I32(static_cast<int32_t>(~(kCF | kPF | kAF | kZF | kSF | kOF | kLazyParity)));
+			c.I32(static_cast<int32_t>(~(kCF | kAF | kZF | kSF | kOF | kLazyParity))); // as StoreFlags
 			c.Op(O::I32And);
 			// CF = unordered | a < b
 			c.Get(kT), c.Get(a), c.Get(b), c.Op(f64 ? O::F64Lt : O::F32Lt), c.Op(O::I32Or);

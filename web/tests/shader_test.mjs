@@ -46,6 +46,48 @@ for (const [name, code, userData] of [
 }
 console.log('resource shaders OK');
 
+// NaN-aware float operations: v_max_f32 (NaN gives the other operand) and v_cvt_u32_f32 (NaN gives
+// 0) make KytyPS5 test for NaN with OpIsNan, which WGSL has no function for. The converter tests
+// the bits instead; naga used to refuse such shaders (UnsupportedRelationalFunction(IsNan)).
+{
+	const vop1 = (op, d, s) => (0x7e000000 | (d << 17) | (op << 9) | s) >>> 0;
+	const vop2 = (op, d, s0, v1) => ((op << 25) | (d << 17) | (v1 << 9) | s0) >>> 0;
+	const exp0 = (t, en) => ((0x3e << 26) | ((t & 0x3f) << 4) | (en & 0xf) | (1 << 11)) >>> 0;
+	const exp1 = (a, b, c, d) => (a | (b << 8) | (c << 16) | (d << 24)) >>> 0;
+	const V = (n) => 256 + n;
+	const [ONE, HALF, END] = [0xf2, 0xf0, 0xbf810000];
+	const [V_MOV, V_CVT_U32_F32, V_MAX_F32] = [1, 7, 0x10];
+	const code = new Uint32Array([
+		vop1(V_MOV, 0, ONE), vop1(V_MOV, 1, HALF), vop2(V_MAX_F32, 2, ONE, 1), vop1(V_CVT_U32_F32, 3, V(1)),
+		exp0(0, 0xf), exp1(2, 3, 0, 1), END]);
+	const r = kyty.compileShader(code, 2, false);
+	check(r.ok, `NaN tests: recompiler: ${r.error}`);
+	const words = [...r.spirv];
+	const isNan = words.filter((w, i) => i >= 5 && (w & 0xffff) === 156 && (w >>> 16) === 4).length;
+	check(isNan > 0, 'the SPIR-V tests for NaN with OpIsNan');
+	const w = toWgsl(r.spirv);
+	check(w.ok, `NaN tests: naga: ${w.error}`);
+	check(!/isNan|isnan/.test(w.wgsl) && w.wgsl.includes('2147483647u') && w.wgsl.includes('2139095040u') &&
+		/bitcast<u32>/.test(w.wgsl), `NaN tests WGSL: ${w.wgsl}`);
+	console.log(`NaN tests OK: ${isNan} OpIsNan -> bit tests in ${w.wgsl.length} bytes of WGSL`);
+
+	// The same on vectors, and OpIsInf, in a module without an unsigned type for the bits: out =
+	// isinf(v) ? 1 : isnan(v) ? 1 : 0 for v = 0/0.
+	const op = (code, ...operands) => [((operands.length + 1) << 16) | code, ...operands];
+	const spirv = new Uint32Array([0x07230203, 0x00010000, 0, 20, 0,
+		...op(17, 1), ...op(14, 0, 1), ...op(15, 4, 13, 0x6e69616d, 0, 8), ...op(16, 13, 7), ...op(71, 8, 30, 0),
+		...op(19, 1), ...op(33, 2, 1), ...op(22, 3, 32), ...op(23, 4, 3, 4), ...op(20, 5), ...op(23, 6, 5, 4),
+		...op(32, 7, 3, 4), ...op(59, 7, 8, 3), ...op(43, 3, 9, 0x3f800000), ...op(43, 3, 10, 0),
+		...op(44, 4, 11, 9, 9, 9, 9), ...op(44, 4, 12, 10, 10, 10, 10),
+		...op(54, 1, 13, 0, 2), ...op(248, 14), ...op(136, 4, 15, 12, 12), ...op(156, 6, 16, 15), ...op(157, 6, 17, 15),
+		...op(169, 4, 18, 16, 11, 12), ...op(169, 4, 19, 17, 11, 18), ...op(62, 8, 19), ...op(253), ...op(56)]);
+	const v = toWgsl(spirv);
+	check(v.ok, `vector NaN and infinity tests: naga: ${v.error}`);
+	check(/bitcast<vec4<u32>>/.test(v.wgsl) && /> vec4<u32>\(2139095040u/.test(v.wgsl) && /== vec4<u32>\(2139095040u/.test(v.wgsl),
+		`vector NaN and infinity tests WGSL: ${v.wgsl}`);
+	console.log('vector NaN and infinity tests OK');
+}
+
 // Whole-wave operations: a compute shader that counts EXEC (a ballot) and reads the first lane
 // (a ballot and a shuffle), and a pixel shader that reads its quad neighbour with a DPP move (a
 // shuffle whose source lane is checked with OpGroupNonUniformBallotBitExtract, which naga can't

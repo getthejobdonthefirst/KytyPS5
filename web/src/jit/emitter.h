@@ -94,7 +94,8 @@ inline bool KeepsFlags(const X64::Insn& in) {
 		case X64::Kind::Inc: // keep CF
 		case X64::Kind::Dec:
 		case X64::Kind::BitScan:
-		case X64::Kind::BitTest: return true;
+		case X64::Kind::BitTest:
+		case X64::Kind::Cmpxchg16b: return true; // sets ZF alone
 		case X64::Kind::Shift: // a count of 0 changes no flags; rotates change only CF and OF
 			return in.src.type == X64::Operand::Type::Reg || in.shift == X64::ShiftOp::Rol ||
 			       in.shift == X64::ShiftOp::Ror;
@@ -115,6 +116,7 @@ inline bool WritesFlags(const X64::Insn& in) {
 		case X64::Kind::Imul:
 		case X64::Kind::Xadd:
 		case X64::Kind::Cmpxchg:
+		case X64::Kind::Cmpxchg16b:
 		case X64::Kind::BitScan:
 		case X64::Kind::BitTest: return true;
 		case X64::Kind::MulDiv: return in.mulop == X64::MulOp::Mul || in.mulop == X64::MulOp::Imul;
@@ -633,11 +635,12 @@ public:
 		m_c.I32(1), m_c.Op(Wasm::Op::I32And);
 	}
 
-	// Writes flags from kR (result, already masked to `width`) and kCf/kOf/kAf.
+	// Writes flags from kR (result, already masked to `width`) and kCf/kOf/kAf. PF is the parity
+	// of the lazy byte; like Blink, this leaves bit 2 as popf or sahf last set it.
 	void StoreFlags(uint8_t width) {
 		FlagsStoreBegin();
 		LoadFlags();
-		m_c.I32(static_cast<int32_t>(~(kCF | kPF | kAF | kZF | kSF | kOF | kLazyParity)));
+		m_c.I32(static_cast<int32_t>(~(kCF | kAF | kZF | kSF | kOF | kLazyParity)));
 		m_c.Op(Wasm::Op::I32And);
 		m_c.Get(kCf), m_c.Op(Wasm::Op::I32Or);
 		m_c.Get(kAf), m_c.I32(4), m_c.Op(Wasm::Op::I32Shl), m_c.Op(Wasm::Op::I32Or);

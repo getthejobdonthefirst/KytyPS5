@@ -82,7 +82,7 @@ fn legalize(spirv: &[u8], single_lane: bool) -> Result<Vec<u8>, String> {
         }
         i += count;
     }
-    Ok(lower_subgroups(lower_mul_extended(split_spirv_resource_arrays(out)), single_lane)
+    Ok(lower_subgroups(lower_float_class(lower_mul_extended(split_spirv_resource_arrays(out))), single_lane)
         .iter()
         .flat_map(|w| w.to_le_bytes())
         .collect())
@@ -212,6 +212,132 @@ fn lower_mul_extended(words: Vec<u32>) -> Vec<u32> {
                 out.extend_from_slice(&[(5 << 16) | 80, inst[1], inst[2], lo, hi]);
             }
             _ => out.extend_from_slice(inst),
+        }
+    }
+    out[3] = bound;
+    out
+}
+
+/// WGSL has no isNan or isInf, so naga's WGSL back end refuses OpIsNan and OpIsInf, which KytyPS5
+/// emits for the GPU's NaN-aware min/max, compares and class tests. On 32-bit floats (scalars or
+/// vectors) each becomes a test of the bits, which also holds where the browser's shader compiler
+/// assumes no NaNs (x != x may fold to false there): the magnitude bits are above an infinity's for
+/// a NaN, equal to them for an infinity.
+fn lower_float_class(words: Vec<u32>) -> Vec<u32> {
+    use std::collections::HashMap;
+    let mut list: Vec<(usize, usize)> = Vec::new();
+    let mut i = 5;
+    while i < words.len() {
+        let count = ((words[i] >> 16) as usize).max(1);
+        if i + count > words.len() {
+            return words;
+        }
+        list.push((i, count));
+        i += count;
+    }
+    let mut f32_ty = 0u32;
+    let mut uint_ty = 0u32;
+    let mut vectors: HashMap<u32, (u32, u32)> = HashMap::new(); // vector type -> (component, count)
+    let mut uvecs: HashMap<u32, u32> = HashMap::new(); // count -> vector of 32-bit unsigned
+    let mut value_types: HashMap<u32, u32> = HashMap::new(); // result id -> its type
+    let mut found = false;
+    for &(at, count) in &list {
+        let inst = &words[at..at + count];
+        match inst[0] & 0xffff {
+            21 if count >= 4 && inst[2] == 32 && inst[3] == 0 && uint_ty == 0 => uint_ty = inst[1],
+            22 if count >= 3 && inst[2] == 32 && f32_ty == 0 => f32_ty = inst[1],
+            23 if count >= 4 => {
+                vectors.insert(inst[1], (inst[2], inst[3]));
+            }
+            156 | 157 => found = true,
+            // Types, decorations, names, labels and the like have no result type; the rest of what
+            // a shader computes has it in word 1 and the value's id in word 2. The first
+            // instruction to name an id defines it, so instructions without a result (OpStore,
+            // branches) can't overwrite a value's type.
+            op if count >= 3 && !matches!(op, 0 | 2..=8 | 10 | 11 | 14..=17 | 19..=39 | 56 | 62 | 63 | 71..=75 | 246..=255 | 317 | 331 | 332 | 5632 | 5633) => {
+                value_types.entry(inst[2]).or_insert(inst[1]);
+            }
+            _ => {}
+        }
+    }
+    if !found || f32_ty == 0 {
+        return words;
+    }
+    for (&ty, &(component, n)) in &vectors {
+        if component == uint_ty && uint_ty != 0 {
+            uvecs.entry(n).or_insert(ty);
+        }
+    }
+    let mut bound = words[3];
+    let mut next = || {
+        bound += 1;
+        bound - 1
+    };
+    // Declarations to add before the first function: the unsigned types, then the constants.
+    let mut types: Vec<u32> = Vec::new();
+    let mut consts: Vec<u32> = Vec::new();
+    if uint_ty == 0 {
+        uint_ty = next();
+        types.extend_from_slice(&[(4 << 16) | 21, uint_ty, 32, 0]);
+    }
+    let (abs_mask, inf) = (next(), next());
+    consts.extend_from_slice(&[(4 << 16) | 43, uint_ty, abs_mask, 0x7fff_ffff, (4 << 16) | 43, uint_ty, inf, 0x7f80_0000]);
+    // The operand's unsigned type and constants by component count, made as they are needed.
+    let mut by_count: HashMap<u32, (u32, u32, u32)> = HashMap::new();
+    by_count.insert(1, (uint_ty, abs_mask, inf));
+    let float_count = |ty: u32| -> Option<u32> {
+        if ty == f32_ty {
+            Some(1)
+        } else {
+            vectors.get(&ty).filter(|(c, _)| *c == f32_ty).map(|(_, n)| *n)
+        }
+    };
+    let mut lowered: HashMap<usize, (u32, u32, u32)> = HashMap::new(); // instruction -> its count's set
+    for &(at, count) in &list {
+        let inst = &words[at..at + count];
+        if matches!(inst[0] & 0xffff, 156 | 157) && count == 4 {
+            if let Some(n) = value_types.get(&inst[3]).and_then(|&ty| float_count(ty)) {
+                let set = *by_count.entry(n).or_insert_with(|| {
+                    let uvec = *uvecs.entry(n).or_insert_with(|| {
+                        let id = next();
+                        types.extend_from_slice(&[(4 << 16) | 23, id, uint_ty, n]);
+                        id
+                    });
+                    let (m, f) = (next(), next());
+                    for (id, part) in [(m, abs_mask), (f, inf)] {
+                        consts.push(((3 + n) << 16) | 44);
+                        consts.extend_from_slice(&[uvec, id]);
+                        consts.extend(std::iter::repeat(part).take(n as usize));
+                    }
+                    (uvec, m, f)
+                });
+                lowered.insert(at, set);
+            }
+        }
+    }
+    if lowered.is_empty() {
+        return words;
+    }
+    let mut out: Vec<u32> = words[..5].to_vec();
+    let mut declared = false;
+    for &(at, count) in &list {
+        let inst = &words[at..at + count];
+        let op = inst[0] & 0xffff;
+        if op == 54 && !declared {
+            declared = true;
+            out.extend_from_slice(&types);
+            out.extend_from_slice(&consts);
+        }
+        match lowered.get(&at) {
+            Some(&(uty, m, f)) => {
+                let (bits, magnitude) = (next(), next());
+                out.extend_from_slice(&[(4 << 16) | 124, uty, bits, inst[3]]); // OpBitcast
+                out.extend_from_slice(&[(5 << 16) | 199, uty, magnitude, bits, m]); // OpBitwiseAnd
+                // OpUGreaterThan for IsNan, OpIEqual for IsInf, into the original result.
+                let compare = if op == 156 { 172 } else { 170 };
+                out.extend_from_slice(&[(5 << 16) | compare, inst[1], inst[2], magnitude, f]);
+            }
+            None => out.extend_from_slice(inst),
         }
     }
     out[3] = bound;

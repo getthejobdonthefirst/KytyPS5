@@ -92,12 +92,17 @@ page no storage, a picked game folder's files are kept only for the visit.
    A guest crash stops the run instead of killing the page. `crashReport()` describes it: the
    module and offset, the instruction's bytes and disassembly (Blink's disassembler), registers,
    the module, segment and page protection at the fault address, likely return addresses found on
-   the stack, and the last 24 system calls with their arguments and results (and the path or
-   name given to file, module and symbol calls). `run.html` prints it
+   the stack, the calls that led there (each return address on the stack with the call before it
+   and the few instructions before that, disassembled, so it shows where a bad pointer was
+   loaded), the crashed thread's own last 12 system calls, and the last 24 system calls of all
+   threads with their arguments and results (and the path or name given to file, module and
+   symbol calls). `tests/crash_test.mjs` crashes a program two calls deep on a null pointer and
+   checks all three. `run.html` prints it
    with the names of the functions skipped so far, and its "Copy log" button copies the whole log
    for a bug report. For a program that runs but never draws, the copy adds `activityReport()`:
-   the functions called most, and for each thread whether it runs, waits (in which call, on what
-   object, called from where) or sleeps, its likely return addresses and its last call.
+   the functions called most, the paths the program looked for that aren't there, and for each
+   thread whether it runs, waits (in which call, on what object, called from where) or sleeps,
+   its likely return addresses and its last call.
 5. Hot code is translated to WebAssembly (see below).
 
 ## x86-64 to WebAssembly translator
@@ -107,7 +112,13 @@ KytyPS5's guest instruction patcher (`src/loader/guestInstructionPatcher.cpp`): 
 into straight-line blocks that end at control flow, analyze liveness, and emit replacement code.
 
 - **When.** The run loop counts how often each guest address is interpreted. After 32 visits, the
-  code reachable from there is translated as one region.
+  code reachable from there is translated as one region. The run loop finds translated code
+  through a cache of 262,144 entries in two-way sets, backed by an index of every address a region
+  can be entered at (and every address the translator couldn't start one at). Before the index, an
+  entry pushed out of the then 65,536-entry direct-mapped cache was translated again when its code
+  came back, into yet another region: NHL made 397,000 regions, 1.4 GB of WebAssembly, and spent
+  140 s translating. The kernel test calls three functions whose addresses share a cache set in
+  turn: the build before made 32 new regions for 60 calls, this one none.
 - **Regions.** A region holds up to 48 blocks (1,024 instructions), found by following direct
   jumps, branches and calls from the hot address. Its blocks branch to each other through a loop
   around a `br_table`, so a guest loop runs inside one WebAssembly call. A `ret` compares the
@@ -129,7 +140,8 @@ into straight-line blocks that end at control flow, analyze liveness, and emit r
   targets' code, and copies small functions an indirect call reaches the way it does for direct
   calls. When a branch has left its region 64 times, a new region is translated from where it went
   on (the call's return address, or the jump's target) with the targets seen so far, and it takes
-  over the old region's blocks; each branch gets at most two such rebuilds. Run side by side with
+  over the old region's blocks; each branch gets at most two such rebuilds (counted apart from the
+  table of targets, where a collision used to reset the count and allow endless rebuilds). Run side by side with
   the build before, the bytecode interpreter kernel below (a `switch` in a loop) ran 3.3 times
   faster, the virtual calls 2.3 times, and the benchmark went back to the run loop 5 times less
   often (0.14 million times instead of 0.68 million).
@@ -155,7 +167,8 @@ into straight-line blocks that end at control flow, analyze liveness, and emit r
   directly (`jl` after `cmp` is a signed less-than). Together these made the benchmark below 1.2
   times faster: the hash map and strings 1.5 times, sorting and LZ compression 1.4 times.
 - **Integer coverage.** The general-purpose instructions at 8, 16, 32 and 64 bits (a few forms
-  that use `ah`, `bh`, `ch` or `dh` excepted): moves and sign or zero extensions, `lea`, every ALU
+  that use `ah`, `bh`, `ch` or `dh` excepted, but not `movzx`/`movsx` from them): moves and sign or
+  zero extensions, `movbe`, `cmpxchg16b`, `lea`, every ALU
   operation including `adc`/`sbb`, `inc`/`dec`/`neg`/`not`, shifts and `rol`/`ror` by an
   immediate or `cl`, `imul`/`mul`/`div`/`idiv`, `cbw` to `cqo`, `cmovcc`/`setcc`, `xchg`, `xadd`
   and `cmpxchg` (with or without `lock`), `bt`/`bts`/`btr`/`btc`, `bsf`/`bsr`/`tzcnt`/`lzcnt`/
@@ -169,7 +182,8 @@ into straight-line blocks that end at control flow, analyze liveness, and emit r
   `pmaddubsw`, `pmuldq` and `psadbw`, shifts (AVX2's per-lane `vpsllv`/`vpsrlv`/`vpsrav` too),
   packs, unpacks, sign and zero extensions, shuffles, `pshufb`, `palignr`, `psign`, blends
   including `blendv`, permutes (`vpermq`, `vpermd`, `vperm2f128`, `vpermilps` with an immediate
-  or a control vector), broadcasts, 128-bit inserts and extracts, `ptest`, rounding, `dpps`/`dppd`,
+  or a control vector), broadcasts, 128-bit inserts and extracts, `ptest`, `vtestps`/`vtestpd`,
+  `movntdqa`, rounding, `dpps`/`dppd`,
   horizontal adds, and the masked loads and stores `vmaskmovps`/`vmaskmovpd`/`vpmaskmovd`/
   `vpmaskmovq` (when the whole operand is on one page the region can access; otherwise the
   interpreter runs them, touching only the lanes the mask selects). FMA3 runs translated in single precision: product and sum are computed in
@@ -283,7 +297,10 @@ AF as the CPU does.
 Four tests cover the instruction set, each run with the translator and with the interpreter:
 
 - `guest/cpu_ext_test.c` runs the added instructions on fixed and random inputs and compares with
-  the same program run natively (`tests/cpu_ext_expected.txt`). The AMD-only ones are checked
+  the same program run natively (`tests/cpu_ext_expected.txt`). It also runs the instructions NHL's
+  log showed the interpreter running most (`vtestps`, `movzx` from `ch`, `movbe`, `cmpxchg16b`,
+  `vmovntdqa`) in loops long enough for the translator to take them over; breaking any one of
+  their translations on purpose makes the test fail. The AMD-only ones are checked
   against the documented behaviour.
 - `guest/make_avx_test.py` generates `avx_test.c`, 315 AVX, AVX2, FMA, BMI2, ADX and SSE4.2
   instruction forms (masked loads and stores included) on random inputs (NaNs, infinities and
@@ -413,6 +430,11 @@ fatal error.
 `eh_frame_hdr`, `eh_frame` and loaded range, which C++ exceptions need. `GetModuleInfoFromAddr`,
 `GetModuleInfo`, `GetModuleList` and `sceKernelDlsym` (by symbol name, hashed to a NID as KytyPS5
 does) work on every loaded module.
+
+Game folder paths are matched the way KytyPS5 finds them on Windows: a path the program spells
+in another letter case, or with `.`, `..` or doubled slashes, still finds the file (the kernel test
+opens `/app0/MEM.Bin` and `/app0/./sub/../LAZY.bin`). Paths the program looks for that aren't there
+are counted, and the report of what it is doing lists them.
 
 Game data files that weren't copied are registered with `addLazyFile(path, size)`. Opening one
 gives a file handle without touching the data; a read on it returns status 3 (`IO_WAIT`) from
@@ -578,12 +600,14 @@ calls `pthread_once` twice and calls `__error`; `tests/hle_test.mjs` checks the 
 the file in memory and once read on demand.
 
 `guest/kernel_test.c` is a C program that looks up libkernel functions by NID at run time (through
-a sixth HLE call, `resolve`) and checks 266 results: thread attributes and user stacks,
+a sixth HLE call, `resolve`) and checks 289 results: thread attributes and user stacks,
 per-thread keys, mutexes, conditions, rwlocks, semaphores, `SyncOnAddress`, `_umtx_op`, timer
 events, time zones, `mmap`, direct memory (allocation in a window, reuse after a release, partial
 and checked releases, releases unmapping, the requests the kernel refuses), translated code kept
-when fresh memory is mapped and dropped when its own memory is replaced, `argc`/`argv`, file and
-directory calls, and `sceKernelAio` reads (some in the background) and writes.
+when fresh memory is mapped and dropped when its own memory is replaced, code that loses its
+translation cache entry found again instead of translated again, `argc`/`argv`, file and
+directory calls, game folder paths spelled another way, and `sceKernelAio` reads (some in the
+background) and writes.
 `guest/big_memory_test.c` maps 2.5 GiB of direct memory and touches every page, so the browser's
 memory grows past 2 GB, and reads it back with translated code (it needs about 3 GB of RAM). `tests/kernel_test.mjs`
 runs it with the translator and the interpreter and names any function it reaches that isn't
@@ -772,7 +796,12 @@ store. KytyPS5 declares storage images without a format, which WGSL needs, so
 each image's T#, and sets read, write or read-write access from what the shader does with it.
 Storage buffers a shader never writes are made read-only, since WebGPU vertex shaders can't have
 writable ones. naga can't read `OpUMulExtended` and `OpSMulExtended` (from `v_mul_hi_u32` and
-friends), which become 16-bit-limb arithmetic. KytyPS5 runs a guest wave on a host subgroup; naga can't read
+friends), which become 16-bit-limb arithmetic. WGSL has no `isNan` or `isInf`, so naga's WGSL
+writer refuses `OpIsNan` and `OpIsInf`, which KytyPS5 emits for the GPU's NaN-aware `v_max_f32`,
+`v_min_f32`, `v_cvt_u32_f32` and the like: on 32-bit floats they become tests of the bits (the
+magnitude above an infinity's for a NaN, equal to it for an infinity), which also hold where the
+browser's shader compiler assumes there are no NaNs. NHL's log showed 719 draws skipped over it.
+KytyPS5 runs a guest wave on a host subgroup; naga can't read
 `OpGroupNonUniformBallotBitExtract`, which becomes plain bit arithmetic, WGSL that uses subgroups
 gets `enable subgroups;`, and `translate_opts` can lower every subgroup operation to a wave of one
 lane (below). `src/gpu_web.mjs` ties the two together for WebGPU, caches the results and drops clip distances on
@@ -783,7 +812,8 @@ shader that places a triangle by vertex index, a pixel shader that writes magent
 shader that loads a buffer descriptor from a table in PS5 memory and reads a constant through it.
 A third pixel shader samples a Standard4KB-tiled PS5 texture through a T# and S#. The page draws
 them with WebGPU, reads the pixels back and checks them. `tests/shader_test.mjs` checks the
-recompiler, walker and naga steps in Node.
+recompiler, walker and naga steps in Node, including a pixel shader whose NaN-aware `v_max_f32`
+and `v_cvt_u32_f32` become `OpIsNan`, and NaN and infinity tests on vectors.
 
 Textures (`src/texture_web.cpp`): a T# is decoded, the texture is read from guest memory and
 detiled on the CPU with KytyPS5's own tiling tables (`graphics/guest_gpu/tile.cpp`), addressed the

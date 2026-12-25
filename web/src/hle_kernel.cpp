@@ -9,7 +9,9 @@
 #include <emscripten.h>
 #include <emscripten/html5.h>
 
+#include <cctype>
 #include <cerrno>
+#include <cstdint>
 #include <algorithm>
 #include <array>
 #include <deque>
@@ -4053,12 +4055,87 @@ Action PosixMmap(const uint64_t* a, uint64_t* r) {
 
 std::map<std::string, std::string> g_mounts; // guest mount point -> browser directory
 
+// Paths the program looked for that weren't there (open, stat), with how often: for the reports.
+std::map<std::string, uint64_t> g_missing_paths;
+constexpr size_t                kMaxMissingPaths = 64;
+
+// The path with "." and ".." resolved and repeated slashes dropped.
+std::string NormalizedPath(const std::string& path) {
+	std::vector<std::string> parts;
+	size_t                   at = 0;
+	while (at <= path.size()) {
+		const size_t      slash = std::min(path.find('/', at), path.size());
+		const std::string part  = path.substr(at, slash - at);
+		if (part == "..") {
+			if (!parts.empty()) {
+				parts.pop_back();
+			}
+		} else if (!part.empty() && part != ".") {
+			parts.push_back(part);
+		}
+		at = slash + 1;
+	}
+	std::string out;
+	for (const auto& part: parts) {
+		out += "/" + part;
+	}
+	return out.empty() ? "/" : out;
+}
+std::string Lowercase(std::string s) {
+	for (char& c: s) {
+		c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+	}
+	return s;
+}
+bool AppPathExists(const std::string& path) {
+	return g_lazy.count(path) != 0 || IsLazyDir(path) || ::access(path.c_str(), F_OK) == 0;
+}
+// Every file and directory of the game folder, by its lowercased path; rebuilt when files are added.
+std::unordered_map<std::string, std::string> g_app_paths_lower;
+size_t                                       g_app_paths_built_for = SIZE_MAX; // g_lazy.size() then
+std::string FindAppPathIgnoringCase(const std::string& path) {
+	if (g_app_paths_built_for != g_lazy.size()) {
+		g_app_paths_lower.clear();
+		auto add = [&](const std::string& p) {
+			for (size_t slash = p.find('/', 1); slash != std::string::npos; slash = p.find('/', slash + 1)) {
+				g_app_paths_lower.emplace(Lowercase(p.substr(0, slash)), p.substr(0, slash));
+			}
+			g_app_paths_lower.emplace(Lowercase(p), p);
+		};
+		for (const auto& [p, size]: g_lazy) {
+			add(p);
+		}
+		std::error_code ec;
+		for (auto it = std::filesystem::recursive_directory_iterator("/app0", ec);
+		     !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+			add(it->path().string());
+		}
+		g_app_paths_built_for = g_lazy.size();
+	}
+	auto it = g_app_paths_lower.find(Lowercase(path));
+	return it != g_app_paths_lower.end() ? it->second : std::string();
+}
+// A game folder path as the program spells it, as the folder spells it: KytyPS5 runs on Windows,
+// where letter case doesn't matter and "." and ".." resolve, so games that open files that way
+// work there.
+std::string AppPath(const std::string& path) {
+	if (AppPathExists(path)) {
+		return path;
+	}
+	const std::string normal = NormalizedPath(path);
+	if (normal != path && AppPathExists(normal)) {
+		return normal;
+	}
+	const std::string found = FindAppPathIgnoringCase(normal);
+	return found.empty() ? path : found;
+}
+
 std::string HostPath(const std::string& guest) {
 	if (guest.rfind("/app0", 0) == 0) {
-		return guest;
+		return AppPath(guest);
 	}
 	if (guest == "/hostapp" || guest.rfind("/hostapp/", 0) == 0) {
-		return "/app0" + guest.substr(8); // KytyPS5 mounts the game folder here too
+		return AppPath("/app0" + guest.substr(8)); // KytyPS5 mounts the game folder here too
 	}
 	for (const auto& [point, dir]: g_mounts) {
 		if (guest == point || guest.rfind(point + "/", 0) == 0) {
@@ -4181,7 +4258,11 @@ uint64_t OpenImpl(const uint64_t* a) {
 		return static_cast<uint64_t>(g_next_fd++);
 	}
 	if ((flags & O_DIRECTORY) != 0) {
-		return g_lazy.count(path) != 0 ? KernelErrno(ENOTDIR) : kErrNoent;
+		if (g_lazy.count(path) != 0) {
+			return KernelErrno(ENOTDIR);
+		}
+		NoteMissingPath(guest);
+		return kErrNoent;
 	}
 	if ((flags & O_CREAT) != 0) {
 		std::error_code ec;
@@ -4189,6 +4270,9 @@ uint64_t OpenImpl(const uint64_t* a) {
 	}
 	const int fd = ::open(path.c_str(), flags, 0644);
 	if (fd < 0) {
+		if (errno == ENOENT) {
+			NoteMissingPath(guest);
+		}
 		return KernelErrno(errno);
 	}
 	g_fds[g_next_fd] = fd;
@@ -4383,6 +4467,7 @@ Action KernelStat(const uint64_t* a, uint64_t* r) {
 	} else if (IsLazyDir(path)) {
 		*r = WriteStat(true, 0, a[1]);
 	} else {
+		NoteMissingPath(guest);
 		*r = kErrNoent;
 	}
 	return Action::Return;
@@ -5283,6 +5368,7 @@ const std::map<std::string, Handler>& Table() {
 void Reset(const Context& ctx) {
 	g_ctx         = ctx;
 	g_calls       = 0;
+	g_missing_paths.clear();
 	g_next_object = kObjectHeap;
 	g_object_mapped = kObjectHeap;
 	g_free_objects.clear();
@@ -5604,6 +5690,16 @@ void AddLazyFile(const std::string& path, uint64_t size) {
 void NoteCall(std::string note) {
 	g_call_note = std::move(note);
 }
+void NoteMissingPath(const std::string& guest) {
+	if (auto it = g_missing_paths.find(guest); it != g_missing_paths.end()) {
+		it->second++;
+	} else if (g_missing_paths.size() < kMaxMissingPaths) {
+		g_missing_paths.emplace(guest, 1);
+	}
+}
+std::vector<std::pair<std::string, uint64_t>> MissingPaths() {
+	return {g_missing_paths.begin(), g_missing_paths.end()};
+}
 std::string TakeCallNote() {
 	std::string note;
 	note.swap(g_call_note);
@@ -5612,6 +5708,8 @@ std::string TakeCallNote() {
 
 void ClearLazyFiles() {
 	g_lazy.clear();
+	g_app_paths_lower.clear();
+	g_app_paths_built_for = SIZE_MAX;
 }
 
 bool PendingRead(std::string* path, uint64_t* offset, uint64_t* length, bool* whole) {

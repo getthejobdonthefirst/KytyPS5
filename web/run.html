@@ -481,14 +481,14 @@ function reportCrash() {
 	lines.push(`Registers: ${r.registers.slice(0, 9).join(' ')}`, `           ${r.registers.slice(9).join(' ')}`);
 	lines.push(`           ${r.xmm.join(' ')}`);
 	if (r.stack.length) lines.push('Likely return addresses on the stack:', ...r.stack.map((x) => `  ${x}`));
-	if (r.calls.length) {
-		lines.push('Last system calls, oldest first:');
-		for (const c of r.calls) {
-			const d = describeImport(c.import);
-			const result = c.pending ? 'waiting for a file read' : c.result;
-			lines.push(`  ${d.name}(${c.args.join(', ')}) = ${result}${c.handled ? '' : ' (skipped)'}${noteText(c.note)}`);
-		}
-	}
+	if (r.callSites?.length) lines.push('Calls that led here, innermost first:', ...r.callSites.map((x) => `  ${x}`));
+	const callLine = (c) => {
+		const d = describeImport(c.import);
+		const result = c.pending ? 'waiting for a file read' : c.result;
+		return `  ${d.name}(${c.args.join(', ')}) = ${result}${c.handled ? '' : ' (skipped)'}${noteText(c.note)}`;
+	};
+	if (r.threadCalls?.length) lines.push('This thread\'s last system calls, oldest first:', ...r.threadCalls.map(callLine));
+	if (r.calls.length) lines.push('Last system calls of all threads, oldest first:', ...r.calls.map(callLine));
 	if (missing.size) {
 		lines.push(`Skipped functions so far (${missing.size}): ${[...missing.keys()].map((i) => describeImport(i).name).join(', ')}`);
 	}
@@ -505,6 +505,9 @@ function describeActivity() {
 	const call = (i, args) => `${describeImport(i).name}(${args.join(', ')})`;
 	const lines = [`What the program is doing (${$('stats').textContent}):`];
 	if (a.calls.length) lines.push(`  Most called: ${a.calls.map(([i, n]) => `${describeImport(i).name} ${n}`).join(', ')}`);
+	if (a.missingPaths?.length) {
+		lines.push(`  Paths it looked for that aren't there: ${a.missingPaths.map(([p, n]) => `${noteText(p).trim()}${n > 1 ? ` (${n} times)` : ''}`).join(', ')}`);
+	}
 	for (const t of a.threads) {
 		const where = t.import >= 0 ? ` in ${call(t.import, t.args)}, called from ${t.where}` : ` at ${t.where}`;
 		const last = t.last ? `, last ${call(t.last.import, t.last.args)} = ${t.last.result}${noteText(t.last.note)}` : '';

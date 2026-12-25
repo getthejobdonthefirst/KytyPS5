@@ -261,6 +261,12 @@ bool DecodeSse(Reader& r, const Prefixes& px, uint8_t map, uint8_t op2, Insn& in
 				in.sse = SseOp::Ptest;
 				load_form();
 				return true;
+			case 0x0e: case 0x0f: // vtestps, vtestpd: ptest of the lanes' sign bits
+				if (!vex || px.rex_w != 0) return false;
+				in.sse     = SseOp::Ptest;
+				in.variant = op2 == 0x0e ? 32 : 64;
+				load_form();
+				return true;
 			case 0x18: case 0x19: case 0x58: case 0x59: case 0x78: case 0x79: // broadcasts
 				if (!vex || px.rex_w != 0) return false;
 				in.sse   = SseOp::Broadcast;
@@ -294,6 +300,11 @@ bool DecodeSse(Reader& r, const Prefixes& px, uint8_t map, uint8_t op2, Insn& in
 				return true;
 			}
 			case 0x29: return bin(S::I64x2Eq);
+			case 0x2a: // movntdqa: an aligned load; the non-temporal hint changes nothing here
+				if (vex && px.vvvv != 0) return false;
+				in.sse = SseOp::MovAligned;
+				load_form();
+				return in.src.type == Operand::Type::Mem;
 			case 0x2b: return bin(S::I16x8NarrowI32x4U);
 			case 0x37: return bin(S::I64x2GtS);
 			case 0x38: return bin(S::I8x16MinS);
@@ -909,7 +920,8 @@ Insn Decode(const uint8_t* bytes, uint64_t ip) {
 				case Kind::Not:
 				case Kind::Xchg:
 				case Kind::Xadd:
-				case Kind::Cmpxchg: break;
+				case Kind::Cmpxchg:
+				case Kind::Cmpxchg16b: break;
 				case Kind::BitTest: ok = ok && in.bitop != BitOp::Bt; break;
 				default: ok = false; break;
 			}
@@ -931,6 +943,18 @@ Insn Decode(const uint8_t* bytes, uint64_t ip) {
 			if (op2 == 0x38 || op2 == 0x3a) {
 				map = op2 == 0x38 ? 2 : 3;
 				op2 = r.U8();
+			}
+			if (map == 2 && (op2 == 0xf0 || op2 == 0xf1) && px.rep == 0 && !px.lock) {
+				// movbe: a load or a store with the bytes reversed (with f2 these are crc32).
+				in.width        = width;
+				const Operand o = ReadModRm(r, px, m);
+				if (o.type != Operand::Type::Mem) {
+					return Insn{};
+				}
+				in.dst     = op2 == 0xf0 ? RegOp(m.reg) : o;
+				in.src     = op2 == 0xf0 ? o : RegOp(m.reg);
+				in.variant = 0xbe;
+				return finish(Kind::Mov);
 			}
 			if (px.lock || !DecodeSse(r, px, map, op2, in)) {
 				return Insn{};
@@ -966,6 +990,13 @@ Insn Decode(const uint8_t* bytes, uint64_t ip) {
 			return in;
 		}
 		switch (op2) {
+			case 0xc7: // cmpxchg16b m128 (cmpxchg8b, without REX.W, isn't translated)
+				in.dst = ReadModRm(r, px, m);
+				if ((m.reg & 7) != 1 || px.rex_w == 0 || in.dst.type != Operand::Type::Mem) {
+					return in;
+				}
+				in.width = 64;
+				return finish(Kind::Cmpxchg16b);
 			case 0x0d: // prefetchw
 			case 0x18: // prefetch
 			case 0x1f: // multi-byte nop
@@ -1019,7 +1050,9 @@ Insn Decode(const uint8_t* bytes, uint64_t ip) {
 				in.src       = ReadModRm(r, px, m);
 				in.dst       = RegOp(m.reg);
 				if (in.src_width == 8 && high_byte(in.src)) {
-					return in;
+					// ah, ch, dh, bh: bits 8-15 of rax..rbx (variant 8).
+					in.src.reg = static_cast<uint8_t>(in.src.reg - 4);
+					in.variant = 8;
 				}
 				return finish(op2 < 0xbe ? Kind::MovZx : Kind::MovSx);
 			case 0xb0:

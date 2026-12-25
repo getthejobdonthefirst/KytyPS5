@@ -738,10 +738,13 @@ uint32_t                g_wait_stub  = 0; // the stub of the call waiting on a f
 // How often each import was called (a call that blocked counts once, when it finishes), and each
 // thread's call count and last call, for the report of what the program is doing.
 std::vector<uint64_t> g_call_counts;
+constexpr size_t kThreadCallHistory = 12;
 struct ThreadCalls {
-	uint64_t   count = 0;
-	CallRecord last;
-	bool       has_last = false;
+	uint64_t                count = 0;
+	CallRecord              last;
+	bool                    has_last = false;
+	std::vector<CallRecord> recent; // ring buffer of its last kThreadCallHistory calls
+	size_t                  recent_next = 0;
 };
 std::vector<ThreadCalls> g_thread_calls;
 
@@ -767,9 +770,16 @@ void RecordCall(uint32_t import, const uint64_t* args, uint64_t result, bool han
 	if (thread >= g_thread_calls.size()) {
 		g_thread_calls.resize(thread + 1);
 	}
-	g_thread_calls[thread].count++;
-	g_thread_calls[thread].last     = c;
-	g_thread_calls[thread].has_last = true;
+	ThreadCalls& tc = g_thread_calls[thread];
+	tc.count++;
+	tc.last     = c;
+	tc.has_last = true;
+	if (tc.recent.size() < kThreadCallHistory) {
+		tc.recent.push_back(c);
+	} else {
+		tc.recent[tc.recent_next] = c;
+	}
+	tc.recent_next = (tc.recent_next + 1) % kThreadCallHistory;
 }
 
 // Calls still to make before the program's entry point: module initializers (libc's DT_INIT),
@@ -1253,12 +1263,88 @@ emscripten::val ActivityReport() {
 	o.set("gpuQueued", static_cast<double>(q.queued));
 	o.set("gpuWaitsTotal", static_cast<double>(q.waits));
 	o.set("gpuWaitsTimedOut", static_cast<double>(q.waits_timed_out));
+	auto missing = emscripten::val::array();
+	for (const auto& [path, times]: WebHle::MissingPaths()) {
+		auto e = emscripten::val::array();
+		e.call<void>("push", path);
+		e.call<void>("push", static_cast<double>(times));
+		missing.call<void>("push", e);
+	}
+	o.set("missingPaths", missing);
 	return o;
 }
 
+emscripten::val CallValue(const CallRecord& c) {
+	auto e = emscripten::val::object();
+	e.set("import", c.import);
+	auto args = emscripten::val::array();
+	for (uint64_t a: c.args) {
+		args.call<void>("push", Hex(a));
+	}
+	e.set("args", args);
+	e.set("result", Hex(c.result));
+	e.set("handled", c.handled);
+	e.set("pending", c.pending);
+	e.set("note", c.note);
+	return e;
+}
+
+std::string DisasmText(uint64_t addr) {
+	char text[256] = {};
+	if (kyty_cpu_disasm(addr, text, sizeof(text)) != 0) {
+		return "?";
+	}
+	std::string d = text;
+	d.erase(0, d.find_first_not_of(' '));
+	return d;
+}
+
+// The call that returns to `ret`, with up to `before` instructions leading to it, disassembled
+// and preceded by where the first of them is: "guest.elf+0x7edff80: mov 0x30(%rbx),%rdi;
+// call 0x807edffc0". Empty if no call ends at `ret` (a stray code address on the stack).
+std::string CallSiteText(uint64_t ret, size_t before) {
+	uint64_t call = 0;
+	for (uint64_t len: {5, 2, 3, 6, 7, 4}) {
+		int is_call = 0;
+		if (ret > len && kyty_cpu_insn_length(ret - len, &is_call) == len && is_call != 0) {
+			call = ret - len;
+			break;
+		}
+	}
+	if (call < 64) {
+		return "";
+	}
+	// The instructions before it: decoding from a little earlier falls in step with them.
+	std::vector<uint64_t> chain;
+	for (uint64_t start = call - 40; start < call && chain.empty(); start++) {
+		std::vector<uint64_t> at;
+		uint64_t              p = start;
+		while (p < call) {
+			const uint32_t n = kyty_cpu_insn_length(p, nullptr);
+			if (n == 0) {
+				break;
+			}
+			at.push_back(p);
+			p += n;
+		}
+		if (p == call) {
+			chain = at;
+		}
+	}
+	const size_t from = chain.size() > before ? chain.size() - before : 0;
+	std::string  text;
+	for (size_t i = from; i < chain.size(); i++) {
+		text += DisasmText(chain[i]) + "; ";
+	}
+	text += DisasmText(call);
+	const uint64_t first = from < chain.size() ? chain[from] : call;
+	const auto     where = Where(first);
+	return (where.empty() ? Hex(first) : where) + ": " + text;
+}
+
 // What the page shows after a crash: where it happened, the instruction, the registers, likely
-// return addresses on the stack and the last system calls (as import indices for the page to
-// name).
+// return addresses on the stack, the calls that led there and the last system calls (as import
+// indices for the page to name).
 emscripten::val CrashReport() {
 	auto           o  = emscripten::val::object();
 	const uint64_t ip = kyty_cpu_get_ip();
@@ -1319,23 +1405,41 @@ emscripten::val CrashReport() {
 	}
 	o.set("stack", stack);
 
+	// Return addresses with a call before them, innermost first: how the program got here.
+	auto           sites = emscripten::val::array();
+	const uint64_t sp    = kyty_cpu_get_sp();
+	int            found = 0;
+	for (uint64_t off = 0; off < 0x2000 && found < 6; off += 8) {
+		uint64_t v = 0;
+		if (kyty_cpu_read(sp + off, &v, 8) != 0) {
+			break;
+		}
+		if (g_linker == nullptr || ModuleAt(v) == nullptr) {
+			continue;
+		}
+		const std::string text = CallSiteText(v, 3);
+		if (!text.empty()) {
+			sites.call<void>("push", "[rsp+" + Hex(off) + "] " + text);
+			found++;
+		}
+	}
+	o.set("callSites", sites);
+
 	auto calls = emscripten::val::array();
 	for (size_t k = 0; k < g_calls.size(); k++) {
-		const auto& c = g_calls[(g_calls_next + k) % g_calls.size()]; // oldest first
-		auto        e = emscripten::val::object();
-		e.set("import", c.import);
-		auto args = emscripten::val::array();
-		for (uint64_t a: c.args) {
-			args.call<void>("push", Hex(a));
-		}
-		e.set("args", args);
-		e.set("result", Hex(c.result));
-		e.set("handled", c.handled);
-		e.set("pending", c.pending);
-		e.set("note", c.note);
-		calls.call<void>("push", e);
+		calls.call<void>("push", CallValue(g_calls[(g_calls_next + k) % g_calls.size()])); // oldest first
 	}
 	o.set("calls", calls);
+	// The crashed thread's own last calls, oldest first.
+	auto           own    = emscripten::val::array();
+	const size_t   thread = WebHle::CurrentThreadIndex();
+	if (thread < g_thread_calls.size()) {
+		const ThreadCalls& tc = g_thread_calls[thread];
+		for (size_t k = 0; k < tc.recent.size(); k++) {
+			own.call<void>("push", CallValue(tc.recent[(tc.recent_next + k) % tc.recent.size()]));
+		}
+	}
+	o.set("threadCalls", own);
 	return o;
 }
 

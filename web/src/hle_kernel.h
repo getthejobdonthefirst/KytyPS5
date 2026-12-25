@@ -248,6 +248,11 @@ bool CompleteRead(const uint8_t* data, uint64_t size, bool* rerun);
 void        NoteCall(std::string note);
 std::string TakeCallNote();
 
+// Paths the program looked for (open, stat, Ampr) that aren't there, with how often, for the
+// reports (at most 64 of them).
+void                                          NoteMissingPath(const std::string& guest);
+std::vector<std::pair<std::string, uint64_t>> MissingPaths();
+
 // Reads from lazy files that don't hold up a guest call (Ampr command buffers, sceKernelAio):
 // JavaScript takes each one, reads the slice and hands it back by id. Several can be in flight at
 // once.

@@ -451,6 +451,23 @@ void EmitBody(Emitter& e, const X64::Insn& in, uint64_t at, uint32_t idx, bool f
 				e.EffectiveAddress(in.src, next), e.Translate(w / 8u, false, at, idx);
 			}
 			e.Value(in.src, w), c.Set(kV);
+			if (in.variant == 0xbe) { // movbe: the bytes reversed
+				namespace S = Wasm::Simd;
+				if (w == 64) {
+					c.Get(kV), c.Simd(S::I64x2Splat), c.Tee(kX), c.Get(kX);
+					c.Shuffle({7, 6, 5, 4, 3, 2, 1, 0, 7, 6, 5, 4, 3, 2, 1, 0});
+					c.SimdLane(S::I64x2ExtractLane, 0);
+				} else if (w == 32) {
+					c.Get(kV), c.Op(Wasm::Op::I32WrapI64), c.Simd(S::I32x4Splat), c.Tee(kX), c.Get(kX);
+					c.Shuffle({3, 2, 1, 0, 3, 2, 1, 0, 3, 2, 1, 0, 3, 2, 1, 0});
+					c.SimdLane(S::I32x4ExtractLane, 0), c.Op(Wasm::Op::I64ExtendI32U);
+				} else {
+					c.Get(kV), c.I64(8), c.Op(Wasm::Op::I64ShrU);
+					c.Get(kV), c.I64(8), c.Op(Wasm::Op::I64Shl), c.Op(Wasm::Op::I64Or);
+					c.I64(0xffff), c.Op(Wasm::Op::I64And);
+				}
+				c.Set(kV);
+			}
 			if (dst_mem) {
 				e.EffectiveAddress(in.dst, next), e.Translate(w / 8u, true, at, idx);
 				e.StoreHost(w, kV);
@@ -464,7 +481,11 @@ void EmitBody(Emitter& e, const X64::Insn& in, uint64_t at, uint32_t idx, bool f
 			if (src_mem) {
 				e.EffectiveAddress(in.src, next), e.Translate(in.src_width / 8u, false, at, idx);
 			}
-			e.Value(in.src, in.src_width);
+			if (in.variant == 8) { // a high byte register: bits 8-15 of the low word
+				e.Value(in.src, 16), c.I64(8), c.Op(Wasm::Op::I64ShrU);
+			} else {
+				e.Value(in.src, in.src_width);
+			}
 			if (in.kind == X64::Kind::MovSx) {
 				if (in.src_width == 32) {
 					c.Op(Wasm::Op::I64Extend32S);
@@ -802,6 +823,31 @@ void EmitBody(Emitter& e, const X64::Insn& in, uint64_t at, uint32_t idx, bool f
 				e.StoreReg(0, w, kB);
 			}
 			c.Op(O::End);
+			break;
+		}
+
+		case X64::Kind::Cmpxchg16b: {
+			// One guest thread runs at a time, so this is atomic as it is.
+			namespace O = Wasm::Op;
+			e.EffectiveAddress(in.dst, next), e.Translate(16, true, at, idx);
+			c.Get(kHost), c.Mem(O::I64Load, 0), c.Set(kA);
+			c.Get(kHost), c.Mem(O::I64Load, 8), c.Set(kB);
+			c.Get(kA), e.LoadReg(0), c.Op(O::I64Eq);
+			c.Get(kB), e.LoadReg(2), c.Op(O::I64Eq), c.Op(O::I32And), c.Set(kT);
+			c.Get(kT), c.Op(O::If), c.Byte(Wasm::kBlockVoid);
+			{
+				c.Get(kHost), e.LoadReg(3), c.Mem(O::I64Store, 0); // rbx
+				c.Get(kHost), e.LoadReg(1), c.Mem(O::I64Store, 8); // rcx
+			}
+			c.Op(O::Else);
+			{
+				e.StoreReg(0, 64, kA);
+				e.StoreReg(2, 64, kB);
+			}
+			c.Op(O::End);
+			if (flags) {
+				e.UpdateFlags(kZF, [&]() { c.Get(kT), c.I32(6), c.Op(O::I32Shl); });
+			}
 			break;
 		}
 
@@ -1410,7 +1456,13 @@ int Compile(uint64_t start_ip, int32_t replace, int32_t* entry) {
 } // namespace
 
 extern "C" int kyty_jit_compile(uint64_t start_ip, int32_t* entry) {
-	return Compile(start_ip, 0, entry);
+	const int fn = Compile(start_ip, 0, entry);
+	if (fn <= 0) {
+		// The run loop remembers that it couldn't translate here; new code mapped here later
+		// should get another try.
+		g_code_chunks.insert(start_ip >> 16);
+	}
+	return fn;
 }
 
 extern "C" int kyty_jit_code_in(uint64_t addr, uint64_t size) {

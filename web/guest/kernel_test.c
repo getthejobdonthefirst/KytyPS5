@@ -187,6 +187,7 @@ static Fn K(const char* nid) {
 #define READ               "Cg4srZ6TKbU"
 #define LSEEK              "oib76F-12fk"
 #define FSTAT              "kBwCPsYX-m4"
+#define STAT               "eV9wAD2riIA"
 #define GETDENTS           "j2AIqSqJP0w"
 #define GETDIRENTRIES      "taRWhTJFTgE"
 #define RENAME             "52NcYU9+lEo"
@@ -740,6 +741,45 @@ static void TestCodeAndMemoryMap(void) {
 	EXPECT_INT("munmap of the new code", C2(MUNMAP, code, 0x4000), 0);
 }
 
+// Code that keeps losing its translation cache entry to code at colliding addresses is found
+// again, not translated again into new regions: three functions whose addresses share a cache set,
+// each running a loop and making a call (so no caller copies it), called in turn.
+static void WriteCountdown(u64 at, u8 value) {
+	const u8 code[] = {
+	    0xb9, 40, 0, 0, 0,     // mov ecx, 40
+	    0xff, 0xc9,            // 1: dec ecx
+	    0x75, 0xfc,            // jnz 1b
+	    0xe8, 6, 0, 0, 0,      // call 2f
+	    0xb8, value, 0, 0, 0,  // mov eax, value
+	    0xc3,                  // ret
+	    0xc3,                  // 2: ret
+	};
+	for (u64 i = 0; i < sizeof(code); i++) ((u8*)at)[i] = code[i];
+}
+static u64 CallInTurn(const u64* fns, int rounds) {
+	u64 s = 0;
+	for (int r = 0; r < rounds; r++) {
+		for (int i = 0; i < 3; i++) s += ((u64 (*)(void))fns[i])();
+	}
+	return s;
+}
+static void TestTranslationsAreKept(void) {
+	// 16 GiB apart: the same set of the translation cache (and of its old, direct-mapped form).
+	const u64 fns[3] = {0x1000000000ull, 0x1400000000ull, 0x1800000000ull};
+	for (int i = 0; i < 3; i++) {
+		u64 at = fns[i];
+		EXPECT_INT("MapFlexibleMemory at a fixed address", C4(MAP_FLEXIBLE, &at, 0x4000, 7, 0x10), 0);
+		EXPECT_EQ("at that address", at, fns[i]);
+		WriteCountdown(fns[i], (u8)(i + 1));
+		EXPECT_EQ("the countdown code", CallCode(fns[i], 40), 40 * (u64)(i + 1));
+	}
+	EXPECT_EQ("calls in turn", CallInTurn(fns, 50), 50 * 6);
+	const u64 before = JitRegions();
+	EXPECT_EQ("more calls in turn", CallInTurn(fns, 20), 20 * 6);
+	EXPECT_EQ("code that lost its cache entry isn't translated again", JitRegions() - before, 0);
+	for (int i = 0; i < 3; i++) C2(MUNMAP, fns[i], 0x4000);
+}
+
 // --- Files and directories ---
 
 static int FindName(const u8* buf, int len, const char* name) {
@@ -843,6 +883,28 @@ static int ContentMatches(const u8* p, u64 offset, u64 n) {
 // Ends the runner's slice, so the calls right after this see background reads in progress.
 static void NewSlice(void) {
 	Flush();
+}
+
+// Game folder paths spelled another way still find the file, as on KytyPS5 (Windows): letter case,
+// "." and "..", doubled slashes. A path that isn't there is noted for the reports.
+static void TestGamePathSpellings(void) {
+	u8 buf[16];
+	const int mem = (int)C3(OPEN, "/app0/MEM.Bin", 0, 0);
+	EXPECT("open /app0/MEM.Bin", mem >= 0);
+	EXPECT_INT("read it", C3(READ, mem, buf, 16), 16);
+	EXPECT("mem.bin's bytes", ContentMatches(buf, 0, 16));
+	C1(CLOSE, mem);
+	const int lazy = (int)C3(OPEN, "/app0/./sub/../LAZY.bin", 0, 0);
+	EXPECT("open /app0/./sub/../LAZY.bin", lazy >= 0);
+	EXPECT_INT("seek", C3(LSEEK, lazy, 5 << 20, 0), 5 << 20);
+	EXPECT_INT("read it", C3(READ, lazy, buf, 16), 16);
+	EXPECT("lazy.bin's bytes", ContentMatches(buf, 5 << 20, 16));
+	C1(CLOSE, lazy);
+	u8 st[120];
+	EXPECT_INT("stat /app0//Lazy.bin", C2(STAT, "/app0//Lazy.bin", st), 0);
+	EXPECT_EQ("its size", *(i64*)(st + 72), (5 << 20) + 4321);
+	EXPECT_INT("open a file that isn't there", C3(OPEN, "/app0/not-there.bin", 0, 0), K_ENOENT);
+	EXPECT_INT("stat it", C2(STAT, "/app0/not-there.bin", st), K_ENOENT);
 }
 
 static u8 g_aio[3][0x11000];
@@ -974,8 +1036,10 @@ static void RunAll(void) {
 	TestMisc();
 	TestDirectMemory();
 	TestCodeAndMemoryMap();
+	TestTranslationsAreKept();
 	TestFiles();
 	TestAio();
+	TestGamePathSpellings();
 	PutDec((u64)g_checks);
 	Put(" checks, ");
 	PutDec((u64)g_failed);

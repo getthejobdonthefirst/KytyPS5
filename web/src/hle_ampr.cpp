@@ -92,6 +92,7 @@ uint64_t ResolveOne(const std::string& guest, uint32_t* id, uint64_t* size) {
 			if (g_missing_logged++ < 16) {
 				std::printf("APR: %s isn't in the game folder\n", guest.c_str());
 			}
+			WebHle::NoteMissingPath(guest);
 			return kErrNoent;
 		}
 		g_files.push_back(file);

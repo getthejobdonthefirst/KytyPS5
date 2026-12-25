@@ -23,6 +23,7 @@
 
 #include <emscripten.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <stdio.h>
 
 #include <setjmp.h>
@@ -42,9 +43,85 @@ static uint32_t        g_hle_index;
 static int             g_fault_signal;
 static uint64_t        g_fault_addr;
 
+// A hash map from guest addresses (never 0) to two 32-bit values: open addressing, linear probing,
+// at most half full.
+struct AddrMapSlot {
+	uint64_t key; // 0: free
+	int32_t  a;
+	int32_t  b;
+};
+struct AddrMap {
+	struct AddrMapSlot* slots;
+	uint32_t            mask; // size - 1
+	uint32_t            used;
+};
+
+static uint32_t AddrHash(uint64_t key) {
+	return (uint32_t)((key * 0x9E3779B97F4A7C15ull) >> 32);
+}
+
+static struct AddrMapSlot* AddrMapFind(const struct AddrMap* m, uint64_t key) {
+	if (m->slots == NULL || key == 0) {
+		return NULL;
+	}
+	for (uint32_t i = AddrHash(key) & m->mask;; i = (i + 1) & m->mask) {
+		struct AddrMapSlot* s = &m->slots[i];
+		if (s->key == key) {
+			return s;
+		}
+		if (s->key == 0) {
+			return NULL;
+		}
+	}
+}
+
+// The slot for key, added with zero values if it isn't there; NULL for key 0 or without memory.
+static struct AddrMapSlot* AddrMapAdd(struct AddrMap* m, uint64_t key) {
+	struct AddrMapSlot* found = AddrMapFind(m, key);
+	if (found != NULL || key == 0) {
+		return found;
+	}
+	if (m->slots == NULL || (m->used + 1) * 2 > m->mask + 1) {
+		const uint32_t      old_size = m->slots == NULL ? 0 : m->mask + 1;
+		const uint32_t      size     = old_size == 0 ? 4096 : old_size * 2;
+		struct AddrMapSlot* slots    = (struct AddrMapSlot*)calloc(size, sizeof(*slots));
+		if (slots == NULL) {
+			return NULL;
+		}
+		for (uint32_t k = 0; k < old_size; k++) {
+			if (m->slots[k].key != 0) {
+				uint32_t i = AddrHash(m->slots[k].key) & (size - 1);
+				while (slots[i].key != 0) {
+					i = (i + 1) & (size - 1);
+				}
+				slots[i] = m->slots[k];
+			}
+		}
+		free(m->slots);
+		m->slots = slots;
+		m->mask  = size - 1;
+	}
+	uint32_t i = AddrHash(key) & m->mask;
+	while (m->slots[i].key != 0) {
+		i = (i + 1) & m->mask;
+	}
+	m->slots[i].key = key;
+	m->slots[i].a   = 0;
+	m->slots[i].b   = 0;
+	m->used++;
+	return &m->slots[i];
+}
+
+static void AddrMapClear(struct AddrMap* m) {
+	free(m->slots);
+	m->slots = NULL;
+	m->mask  = 0;
+	m->used  = 0;
+}
+
 // Translated code cache, keyed by guest address. `fn` is a function table index: 0 = not compiled
-// yet, -1 = can't be translated.
-#define KYTY_JIT_CACHE_SIZE 65536
+// yet, -1 = can't be translated. Two entries per set: the newer first.
+#define KYTY_JIT_CACHE_SETS 131072
 #define KYTY_JIT_HOT        32
 struct JitEntry {
 	uint64_t ip;
@@ -54,7 +131,12 @@ struct JitEntry {
 	uint32_t interpreted; // times the interpreter ran the instruction here (for the profile)
 };
 typedef int (*JitFn)(struct Machine*, int32_t);
-static struct JitEntry g_jit_cache[KYTY_JIT_CACHE_SIZE];
+static struct JitEntry g_jit_cache[KYTY_JIT_CACHE_SETS][2];
+// The cache is a window onto this index: every address translated code can be entered at (fn, entry),
+// and every address the translator couldn't start a region at (-1). An address that lost its cache
+// entry to others is found here when it comes back, instead of being translated again into a new
+// region (regions are never freed).
+static struct AddrMap g_jit_index;
 static int             g_jit_enabled = 1;
 static uint32_t        g_jit_blocks;
 // Instructions run in translated blocks and by the interpreter while the translator was on.
@@ -86,7 +168,7 @@ static struct {
 // whose branch keeps leaving for targets it lacks is translated again with them
 // (kyty_jit_retranslate). Direct-mapped; a collision starts the site afresh. Targets past the first
 // KYTY_JIT_IND_TARGETS aren't kept.
-#define KYTY_JIT_IND_SITES     2048
+#define KYTY_JIT_IND_SITES     8192
 #define KYTY_JIT_IND_TARGETS   16
 #define KYTY_JIT_IND_RETRANSLATE 64 // exits from one branch that get its region translated again
 #define KYTY_JIT_IND_REBUILDS    2  // regions translated for one branch at most
@@ -95,9 +177,11 @@ struct JitIndirect {
 	uint64_t targets[KYTY_JIT_IND_TARGETS];
 	uint32_t counts[KYTY_JIT_IND_TARGETS];
 	uint32_t exits;    // times it left its region since the region was translated
-	uint32_t rebuilds; // regions translated for it
 };
 static struct JitIndirect g_jit_ind[KYTY_JIT_IND_SITES];
+// Regions translated for each branch so far (in `a`), kept apart from the table above so that a
+// collision there doesn't let a branch get its region translated again and again.
+static struct AddrMap g_jit_rebuilt;
 // Set by translated code when an indirect jump or call leaves the region: the branch's address,
 // and for a call its return address (0 for a jump).
 static struct {
@@ -193,6 +277,8 @@ static void JitFlush(void) {
 	memset(g_jit_cache, 0, sizeof(g_jit_cache));
 	memset(g_jit_inline_profile, 0, sizeof(g_jit_inline_profile));
 	memset(g_jit_ind, 0, sizeof(g_jit_ind));
+	AddrMapClear(&g_jit_index);
+	AddrMapClear(&g_jit_rebuilt);
 	g_jit_ind_exit.site = 0;
 	g_jit_translated  = 0;
 	g_jit_interpreted = 0;
@@ -274,8 +360,8 @@ uint32_t kyty_cpu_jit_profile(uint64_t* ips, uint32_t* counts, uint32_t max) {
 	// translator couldn't start a region with (from the translation cache, where an entry lost to
 	// a collision loses its count) and those translated code handed to it in place.
 	uint32_t n = 0;
-	for (uint32_t i = 0; i < KYTY_JIT_CACHE_SIZE; i++) {
-		const struct JitEntry* e = &g_jit_cache[i];
+	for (uint32_t i = 0; i < KYTY_JIT_CACHE_SETS * 2; i++) {
+		const struct JitEntry* e = &g_jit_cache[i / 2][i % 2];
 		if (e->fn < 0 && e->interpreted != 0) {
 			ProfileInsert(ips, counts, &n, max, e->ip, e->interpreted);
 		}
@@ -288,45 +374,66 @@ uint32_t kyty_cpu_jit_profile(uint64_t* ips, uint32_t* counts, uint32_t max) {
 	return n;
 }
 
-static struct JitEntry* JitSlot(uint64_t ip) {
-	return &g_jit_cache[(ip ^ (ip >> 16)) & (KYTY_JIT_CACHE_SIZE - 1)];
+static struct JitEntry* JitSet(uint64_t ip) {
+	return g_jit_cache[(ip ^ (ip >> 17)) & (KYTY_JIT_CACHE_SETS - 1)];
+}
+
+// The cache entry for ip, or NULL.
+static struct JitEntry* JitFind(uint64_t ip) {
+	struct JitEntry* s = JitSet(ip);
+	return s[0].ip == ip ? &s[0] : s[1].ip == ip ? &s[1] : NULL;
+}
+
+// A cache entry for ip, which isn't cached: from the index if it was translated before (or found
+// untranslatable), else a fresh count. The set's older entry gives way.
+static struct JitEntry* JitTake(uint64_t ip) {
+	struct JitEntry*          s = JitSet(ip);
+	const struct AddrMapSlot* x = AddrMapFind(&g_jit_index, ip);
+	s[1]                        = s[0];
+	s[0].ip                     = ip;
+	s[0].fn                     = x != NULL ? x->a : 0;
+	s[0].entry                  = x != NULL ? x->b : 0;
+	s[0].hits                   = 0;
+	s[0].interpreted            = 0;
+	return &s[0];
+}
+
+// The index and, if ip is cached, its entry say fn/entry when `take` accepts what they hold now.
+static void JitSetEntry(uint64_t ip, int32_t fn, int32_t entry, int32_t old_fn) {
+	// old_fn 0: only where no region is. Otherwise also over region old_fn.
+	struct AddrMapSlot* x = AddrMapAdd(&g_jit_index, ip);
+	if (x != NULL && (x->a <= 0 || (old_fn != 0 && x->a == old_fn))) {
+		x->a = fn;
+		x->b = entry;
+	}
+	struct JitEntry* e = JitFind(ip);
+	if (e != NULL && (e->fn <= 0 || (old_fn != 0 && e->fn == old_fn))) {
+		e->fn          = fn;
+		e->entry       = entry;
+		e->hits        = 0;
+		e->interpreted = 0;
+	}
 }
 
 void kyty_jit_add_entry(uint64_t ip, int32_t fn, int32_t entry) {
-	struct JitEntry* e = JitSlot(ip);
-	if (e->fn > 0 && e->ip != ip) {
-		return; // keep another address's region
-	}
-	if (e->ip == ip && e->fn > 0) {
-		return; // already enterable
-	}
-	e->ip          = ip;
-	e->fn          = fn;
-	e->entry       = entry;
-	e->hits        = 0;
-	e->interpreted = 0;
-}
-
-int kyty_jit_has_entry(uint64_t ip) {
-	const struct JitEntry* e = JitSlot(ip);
-	return e->ip == ip && e->fn > 0;
+	JitSetEntry(ip, fn, entry, 0); // another region's entry stays
 }
 
 int32_t kyty_jit_entry_fn(uint64_t ip) {
-	const struct JitEntry* e = JitSlot(ip);
-	return e->ip == ip && e->fn > 0 ? e->fn : 0;
+	const struct JitEntry* e = JitFind(ip);
+	if (e != NULL && e->fn > 0) {
+		return e->fn;
+	}
+	const struct AddrMapSlot* x = AddrMapFind(&g_jit_index, ip);
+	return x != NULL && x->a > 0 ? x->a : 0;
+}
+
+int kyty_jit_has_entry(uint64_t ip) {
+	return kyty_jit_entry_fn(ip) != 0;
 }
 
 void kyty_jit_replace_entry(uint64_t ip, int32_t old_fn, int32_t fn, int32_t entry) {
-	struct JitEntry* e = JitSlot(ip);
-	if (e->fn > 0 && !(e->ip == ip && e->fn == old_fn)) {
-		return; // another region's
-	}
-	e->ip          = ip;
-	e->fn          = fn;
-	e->entry       = entry;
-	e->hits        = 0;
-	e->interpreted = 0;
+	JitSetEntry(ip, fn, entry, old_fn);
 }
 
 int kyty_jit_interp(struct Machine* m) {
@@ -342,10 +449,11 @@ int kyty_jit_interp(struct Machine* m) {
 	return 0;
 }
 
-uint32_t kyty_cpu_interp_length(uint64_t ip) {
-	uint8_t  buf[15];
-	uint32_t n = 0;
-	// As many of the next 15 bytes as are mapped: those on this page, then the next page's.
+// Decodes the instruction at ip from as many of the next 15 bytes as are mapped: those on its
+// page, then the next page's.
+static int DecodeAt(uint64_t ip, struct XedDecodedInst* x) {
+	uint8_t        buf[15];
+	uint32_t       n     = 0;
 	const uint32_t left  = 4096 - (uint32_t)(ip & 4095);
 	const uint32_t first = left < sizeof(buf) ? left : (uint32_t)sizeof(buf);
 	if (CopyFromUser(g_cpu, buf, (i64)ip, first) == 0) {
@@ -354,8 +462,24 @@ uint32_t kyty_cpu_interp_length(uint64_t ip) {
 			n = sizeof(buf);
 		}
 	}
+	return n != 0 && DecodeInstruction(x, buf, n, XED_MODE_LONG) == 0 ? 0 : -1;
+}
+
+uint32_t kyty_cpu_insn_length(uint64_t ip, int* is_call) {
 	struct XedDecodedInst x;
-	if (n == 0 || DecodeInstruction(&x, buf, n, XED_MODE_LONG) != 0) {
+	if (DecodeAt(ip, &x) != 0) {
+		return 0;
+	}
+	if (is_call != NULL) {
+		const uint64_t rde = x.op.rde;
+		*is_call = Mopcode(rde) == 0x0e8 || (Mopcode(rde) == 0x0ff && ModrmReg(rde) == 2);
+	}
+	return x.length;
+}
+
+uint32_t kyty_cpu_interp_length(uint64_t ip) {
+	struct XedDecodedInst x;
+	if (DecodeAt(ip, &x) != 0) {
 		return 0;
 	}
 	switch (Mopcode(x.op.rde)) {
@@ -591,68 +715,71 @@ int kyty_cpu_run(uint64_t max_instructions, uint64_t* executed) {
 			}
 		}
 		if (g_jit_enabled) {
-			uint64_t         ip = m->ip;
-			struct JitEntry* e  = JitSlot(ip);
-			if (e->ip == ip) {
-				if (e->fn > 0) {
-					const int32_t fn = e->fn;
-					int           r  = ((JitFn)(uintptr_t)fn)(m, e->entry);
-					g_jit_calls++;
-					count            = count + (uint64_t)(r >> 1);
-					g_jit_translated += (uint64_t)(r >> 1);
-					if (g_jit_ind_exit.site != 0) {
-						// An indirect jump or call left the region: remember where it went. Once
-						// it keeps leaving, translate a new region around it with the targets it
-						// went to, from where it continues (the call's return address, or the
-						// jump's target), taking over this region's blocks there.
-						struct JitIndirect* s = RecordIndirect(g_jit_ind_exit.site, m->ip);
-						const uint64_t      from = g_jit_ind_exit.ret != 0 ? g_jit_ind_exit.ret : m->ip;
-						g_jit_ind_exit.site      = 0;
-						if (++s->exits == KYTY_JIT_IND_RETRANSLATE && s->rebuilds < KYTY_JIT_IND_REBUILDS) {
-							s->exits = 0;
-							s->rebuilds++;
-							const double t0 = emscripten_get_now();
-							if (kyty_jit_retranslate(fn, from)) {
-								g_jit_blocks++;
-							}
-							g_jit_compile_ms += emscripten_get_now() - t0;
+			const uint64_t   ip = m->ip;
+			struct JitEntry* e  = JitFind(ip);
+			if (e == NULL) {
+				e = JitTake(ip);
+			}
+			if (e->fn > 0) {
+				const int32_t fn = e->fn;
+				int           r  = ((JitFn)(uintptr_t)fn)(m, e->entry);
+				g_jit_calls++;
+				count            = count + (uint64_t)(r >> 1);
+				g_jit_translated += (uint64_t)(r >> 1);
+				if (g_jit_ind_exit.site != 0) {
+					// An indirect jump or call left the region: remember where it went. Once
+					// it keeps leaving, translate a new region around it with the targets it
+					// went to, from where it continues (the call's return address, or the
+					// jump's target), taking over this region's blocks there.
+					const uint64_t      site = g_jit_ind_exit.site;
+					struct JitIndirect* s    = RecordIndirect(site, m->ip);
+					const uint64_t      from = g_jit_ind_exit.ret != 0 ? g_jit_ind_exit.ret : m->ip;
+					g_jit_ind_exit.site      = 0;
+					struct AddrMapSlot* built = NULL;
+					if (++s->exits == KYTY_JIT_IND_RETRANSLATE &&
+					    (built = AddrMapAdd(&g_jit_rebuilt, site)) != NULL && built->a < KYTY_JIT_IND_REBUILDS) {
+						s->exits = 0;
+						built->a++;
+						const double t0 = emscripten_get_now();
+						if (kyty_jit_retranslate(fn, from)) {
+							g_jit_blocks++;
 						}
+						g_jit_compile_ms += emscripten_get_now() - t0;
 					}
-					if (g_pause.hit) { // a spin-wait: another thread's turn
-						g_pause.hit = 0;
-						break;
-					}
-					if ((r & 1) != 0) {
-						// The block stopped at an instruction it couldn't finish (TLB miss that
-						// faults or crosses a page); the interpreter runs it precisely.
-						g_jit_interpreted++;
-						ExecuteInstruction(m);
-						count = count + 1;
-					}
+				}
+				if (g_pause.hit) { // a spin-wait: another thread's turn
+					g_pause.hit = 0;
+					break;
+				}
+				if ((r & 1) != 0) {
+					// The block stopped at an instruction it couldn't finish (TLB miss that
+					// faults or crosses a page); the interpreter runs it precisely.
+					g_jit_interpreted++;
+					ExecuteInstruction(m);
+					count = count + 1;
+				}
+				continue;
+			}
+			if (e->fn == 0 && ++e->hits >= KYTY_JIT_HOT) {
+				const double  t0    = emscripten_get_now();
+				int32_t       entry = 0;
+				const int32_t fn    = kyty_jit_compile(ip, &entry);
+				g_jit_compile_ms += emscripten_get_now() - t0;
+				// Translating changes cache entries in place, so e is still ip's. The region's start
+				// is its own: had another region an entry here, the index would have given it.
+				e->fn    = fn > 0 ? fn : -1;
+				e->entry = fn > 0 ? entry : 0;
+				struct AddrMapSlot* x = AddrMapAdd(&g_jit_index, ip);
+				if (x != NULL) {
+					x->a = e->fn;
+					x->b = e->entry;
+				}
+				if (fn > 0) {
+					g_jit_blocks++;
 					continue;
 				}
-				if (e->fn == 0 && ++e->hits >= KYTY_JIT_HOT) {
-					const double  t0    = emscripten_get_now();
-					int32_t       entry = 0;
-					const int32_t fn    = kyty_jit_compile(ip, &entry);
-					g_jit_compile_ms += emscripten_get_now() - t0;
-					// The region's other blocks may have taken this slot: the start wins.
-					e->ip    = ip;
-					e->fn    = fn;
-					e->entry = entry;
-					if (e->fn > 0) {
-						g_jit_blocks++;
-						continue;
-					}
-					e->fn = -1;
-				}
-				e->interpreted++;
-			} else {
-				e->ip          = ip;
-				e->fn          = 0;
-				e->hits        = 1;
-				e->interpreted = 1;
 			}
+			e->interpreted++;
 			g_jit_interpreted++;
 		}
 		const uint64_t at = m->ip;
