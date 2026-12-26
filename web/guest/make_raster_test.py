@@ -5,8 +5,9 @@ Colour targets 0 and 1 (64x64 linear RGBA8 at RT0 and RT1, CB_TARGET_MASK / CB_S
 SPI_SHADER_COL_FORMAT 32_ABGR for both) share a 32-bit float depth buffer with 8-bit stencil.
 The triangle is the one make_draw_test.py draws.
 
-1: clears depth and stencil (DB_RENDER_CONTROL), with the generic scissor limited to x < 32,
-   stencil ALWAYS / REPLACE with reference 1, draws red 0.25 to target 0 only.
+0: clears depth and stencil (DB_RENDER_CONTROL), writing no colour.
+1: the generic scissor limited to x < 32, stencil ALWAYS / REPLACE with reference 1, draws red
+   0.25 to target 0 only.
 2: full scissor, stencil EQUAL 1 (no writes), a pixel shader exporting red 1.0 to MRT0 and
    green 1.0 to MRT1.
 
@@ -63,7 +64,7 @@ def main():
         dcb += pm4(0x69, [0x390 + i, hi(rt)])
         dcb += pm4(0x69, [0x3B0 + i, ((SIZE - 1) << 14) | (SIZE - 1)])
         dcb += pm4(0x69, [0x3B8 + i, 0])
-    dcb += pm4(0x69, [0x8E, 0xFF, 0xFF])                           # CB_TARGET_MASK, CB_SHADER_MASK
+    dcb += pm4(0x69, [0x8E, 0, 0xFF])                              # CB_TARGET_MASK, CB_SHADER_MASK
     dcb += pm4(0x69, [0x202, 1 << 4])                              # CB_COLOR_CONTROL: normal
     h = SIZE / 2
     dcb += pm4(0x69, [0x10F, f32(h), f32(h), f32(-h), f32(h), f32(1.0), f32(0.0)])
@@ -74,17 +75,19 @@ def main():
     dcb += pm4(0x69, [0xA, 0, f32(1.0)])                           # DB_STENCIL_CLEAR, DB_DEPTH_CLEAR
     dcb += pm4(0x79, [0x242, 4])                                   # VGT_PRIMITIVE_TYPE: tri list
     ALWAYS, EQUAL, REPLACE_TEST = 7, 2, 3
-    # 1: generic scissor x < 32 (TL with WINDOW_OFFSET_DISABLE), clear depth and stencil,
-    # stencil ALWAYS with zpass REPLACE_TEST, reference 1, masks 0xFF; red 0.25 to target 0.
-    dcb += pm4(0x69, [0x90, 1 << 31, 32 | (SIZE << 16)])           # PA_SC_GENERIC_SCISSOR_TL/BR
     dcb += pm4(0x69, [0x0, 3])                                     # DB_RENDER_CONTROL: clear Z and S
+    dcb += pm4(0x2D, [3, 2])                                       # DRAW_INDEX_AUTO
+    # 1: generic scissor x < 32 (TL with WINDOW_OFFSET_DISABLE), stencil ALWAYS with zpass
+    # REPLACE_TEST, reference 1, masks 0xFF; red 0.25 to target 0.
+    dcb += pm4(0x69, [0x0, 0])
+    dcb += pm4(0x69, [0x8E, 0xFF])
+    dcb += pm4(0x69, [0x90, 1 << 31, 32 | (SIZE << 16)])           # PA_SC_GENERIC_SCISSOR_TL/BR
     dcb += pm4(0x69, [0x200, 1 | (ALWAYS << 8)])                   # DB_DEPTH_CONTROL: stencil only
     dcb += pm4(0x69, [0x10B, REPLACE_TEST << 4])                   # DB_STENCIL_CONTROL
     dcb += pm4(0x69, [0x10C, 1 | (0xFF << 8) | (0xFF << 16) | (1 << 24)])  # DB_STENCILREFMASK
-    dcb += pm4(0x2D, [3, 2])                                       # DRAW_INDEX_AUTO
+    dcb += pm4(0x2D, [3, 2])
     # 2: full scissor, stencil EQUAL 1 without writes, red and green 1.0 to targets 0 and 1.
     dcb += pm4(0x69, [0x90, 1 << 31, 0x4000 | (0x4000 << 16)])
-    dcb += pm4(0x69, [0x0, 0])
     dcb += pm4(0x69, [0x200, 1 | (EQUAL << 8)])
     dcb += pm4(0x69, [0x10B, 0])
     dcb += pm4(0x69, [0x10C, 1 | (0xFF << 8)])
@@ -99,7 +102,7 @@ def main():
     a.rip(b"\xff\x15", DATA)                                       # call sceAgcDriverSubmitDcb
     a.emit(b"\x48\x83\xc4\x08\xc3")
 
-    data = bytearray(RT1 - DATA + SIZE * SIZE * 4)
+    data = bytearray(RT0 - DATA)  # the targets only ever hold GPU data
     def put(off, words):
         raw = struct.pack(f"<{len(words)}I", *words)
         data[off - DATA:off - DATA + len(raw)] = raw

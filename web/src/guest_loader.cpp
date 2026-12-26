@@ -11,6 +11,7 @@
 #include "loader/elf.h"
 
 #include <emscripten/bind.h>
+#include <emscripten/em_js.h>
 #include <emscripten/val.h>
 
 #include <algorithm>
@@ -2176,118 +2177,113 @@ emscripten::val GuestState() {
 	return arr;
 }
 
-// Draws the game's command buffers recorded since the last call (see WebHle::DrawRecord).
-emscripten::val TakeDraws() {
-	std::vector<WebHle::DrawRecord> draws;
-	WebHle::TakeDraws(&draws);
-	auto out = emscripten::val::array();
-	const auto u32s = [](const uint32_t* p, size_t n) {
-		return emscripten::val(emscripten::typed_memory_view(n, p)).call<emscripten::val>("slice");
+// --- Draws ---
+// The page gets records as objects whose properties read a copy of the records' memory when they
+// are asked for: a frame can have thousands of draws of a few hundred numbers each, of which it
+// needs some.
+
+// name:offset in DWORDs:type:count, for each property: u, i and f are 32-bit numbers (typed arrays
+// when there is more than one), a is a 64-bit address, as a number.
+template <typename T>
+std::string RecordProperty(const char* name, size_t offset, size_t size) {
+	using Element    = std::remove_all_extents_t<T>;
+	const char  type = std::is_same_v<Element, uint64_t> ? 'a' : std::is_same_v<Element, float> ? 'f' : std::is_same_v<Element, int32_t> ? 'i' : 'u';
+	static_assert(sizeof(Element) == 8 || sizeof(Element) == 4);
+	return std::string(name) + ":" + std::to_string(offset / 4) + ":" + type + ":" + std::to_string(size / sizeof(Element)) + ";";
+}
+#define PROPERTY(record, member, name) RecordProperty<decltype(record::member)>(name, offsetof(record, member), sizeof(record::member))
+
+const std::string& TargetLayout() {
+	using T = WebHle::ColorTarget;
+	static const std::string layout =
+	    PROPERTY(T, base, "base") + PROPERTY(T, width, "width") + PROPERTY(T, height, "height") + PROPERTY(T, depth, "depth") +
+	    PROPERTY(T, levels, "levels") + PROPERTY(T, level, "level") + PROPERTY(T, layer, "layer") + PROPERTY(T, layers, "layers") +
+	    PROPERTY(T, info, "info") + PROPERTY(T, attrib, "attrib") + PROPERTY(T, attrib3, "attrib3") + PROPERTY(T, blend, "blend") +
+	    PROPERTY(T, volume, "volume") + PROPERTY(T, meta_kind, "metaKind") + PROPERTY(T, meta_size, "metaSize") +
+	    PROPERTY(T, meta_slices, "metaSlices") + PROPERTY(T, meta_base, "metaBase") + PROPERTY(T, meta_alpha_msb, "metaAlphaMsb") +
+	    PROPERTY(T, clear_word, "clearWord");
+	return layout;
+}
+
+const std::string& DrawLayout() {
+	using D = WebHle::DrawRecord;
+	static const std::string layout =
+	    PROPERTY(D, kind, "kind") + PROPERTY(D, id, "id") +
+	    // Draws, and dispatches as csAddr and csUserData.
+	    PROPERTY(D, vs_addr, "vsAddr") + PROPERTY(D, vs_addr, "csAddr") + PROPERTY(D, ps_addr, "psAddr") +
+	    PROPERTY(D, vs_user_data, "vsUserData") + PROPERTY(D, vs_user_data, "csUserData") + PROPERTY(D, ps_user_data, "psUserData") +
+	    PROPERTY(D, vertex_count, "vertexCount") + PROPERTY(D, instance_count, "instanceCount") + PROPERTY(D, index_addr, "indexAddr") +
+	    PROPERTY(D, index_type, "indexType") + PROPERTY(D, index_offset, "indexOffset") + PROPERTY(D, reset_control, "resetControl") +
+	    PROPERTY(D, reset_index, "resetIndex") + PROPERTY(D, prim_type, "primType") +
+	    PROPERTY(D, ps_in_control, "psInControl") + PROPERTY(D, ps_input_ena, "psInputEna") + PROPERTY(D, ps_input_addr, "psInputAddr") +
+	    PROPERTY(D, ps_input_cntl, "psInputCntl") + PROPERTY(D, shader_control, "shaderControl") + PROPERTY(D, shader_mask, "shaderMask") +
+	    PROPERTY(D, col_format, "colFormat") + PROPERTY(D, color_outputs, "colorOutputs") + PROPERTY(D, pixel_active, "pixelActive") +
+	    PROPERTY(D, target_mask, "targetMask") + PROPERTY(D, color_control, "colorControl") + PROPERTY(D, blend_const, "blendConst") +
+	    PROPERTY(D, viewport, "viewport") + PROPERTY(D, clip_control, "clipControl") + PROPERTY(D, mode_control, "modeControl") +
+	    PROPERTY(D, depth_bias_format, "depthBiasFormat") + PROPERTY(D, depth_bias, "depthBias") + PROPERTY(D, scissor, "scissor") +
+	    PROPERTY(D, aa_config, "aaConfig") +
+	    PROPERTY(D, depth_control, "depthControl") + PROPERTY(D, render_control, "renderControl") +
+	    PROPERTY(D, render_override, "renderOverride") + PROPERTY(D, depth_view, "depthView") + PROPERTY(D, z_info, "zInfo") +
+	    PROPERTY(D, z_write_base, "zWriteBase") + PROPERTY(D, z_read_base, "zReadBase") + PROPERTY(D, htile_base, "htileBase") +
+	    PROPERTY(D, depth_width, "depthWidth") + PROPERTY(D, depth_height, "depthHeight") + PROPERTY(D, depth_clear, "depthClear") +
+	    PROPERTY(D, depth_bounds, "depthBounds") + PROPERTY(D, stencil_info, "stencilInfo") +
+	    PROPERTY(D, stencil_control, "stencilControl") + PROPERTY(D, stencil_ref_mask, "stencilRefMask") +
+	    PROPERTY(D, stencil_ref_mask_bf, "stencilRefMaskBf") + PROPERTY(D, stencil_clear, "stencilClear") +
+	    PROPERTY(D, stencil_write_base, "stencilWriteBase") + PROPERTY(D, stencil_read_base, "stencilReadBase") +
+	    PROPERTY(D, groups, "groups") + PROPERTY(D, threads, "threads") + PROPERTY(D, cs_rsrc2, "csRsrc2") + PROPERTY(D, initiator, "initiator") +
+	    PROPERTY(D, indirect_args, "indirectArgs") + PROPERTY(D, indirect_count_addr, "indirectCountAddr") +
+	    PROPERTY(D, indirect_count, "indirectCount") + PROPERTY(D, indirect_stride, "indirectStride") + PROPERTY(D, indirect_regs, "indirectRegs") +
+	    PROPERTY(D, primitive_shader, "primitiveShader") + PROPERTY(D, shader_stages, "shaderStages") + PROPERTY(D, gs_rsrc2, "gsRsrc2") +
+	    PROPERTY(D, vs_out_cntl, "vsOutCntl") +
+	    PROPERTY(D, memory_op, "op") + PROPERTY(D, memory_dst, "dst") + PROPERTY(D, memory_src, "src") + PROPERTY(D, memory_size, "size") +
+	    PROPERTY(D, memory_fill, "fill") + PROPERTY(D, memory_value, "value");
+	return layout;
+}
+#undef PROPERTY
+
+// An array of `count` objects for the records at `records`, with the properties of `layout`, and
+// `targets`: the draw's eight colour targets, from DWORD `targets_at` on.
+EM_JS(emscripten::EM_VAL, kyty_draw_objects, (const void* records, uint32_t count, uint32_t record_size, const char* layout,
+                                              const char* target_layout, uint32_t targets_at, uint32_t target_size), {
+	const define = (text) => {
+		class GuestRecord {
+			constructor(memory, at) {
+				Object.defineProperties(this, { memory: { value: memory }, at: { value: at } });
+			}
+		}
+		for (const property of text.split(";")) {
+			if (!property) continue;
+			const [name, offset, type, length] = property.split(":");
+			const from = Number(offset), n = Number(length);
+			const get = type == "a" ? function() { return this.memory.u[this.at + from] + this.memory.u[this.at + from + 1] * 4294967296; }
+				: n > 1 ? function() { return this.memory[type].subarray(this.at + from, this.at + from + n); }
+				: function() { return this.memory[type][this.at + from]; };
+			Object.defineProperty(GuestRecord.prototype, name, { get, enumerable: true });
+		}
+		return GuestRecord;
 	};
-	for (const auto& d: draws) {
-		auto o = emscripten::val::object();
-		o.set("kind", d.kind);
-		if (d.kind == 2) {
-			o.set("op", d.memory_op);
-			o.set("dst", static_cast<double>(d.memory_dst));
-			o.set("src", static_cast<double>(d.memory_src));
-			o.set("size", d.memory_size);
-			o.set("zero", d.memory_zero);
-			out.call<void>("push", o);
-			continue;
-		}
-		if (d.kind == 1) {
-			o.set("csAddr", static_cast<double>(d.vs_addr));
-			o.set("csUserData", u32s(d.vs_user_data, 16));
-			o.set("groups", u32s(d.groups, 3));
-			o.set("threads", u32s(d.threads, 3));
-			o.set("csRsrc2", d.cs_rsrc2);
-			o.set("initiator", d.initiator);
-			o.set("indirectArgs", static_cast<double>(d.indirect_args));
-			out.call<void>("push", o);
-			continue;
-		}
-		o.set("vsAddr", static_cast<double>(d.vs_addr));
-		o.set("psAddr", static_cast<double>(d.ps_addr));
-		o.set("vsUserData", u32s(d.vs_user_data, 32));
-		o.set("psUserData", u32s(d.ps_user_data, 32));
-		o.set("vertexCount", d.vertex_count);
-		o.set("instanceCount", d.instance_count);
-		o.set("indexAddr", static_cast<double>(d.index_addr));
-		o.set("indexType", d.index_type);
-		o.set("primType", d.prim_type);
-		o.set("psInControl", d.ps_in_control);
-		o.set("psInputEna", d.ps_input_ena);
-		o.set("psInputAddr", d.ps_input_addr);
-		o.set("psInputCntl", u32s(d.ps_input_cntl, 32));
-		o.set("rtBase", static_cast<double>(d.rt_base));
-		o.set("rtWidth", d.rt_width);
-		o.set("rtHeight", d.rt_height);
-		o.set("rtInfo", d.rt_info);
-		o.set("rtAttrib3", d.rt_attrib3);
-		o.set("viewport", emscripten::val(emscripten::typed_memory_view(6, d.viewport)).call<emscripten::val>("slice"));
-		o.set("blend0", d.blend0);
-		o.set("blendConst", emscripten::val(emscripten::typed_memory_view(4, d.blend_const)).call<emscripten::val>("slice"));
-		o.set("targetMask", d.target_mask);
-		o.set("colorControl", d.color_control);
-		o.set("modeCntl", d.mode_cntl);
-		o.set("depthControl", d.depth_control);
-		o.set("renderControl", d.render_control);
-		o.set("zInfo", d.z_info);
-		o.set("zReadBase", static_cast<double>(d.z_read_base));
-		o.set("zWriteBase", static_cast<double>(d.z_write_base));
-		o.set("depthWidth", d.depth_width);
-		o.set("depthHeight", d.depth_height);
-		o.set("depthClear", d.depth_clear);
-		auto targets = emscripten::val::array();
-		for (int i = 0; i < 8; ++i) {
-			auto t = emscripten::val::object();
-			t.set("base", static_cast<double>(d.mrt_base[i]));
-			t.set("width", d.mrt_width[i]);
-			t.set("height", d.mrt_height[i]);
-			t.set("info", d.mrt_info[i]);
-			t.set("attrib3", d.mrt_attrib3[i]);
-			t.set("blend", d.mrt_blend[i]);
-			targets.call<void>("push", t);
-		}
-		o.set("targets", targets);
-		o.set("targetMaskAll", d.target_mask_all);
-		o.set("shaderMask", d.shader_mask);
-		o.set("colFormat", d.col_format);
-		o.set("stencilInfo", d.stencil_info);
-		o.set("stencilControl", d.stencil_control);
-		o.set("stencilRefMask", d.stencil_ref_mask);
-		o.set("stencilRefMaskBf", d.stencil_ref_mask_bf);
-		o.set("stencilClear", d.stencil_clear);
-		o.set("stencilWriteBase", static_cast<double>(d.stencil_write_base));
-		o.set("scissor", emscripten::val(emscripten::typed_memory_view(4, d.scissor)).call<emscripten::val>("slice"));
-		// Primitive (NGG) shader state, as gpu_web.mjs passes it to compileShader's mesh option.
-		auto ngg = emscripten::val::object();
-		ngg.set("stages", d.shader_stages);
-		ngg.set("rsrc1", d.gs_rsrc1);
-		ngg.set("rsrc2", d.gs_rsrc2);
-		ngg.set("primType", d.prim_type);
-		ngg.set("geCntl", d.ge_cntl);
-		ngg.set("maxOutput", d.ge_max_output);
-		ngg.set("subgroups", d.ngg_subgrp_cntl);
-		ngg.set("outPrimType", d.gs_out_prim_type);
-		ngg.set("maxVertOut", d.gs_max_vert_out);
-		ngg.set("primitiveId", d.primitive_id_en);
-		ngg.set("provokingLast", (d.mode_cntl >> 19u) & 1u);
-		ngg.set("userVgprEn", d.ge_user_vgpr_en);
-		ngg.set("vsOutCntl", d.vs_out_cntl);
-		ngg.set("type", d.vs_type);
-		o.set("ngg", ngg);
-		o.set("indirectArgs", static_cast<double>(d.indirect_args));
-		if (d.indirect_args != 0) {
-			o.set("indirectCount", d.indirect_count);
-			o.set("indirectCountAddr", static_cast<double>(d.indirect_count_addr));
-			o.set("indirectStride", d.indirect_stride);
-			o.set("indirectRegs", u32s(d.indirect_regs, 4));
-		}
-		out.call<void>("push", o);
+	if (!Module.kytyDrawRecord) {
+		const Target = define(UTF8ToString(target_layout)), Draw = Module.kytyDrawRecord = define(UTF8ToString(layout));
+		Object.defineProperty(Draw.prototype, "targets", { enumerable: true, get() {
+			const targets = [];
+			for (let i = 0; i < 8; i++) targets.push(new Target(this.memory, this.at + targets_at + i * target_size / 4));
+			Object.defineProperty(this, "targets", { value: targets });
+			return targets;
+		} });
 	}
-	return out;
+	const start = records >>> 0, out = [];
+	const buffer = HEAPU8.slice(start, start + count * record_size).buffer;
+	const memory = { u: new Uint32Array(buffer), i: new Int32Array(buffer), f: new Float32Array(buffer) };
+	for (let i = 0; i < count; i++) out.push(new Module.kytyDrawRecord(memory, i * record_size / 4));
+	return Emval.toHandle(out);
+});
+
+// The draws, dispatches and memory operations of the game's command buffers since the last call.
+emscripten::val TakeDraws() {
+	const auto& draws = WebHle::TakeDraws();
+	return emscripten::val::take_ownership(kyty_draw_objects(
+	    draws.data(), draws.size(), sizeof(WebHle::DrawRecord), DrawLayout().c_str(), TargetLayout().c_str(),
+	    offsetof(WebHle::DrawRecord, targets) / 4, sizeof(WebHle::ColorTarget)));
 }
 
 // Memory operations takeDraws() gave (kind 2), see hle_kernel.h. `bytes` is a Uint8Array or null.

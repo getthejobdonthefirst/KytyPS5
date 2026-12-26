@@ -16,7 +16,7 @@ import shutil
 import sys
 
 PAGES = {"run.html": "index.html", "index.html": "inspector.html", "gpu.html": "gpu.html"}
-MODULES = ["gpu_web.mjs", "audio_web.mjs", "spirv_to_wgsl.mjs"]
+MODULES = ["gpu_web.mjs", "draw_state.mjs", "audio_web.mjs", "spirv_to_wgsl.mjs"]
 FILES = ["kyty_web.js", "kyty_web.wasm", "spirv_to_wgsl.wasm", "kyty_nids.json"]
 
 

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "graphics/guest_gpu/gpu_defs.h"
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -45,5 +47,15 @@ void SetTextureCompression(bool bc, bool bc_3d);
 bool ReadTexture(const uint32_t* words, TextureData& out, int shader_dimension = 0);
 // The WebGPU format ReadTexture gives the T#'s texels, or "" for formats it can't read.
 std::string TextureFormatName(const uint32_t* words);
+
+// What a colour target is drawn as (TextureGetRenderTargetFormat in textureCommon.cpp).
+struct TargetFormat {
+	const char* name = ""; // the WebGPU format, "" for ones it has no equal of
+	// Which of the exported channels each channel of that format stores.
+	Libs::Graphics::Prospero::ColorComponentMapping mapping;
+	// Which of the guest's stored channels it is.
+	Libs::Graphics::Prospero::ColorComponentMapping storage;
+};
+TargetFormat ColorTargetFormat(uint32_t info); // of CB_COLORn_INFO
 
 } // namespace KytyWeb

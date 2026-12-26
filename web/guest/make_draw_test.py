@@ -3,10 +3,10 @@
 
 The DCB sets the vertex (NGG, SPI_SHADER_PGM_*_ES) and pixel shader addresses and user data with
 SET_SH_REG, the pixel inputs, colour target 0 (64x64 linear RGBA8 at RT), a depth buffer and
-viewport with SET_CONTEXT_REG, the primitive type with SET_UCONFIG_REG, then three draws that
-exercise depth testing and blending (red ends at 1.0 only if both work) and a RELEASE_MEM label.
-A fourth draw copies RT into RT2 by sampling it as a texture. After the submit it registers RT2
-as a VideoOut buffer and flips to it. The shaders are hand-assembled RDNA2 (the same as web/src/gpu_web.mjs's
+viewport with SET_CONTEXT_REG, the primitive type with SET_UCONFIG_REG, then a draw that clears
+the depth buffer, three that exercise depth testing and blending (red ends at 1.0 only if both
+work) and one that copies RT into RT2 by sampling it as a texture, and a RELEASE_MEM label.
+After the submit it registers RT2 as a VideoOut buffer and flips to it. The shaders are hand-assembled RDNA2 (the same as web/src/gpu_web.mjs's
 TestShaders.vertex and pixelConstant): the pixel shader reads red = 0.75 from a constant buffer
 whose V# is in its user data. tests/draw_test.mjs checks the recorded draw; run.html renders it.
 
@@ -122,7 +122,7 @@ def main():
     # 0x1C5 (MRT0 exported as 32-bit floats), CB_COLOR_CONTROL 0x202 (normal), and a 32-bit
     # float depth buffer: DB_Z_INFO 0x10, DB_Z_READ/WRITE_BASE 0x12/0x14 (HI 0x1A/0x1C),
     # DB_DEPTH_SIZE_XY 0x7, DB_DEPTH_CLEAR 0xB.
-    dcb += pm4(0x69, [0x8E, 0xF, 0xF])                                                  # CB_TARGET_MASK, CB_SHADER_MASK
+    dcb += pm4(0x69, [0x8E, 0, 0xF])                                                    # CB_TARGET_MASK, CB_SHADER_MASK
     dcb += pm4(0x69, [0x1C5, 9])                                                        # SPI_SHADER_COL_FORMAT: 32_ABGR
     dcb += pm4(0x69, [0x202, 1 << 4])
     dcb += pm4(0x69, [0x10, 3])
@@ -135,12 +135,15 @@ def main():
     # DB_DEPTH_CONTROL 0x200: Z enable (bit 1), Z write (bit 2), ZFUNC bits 4-6.
     # CB_BLEND0_CONTROL 0x1E0: src bits 0-4, op bits 5-7, dst bits 8-12, enable bit 30.
     LESS, LEQUAL = 1, 3
-    # 1: clear depth to 1.0 (DB_RENDER_CONTROL 0x0) and draw 0.75 red with depth 0.
+    # 0: clear depth to 1.0 (DB_RENDER_CONTROL 0x0). No colour is written, so no pixel shader runs.
     dcb += pm4(0x69, [0x0, 1])
-    dcb += pm4(0x69, [0x200, 2 | 4 | (LESS << 4)])
     dcb += pm4(0x2D, [3, 2])                                                            # DRAW_INDEX_AUTO
-    # 2: depth LESS fails at equal depth; had it passed, src - dst would make the triangle black.
+    # 1: draw 0.75 red with depth 0.
     dcb += pm4(0x69, [0x0, 0])
+    dcb += pm4(0x69, [0x8E, 0xF])
+    dcb += pm4(0x69, [0x200, 2 | 4 | (LESS << 4)])
+    dcb += pm4(0x2D, [3, 2])
+    # 2: depth LESS fails at equal depth; had it passed, src - dst would make the triangle black.
     dcb += pm4(0x69, [0x200, 2 | (LESS << 4)])
     dcb += pm4(0x69, [0x1E0, (1 << 30) | 1 | (1 << 5) | (1 << 8)])
     dcb += pm4(0x2D, [3, 2])
@@ -184,7 +187,7 @@ def main():
     a.rip(call, GOT["U46NwOiJpys"])
     a.emit(b"\x41\x5c\xc3")                                                           # pop r12; ret
 
-    data = bytearray(RT - DATA + SIZE * SIZE * 4)
+    data = bytearray(RT - DATA)  # the targets only ever hold GPU data
     def put(off, words):
         raw = struct.pack(f"<{len(words)}I", *words)
         data[off - DATA:off - DATA + len(raw)] = raw

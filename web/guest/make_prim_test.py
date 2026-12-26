@@ -63,6 +63,49 @@ VERTEX = [
     exp0(32, 0xf, False), exp1(5, 6, 7, 4), exp0(12, 0xf), exp1(1, 2, 3, 4), END]
 
 
+def submit_and_flip():
+    """x86 code: submit the command buffer, flip to the target (VideoOut open, RegisterBuffers2,
+    SubmitFlip), spin on the label, exit with 77 (as make_ngg_test.py)."""
+    call = b"\xff\x15"
+    a = Asm()
+    a.emit(b"\x41\x54")                                                     # push r12
+    a.rip(b"\x48\x8d\x3d", PACKET)                                          # lea rdi, [packet]
+    a.rip(call, GOT["UglJIZjGssM"])
+    a.emit(b"\x31\xff\x31\xf6\x31\xd2\x31\xc9")                             # zero edi, esi, edx, ecx
+    a.rip(call, GOT["Up36PTk687E"])
+    a.emit(b"\x49\x89\xc4")                                                 # mov r12, rax
+    a.emit(b"\x44\x89\xe7\x31\xf6\x31\xd2")                                 # mov edi, r12d; xor esi; xor edx
+    a.rip(b"\x48\x8d\x0d", BUFS)                                            # lea rcx, [bufs]
+    a.emit(b"\x41\xb8\x01\x00\x00\x00")                                     # mov r8d, 1
+    a.rip(b"\x4c\x8d\x0d", ATTR)                                            # lea r9, [attr]
+    a.emit(b"\x6a\x00\x6a\x00")                                             # push 0; push 0
+    a.rip(call, GOT["rKBUtgRrtbk"])
+    a.emit(b"\x48\x83\xc4\x10")                                             # add rsp, 16
+    a.emit(b"\x44\x89\xe7\x31\xf6\xba\x01\x00\x00\x00\x31\xc9")              # edi = handle, esi = 0, edx = 1, ecx = 0
+    a.rip(call, GOT["U46NwOiJpys"])
+    a.label("wait")
+    a.rip(b"\x8b\x05", LABEL)                                               # mov eax, [label]
+    a.emit(b"\x85\xc0")                                                     # test eax, eax
+    a.rip(b"\x0f\x84", "wait")                                              # jz wait
+    a.emit(b"\xbf\x4d\x00\x00\x00\x41\x5c\xc3")                             # mov edi, 77; pop r12; ret
+    return a.build()
+
+
+def write_program(out, dcb, dcb_at, target, size, pieces):
+    """The program with its command buffer at dcb_at, a size x size target to flip to, and pieces of
+    data at their offsets."""
+    end = max([dcb_at + 4 * len(dcb)] + [at + len(raw) for at, raw in pieces])
+    data = bytearray(end - DATA)
+    for at, raw in [(PACKET, struct.pack("<QII", BASE + dcb_at, len(dcb), 0)), (dcb_at, struct.pack(f"<{len(dcb)}I", *dcb)),
+                    (BUFS, struct.pack("<Q", target)), (ATTR, struct.pack("<IIIIIIQQ", 0, 0, 0, size, size, size, 0, 0x80002200)), *pieces]:
+        data[at - DATA:at - DATA + len(raw)] = raw
+    write_elf(os.path.join(out, "eboot.bin"), 0xFE10, CODE, submit_and_flip(), bytes(data),
+              libs=[("IMPORT_LIB", i, name) for i, name in enumerate(LIBS)],
+              modules=[("NEEDED_MODULE", i, name) for i, name in enumerate(LIBS)],
+              symbols=[(f"{nid}#{'AB'[lib]}#{'AB'[lib]}", 0, 2) for nid, lib in IMPORTS],
+              jmprel=[(GOT[nid], i + 1) for i, (nid, _) in enumerate(IMPORTS)])
+
+
 def main():
     out = sys.argv[1]
     os.makedirs(out, exist_ok=True)
@@ -113,52 +156,13 @@ def main():
     label = a_(LABEL)
     dcb += pm4(0x49, [0x14, (2 << 29), label & 0xffffffff, label >> 32, 1, 0, 0])  # RELEASE_MEM label = 1
 
-    # Submit, flip to the target (VideoOut open, RegisterBuffers2, SubmitFlip), spin on the
-    # label, exit with 77 (as make_ngg_test.py).
-    call = b"\xff\x15"
-    a = Asm()
-    a.emit(b"\x41\x54")                                                     # push r12
-    a.rip(b"\x48\x8d\x3d", PACKET)                                          # lea rdi, [packet]
-    a.rip(call, GOT["UglJIZjGssM"])
-    a.emit(b"\x31\xff\x31\xf6\x31\xd2\x31\xc9")                             # zero edi, esi, edx, ecx
-    a.rip(call, GOT["Up36PTk687E"])
-    a.emit(b"\x49\x89\xc4")                                                 # mov r12, rax
-    a.emit(b"\x44\x89\xe7\x31\xf6\x31\xd2")                                 # mov edi, r12d; xor esi; xor edx
-    a.rip(b"\x48\x8d\x0d", BUFS)                                            # lea rcx, [bufs]
-    a.emit(b"\x41\xb8\x01\x00\x00\x00")                                     # mov r8d, 1
-    a.rip(b"\x4c\x8d\x0d", ATTR)                                            # lea r9, [attr]
-    a.emit(b"\x6a\x00\x6a\x00")                                             # push 0; push 0
-    a.rip(call, GOT["rKBUtgRrtbk"])
-    a.emit(b"\x48\x83\xc4\x10")                                             # add rsp, 16
-    a.emit(b"\x44\x89\xe7\x31\xf6\xba\x01\x00\x00\x00\x31\xc9")              # edi = handle, esi = 0, edx = 1, ecx = 0
-    a.rip(call, GOT["U46NwOiJpys"])
-    a.label("wait")
-    a.rip(b"\x8b\x05", LABEL)                                               # mov eax, [label]
-    a.emit(b"\x85\xc0")                                                     # test eax, eax
-    a.rip(b"\x0f\x84", "wait")                                              # jz wait
-    a.emit(b"\xbf\x4d\x00\x00\x00\x41\x5c\xc3")                             # mov edi, 77; pop r12; ret
-
-    data = bytearray(VS - DATA + 0x100)
-
-    def put(off, raw):
-        data[off - DATA:off - DATA + len(raw)] = raw
-    put(PACKET, struct.pack("<QII", BASE + DCB, len(dcb), 0))
-    put(DCB, struct.pack(f"<{len(dcb)}I", *dcb))
-    put(BUFS, struct.pack("<Q", rt))
-    put(ATTR, struct.pack("<IIIIIIQQ", 0, 0, 0, SIZE, SIZE, SIZE, 0, 0x80002200))
-    for where, code in ((VS, VERTEX), (PS, PIXEL)):
-        assert 4 * len(code) <= 0x100, (where, len(code))
-        put(where, struct.pack(f"<{len(code)}I", *code))
-    put(INDEX16, struct.pack(f"<{len(RECTS)}H", *RECTS))
-    put(INDEX16 + 0x10, struct.pack(f"<{len(QUAD)}H", *QUAD))
-    put(INDEX8, bytes(QUADS8))
-    put(INDEX8 + 0x10, bytes(TRIS8))
+    for code in (VERTEX, PIXEL):
+        assert 4 * len(code) <= 0x100, len(code)
     assert DCB + 4 * len(dcb) <= PS
-    write_elf(os.path.join(out, "eboot.bin"), 0xFE10, CODE, a.build(), bytes(data),
-              libs=[("IMPORT_LIB", i, name) for i, name in enumerate(LIBS)],
-              modules=[("NEEDED_MODULE", i, name) for i, name in enumerate(LIBS)],
-              symbols=[(f"{nid}#{'AB'[lib]}#{'AB'[lib]}", 0, 2) for nid, lib in IMPORTS],
-              jmprel=[(GOT[nid], i + 1) for i, (nid, _) in enumerate(IMPORTS)])
+    words = lambda code: struct.pack(f"<{len(code)}I", *code)  # noqa: E731
+    halves = lambda indices: struct.pack(f"<{len(indices)}H", *indices)  # noqa: E731
+    write_program(out, dcb, DCB, rt, SIZE, [(VS, words(VERTEX)), (PS, words(PIXEL)), (INDEX16, halves(RECTS)), (INDEX16 + 0x10, halves(QUAD)),
+                                            (INDEX8, bytes(QUADS8)), (INDEX8 + 0x10, bytes(TRIS8))])
 
 
 if __name__ == "__main__":

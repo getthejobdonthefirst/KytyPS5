@@ -298,9 +298,35 @@ bool ProgramAddressRegister(uint8_t type, uint32_t* lo) {
 	}
 }
 
+// ShaderProgramSize in shader.cpp: a shader's code in bytes, without the footer after it.
+uint32_t ProgramSize(uint64_t code, uint32_t size) {
+	constexpr uint32_t kFooter = 0x30;
+	uint32_t           footer[kFooter / 4];
+	if (size < kFooter || kyty_cpu_read(code + size - kFooter, footer, kFooter) != 0) return size;
+	const uint32_t end = ((footer[5] + 15u) & ~15u) + footer[6];
+	return std::memcmp(footer, "barefoot", 8) == 0 && footer[4] == 1 && footer[5] != 0 && end % 4 == 0 && end <= size - kFooter
+	           ? end
+	           : size;
+}
+
+// What the page needs to know of a shader to compile it (ShaderMappedData in shader.cpp).
+ShaderProgram DescribeProgram(const GuestShader& h) {
+	ShaderProgram program {.type           = h.type,
+	                       .code_size      = ProgramSize(h.code, h.shader_size),
+	                       .scratch_dwords = h.scratch_size_dw_per_thread};
+	if (h.type == static_cast<uint8_t>(ShaderBinaryType::kPs)) {
+		// ShaderSemantic: is_f16 is bits 20-21, is_custom bit 24.
+		for (uint32_t i = 0; i < h.num_input_semantics && i < 32; ++i) {
+			const uint32_t semantic = Read32(h.input_semantics + 4ull * i);
+			if ((semantic & 0x1000000u) != 0 && (semantic & 0x300000u) == 0) program.custom_inputs |= 1u << i;
+		}
+	}
+	return program;
+}
+
 // patch_program_address_register: the program address registers hold the code's offset from the
 // header; this adds the code's address.
-uint32_t PatchProgramAddress(Regs& regs, uint8_t type, uint64_t base) {
+uint32_t PatchProgramAddress(Regs& regs, uint8_t type, uint64_t base, const ShaderProgram& program) {
 	uint32_t lo = 0;
 	if (!ProgramAddressRegister(type, &lo)) return kOk;
 	if (regs.empty()) return kErrInvalidShaderProgram;
@@ -309,7 +335,11 @@ uint32_t PatchProgramAddress(Regs& regs, uint8_t type, uint64_t base) {
 		if (i + 1 >= regs.size() || regs[i + 1].offset != lo + 1u) return kErrInvalidShaderProgram;
 		const uint64_t offset = (static_cast<uint64_t>(regs[i].value) << 8u) | ((static_cast<uint64_t>(regs[i + 1].value) & 0xffu) << 40u);
 		const uint64_t addr   = base + offset;
-		NoteShaderProgram(addr, type);
+		if (addr != base) {
+			ShaderProgram at = program;
+			at.code_size -= static_cast<uint32_t>(std::min<uint64_t>(offset, at.code_size));
+			NoteShaderProgram(addr, at);
+		}
 		regs[i].value         = static_cast<uint32_t>((addr >> 8u) & 0xffffffffu);
 		regs[i + 1].value     = (regs[i + 1].value & 0xffffff00u) | static_cast<uint32_t>((addr >> 40u) & 0xffu);
 		return kOk;
@@ -356,10 +386,11 @@ HLE(AgcCreateShader) {
 	WriteStruct(header, h);
 	// Halves have no program address register: their program is the code itself (the fused
 	// shader's ES or LS address, FuseShaderHalves).
-	NoteShaderProgram(code, h.type);
+	const ShaderProgram program = DescribeProgram(h);
+	NoteShaderProgram(code, program);
 	Regs sh;
 	ReadRegs(h.sh_registers, h.num_sh_registers, &sh);
-	if (const uint32_t err = PatchProgramAddress(sh, h.type, code); err != kOk) return Ret(r, err);
+	if (const uint32_t err = PatchProgramAddress(sh, h.type, code, program); err != kOk) return Ret(r, err);
 	WriteRegs(h.sh_registers, sh);
 	Write64(a[0], header);
 	return Ret(r, kOk);

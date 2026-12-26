@@ -8,6 +8,8 @@
 #ifndef KYTY_WEB_HLE_KERNEL_H_
 #define KYTY_WEB_HLE_KERNEL_H_
 
+#include "draw_record.h"
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -113,76 +115,6 @@ struct Frame {
 // Takes the frame submitted since the last call, if any.
 bool TakeFrame(Frame* out);
 
-// GPU command buffers seen so far.
-// A draw as the command buffer set it up: shader addresses, user data, pixel inputs, the first
-// color target and the viewport (registers named as in KytyPS5's pm4.h).
-struct DrawRecord {
-	// kind 1 is a compute dispatch (DISPATCH_DIRECT): vs_addr / vs_user_data hold the compute
-	// shader (COMPUTE_PGM_*, COMPUTE_USER_DATA_*), plus the fields at the end. kind 2 is a memory
-	// operation (WRITE_DATA, DMA_DATA, COPY_DATA) for RunGpuMemoryOp: only the memory_ fields.
-	uint32_t kind = 0;
-	uint64_t vs_addr = 0, ps_addr = 0;
-	uint32_t vs_user_data[32] {}, ps_user_data[32] {};
-	uint32_t vertex_count = 0, instance_count = 1;
-	uint64_t index_addr = 0; // 0: not indexed
-	uint32_t index_type = 0; // 0: 16-bit, 1: 32-bit
-	uint32_t prim_type = 4;  // VGT_PRIMITIVE_TYPE
-	uint32_t ps_in_control = 0, ps_input_ena = 0, ps_input_addr = 0;
-	uint32_t ps_input_cntl[32] {};
-	uint64_t rt_base = 0;
-	uint32_t rt_width = 0, rt_height = 0, rt_info = 0, rt_attrib3 = 0;
-	float    viewport[6] {}; // x scale, x offset, y scale, y offset, z scale, z offset
-	// Output merger state (pm4.h names).
-	uint32_t blend0 = 0;        // CB_BLEND0_CONTROL
-	float    blend_const[4] {}; // CB_BLEND_RED..ALPHA
-	uint32_t target_mask = 0xf; // CB_TARGET_MASK, target 0
-	uint32_t color_control = 0; // CB_COLOR_CONTROL
-	uint32_t mode_cntl = 0;     // PA_SU_SC_MODE_CNTL (culling, front face)
-	uint32_t depth_control = 0; // DB_DEPTH_CONTROL
-	uint32_t render_control = 0; // DB_RENDER_CONTROL
-	uint32_t z_info = 0;        // DB_Z_INFO
-	uint64_t z_write_base = 0, z_read_base = 0;
-	uint32_t depth_width = 0, depth_height = 0;
-	float    depth_clear = 0;   // DB_DEPTH_CLEAR
-	// Colour targets 0-7 (CB_COLORn_*, CB_BLENDn_CONTROL); rt_* above repeat target 0.
-	uint64_t mrt_base[8] {};
-	uint32_t mrt_width[8] {}, mrt_height[8] {}, mrt_info[8] {}, mrt_attrib3[8] {}, mrt_blend[8] {};
-	uint32_t target_mask_all = 0; // CB_TARGET_MASK, 4 bits per target
-	uint32_t shader_mask = 0;     // CB_SHADER_MASK (all ones until set)
-	uint32_t col_format = 0;      // SPI_SHADER_COL_FORMAT
-	// Stencil: DB_STENCIL_INFO, DB_STENCIL_CONTROL, DB_STENCILREFMASK(_BF), DB_STENCIL_CLEAR.
-	uint32_t stencil_info = 0, stencil_control = 0, stencil_ref_mask = 0, stencil_ref_mask_bf = 0;
-	uint32_t stencil_clear = 0;
-	uint64_t stencil_write_base = 0;
-	int32_t  scissor[4] {}; // final scissor rectangle: left, top, right, bottom
-	// Compute: workgroups, COMPUTE_NUM_THREAD_X/Y/Z, COMPUTE_PGM_RSRC2, DISPATCH_INITIATOR.
-	uint32_t groups[3] {}, threads[3] {}, cs_rsrc2 = 0, initiator = 0;
-	// Indirect draws and dispatches: the records' address (draws: indirect_count of them,
-	// indirect_stride bytes apart, at most the count at indirect_count_addr if that is set), and
-	// the SH registers a draw writes each record's vertex offset, first instance, first index and
-	// draw number into (0 or SH_NOP: not written). An indexed one draws from index_addr, whose
-	// INDEX_BUFFER_SIZE is in vertex_count.
-	uint64_t indirect_args = 0, indirect_count_addr = 0;
-	uint32_t indirect_count = 0, indirect_stride = 0;
-	uint32_t indirect_regs[4] {};
-	// The primitive (NGG) shader state KytyPS5's PrepareProgram reads: VGT_SHADER_STAGES_EN,
-	// SPI_SHADER_PGM_RSRC1/2_GS, GE_CNTL, GE_MAX_OUTPUT_PER_SUBGROUP, GE_NGG_SUBGRP_CNTL,
-	// VGT_GS_OUT_PRIM_TYPE, VGT_GS_MAX_VERT_OUT, VGT_PRIMITIVEID_EN, GE_USER_VGPR_EN and
-	// PA_CL_VS_OUT_CNTL; vs_type: the program's ShaderBinaryType as sceAgcCreateShader saw it
-	// (0xff: not seen).
-	uint32_t shader_stages = 0, gs_rsrc1 = 0, gs_rsrc2 = 0, ge_cntl = 0, ge_max_output = 0;
-	uint32_t ngg_subgrp_cntl = 0, gs_out_prim_type = 0, gs_max_vert_out = 0, primitive_id_en = 0;
-	uint32_t ge_user_vgpr_en = 0, vs_out_cntl = 0, vs_type = 0xff;
-	// A memory operation: its number, the bytes it writes, the ones it copies (0: none) and whether
-	// it writes only zeros.
-	uint64_t memory_dst = 0, memory_src = 0;
-	uint32_t memory_op = 0, memory_size = 0;
-	bool     memory_zero = false;
-};
-// sceAgcCreateShader and fused halves: the ShaderBinaryType of the program at an address.
-void NoteShaderProgram(uint64_t address, uint8_t type);
-// Draws recorded since the last call (at most 4096 are kept).
-void TakeDraws(std::vector<DrawRecord>* out);
 // With deferral on, GPU fences (label writes and graphics events) and flips behind recorded draws
 // wait for CompleteDrawBatch(n), n being DrawBatch() right after the TakeDraws that took those
 // draws, and memory operations are recorded among the draws. The page carries each out when it

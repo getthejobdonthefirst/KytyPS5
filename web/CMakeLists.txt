@@ -186,6 +186,7 @@ add_executable(kyty_web
 	src/web_platform.cpp
 	src/guest_loader.cpp
 	src/hle_kernel.cpp
+	src/draw_record.cpp
 	src/hle_system.cpp
 	src/hle_ampr.cpp
 	src/hle_audio.cpp
@@ -200,6 +201,7 @@ add_executable(kyty_web
 	src/shader_web.cpp
 	src/texture_web.cpp
 	${KYTY_ROOT}/src/graphics/guest_gpu/tile.cpp
+	${KYTY_ROOT}/src/graphics/host_gpu/renderer/pipeline/blendMapping.cpp
 	src/guest_cpu.c
 	src/jit/translator.cpp
 	src/jit/sse.cpp
@@ -249,6 +251,7 @@ configure_file(${CMAKE_CURRENT_SOURCE_DIR}/index.html ${CMAKE_CURRENT_BINARY_DIR
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/run.html ${CMAKE_CURRENT_BINARY_DIR}/run.html COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/gpu.html ${CMAKE_CURRENT_BINARY_DIR}/gpu.html COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/src/gpu_web.mjs ${CMAKE_CURRENT_BINARY_DIR}/gpu_web.mjs COPYONLY)
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/src/draw_state.mjs ${CMAKE_CURRENT_BINARY_DIR}/draw_state.mjs COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/src/audio_web.mjs ${CMAKE_CURRENT_BINARY_DIR}/audio_web.mjs COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/src/spirv_to_wgsl.mjs ${CMAKE_CURRENT_BINARY_DIR}/spirv_to_wgsl.mjs COPYONLY)
 
@@ -277,14 +280,15 @@ endforeach()
 
 # Small programs whose command buffers draw and dispatch, for run.html's GPU path.
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
-foreach(test draw compute raster audio storage indirect wave ngg prim narrow order)
+foreach(test draw compute raster audio storage indirect wave ngg prim narrow order state)
 	add_custom_command(
 		OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${test}_test.elf
 		COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/guest/make_${test}_test.py ${CMAKE_CURRENT_BINARY_DIR}/${test}_test
 		COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_CURRENT_BINARY_DIR}/${test}_test/eboot.bin ${CMAKE_CURRENT_BINARY_DIR}/${test}_test.elf
 		DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/guest/make_${test}_test.py ${CMAKE_CURRENT_SOURCE_DIR}/guest/make_draw_test.py
 		        ${CMAKE_CURRENT_SOURCE_DIR}/guest/make_compute_test.py ${CMAKE_CURRENT_SOURCE_DIR}/guest/make_wave_test.py
-		        ${CMAKE_CURRENT_SOURCE_DIR}/guest/make_ngg_test.py
+		        ${CMAKE_CURRENT_SOURCE_DIR}/guest/make_ngg_test.py ${CMAKE_CURRENT_SOURCE_DIR}/guest/make_prim_test.py
+		        ${CMAKE_CURRENT_SOURCE_DIR}/guest/make_link_test.py
 		COMMENT "Building ${test}_test.elf")
 	add_custom_target(${test}_test_elf ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${test}_test.elf)
 endforeach()

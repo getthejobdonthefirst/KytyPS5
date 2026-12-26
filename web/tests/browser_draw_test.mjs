@@ -1,7 +1,7 @@
 // Runs the "GPU command buffer draw test" program in run.html in headless Chromium (WebGPU on
-// SwiftShader) and checks what reached the screen: draws 1-3 leave full red only if depth testing
-// and blending work, and draw 4 copies that target into a second one by sampling it as a texture,
-// which is the buffer the program flips to. Then the compute and raster test programs, a depth
+// SwiftShader) and checks what reached the screen: after a draw that clears depth, draws 1-3 leave
+// full red only if depth testing and blending work, and draw 4 copies that target into a second one
+// by sampling it as a texture, which is the buffer the program flips to. Then the compute and raster test programs, a depth
 // buffer read as a texture, compressed (BC) textures kept as blocks and decoded on the CPU,
 // compute shaders that write textures (storage images), indirect draws
 // and dispatches, shaders that use whole-wave operations (with and without subgroups), primitive
@@ -9,39 +9,13 @@
 // fans, quads, polygons, 8-bit indices), the sound test program, and a program that calls a
 // function the browser build doesn't have, with and without skipping it.
 //
-// Usage (after building _Build/web): node web/tests/browser_draw_test.mjs
-// Needs Playwright and Chromium; set PLAYWRIGHT_CHROMIUM to use another browser binary.
+// Usage (after building _Build/web): node web/tests/browser_draw_test.mjs (see browser_page.mjs)
 
 import assert from 'assert';
-import { createRequire } from 'module';
-import http from 'http';
-import fs from 'fs';
-import path from 'path';
+import { openRunPage } from './browser_page.mjs';
 
-// require() so a globally installed Playwright (NODE_PATH) is found too.
-const { chromium } = createRequire(import.meta.url)('playwright');
-
-const root = process.env.KYTY_WEB_DIR || new URL('../../_Build/web/', import.meta.url).pathname;
-const types = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.wasm': 'application/wasm', '.json': 'application/json' };
-const server = http.createServer((q, r) => {
-	const f = path.join(root, path.normalize(q.url.split('?')[0]));
-	if (!f.startsWith(root) || !fs.existsSync(f)) { r.writeHead(404); return r.end(); }
-	r.writeHead(200, { 'content-type': types[path.extname(f)] || 'application/octet-stream' });
-	fs.createReadStream(f).pipe(r);
-}).listen(0);
-const port = server.address().port;
-const browser = await chromium.launch({
-	executablePath: process.env.PLAYWRIGHT_CHROMIUM || undefined,
-	args: ['--enable-unsafe-webgpu', '--use-webgpu-adapter=swiftshader', '--enable-features=Vulkan',
-		'--autoplay-policy=no-user-gesture-required'],
-});
+const { page, errors, close } = await openRunPage();
 try {
-	const page = await browser.newPage();
-	const errors = [];
-	page.on('pageerror', (e) => errors.push(e.message));
-	// Headless WebGPU canvases don't present, so frames are read back to the 2D canvas.
-	await page.goto(`http://localhost:${port}/run.html?gpu-readback`);
-	await page.waitForFunction(() => window.kytyGpu, null, { timeout: 30000 });
 	await page.selectOption('#program', 'draw_test.elf');
 	await page.waitForFunction(() => /exited|Error|crashed/.test(document.getElementById('log').textContent), null, { timeout: 30000 });
 	await page.waitForTimeout(500);
@@ -56,11 +30,11 @@ try {
 			screen: [c.width, c.height, ...c.getContext('2d').getImageData(32, 32, 1, 1).data] };
 	});
 	assert.deepStrictEqual(result.errors, [], 'no draw was skipped');
-	assert.strictEqual(result.stats.drawn, 4);
+	assert.strictEqual(result.stats.drawn, 5);
 	assert.deepStrictEqual(result.inside, [255, 0, 0, 255], 'depth, blending and render-target sampling');
-	assert.deepStrictEqual(result.outside, [0, 0, 0, 255]);
+	assert.deepStrictEqual(result.outside, [0, 0, 0, 0]);
 	assert.deepStrictEqual(result.screen, [64, 64, 255, 0, 0, 255], 'the flipped target is on screen');
-	console.log(`OK: 4 draws, ${result.stats.compiled} shader variants compiled, ${result.stats.reused} reused`);
+	console.log(`OK: 5 draws, ${result.stats.compiled} shader variants compiled, ${result.stats.reused} reused`);
 
 	// Compute: the dispatch's buffer_store_dword results must come back to guest memory.
 	await page.selectOption('#program', 'compute_test.elf');
@@ -116,8 +90,9 @@ try {
 		const vsharps = (src, dst) => [[src, 256, 0, 0x27, 3], [src, 256, 1, 5, 0], [dst, 0x200, 0, 0x27, 3], [dst + 0x1c0, 62, 1, 5, 0]]
 			.flatMap(([base, records, stride, format, oob]) => [base >>> 0, Math.floor(base / 2 ** 32) | (stride << 16), records, (oob << 28) | (format << 12) | 0xfac]);
 		window.narrow = {
-			dispatch: (src, dst, more = {}) => ({ kind: 1, csAddr: 0x800002100, csRsrc2: 32, threads: [64, 1, 1], groups: [1, 1, 1],
-				initiator: 1, indirectArgs: 0, csUserData: Uint32Array.from(vsharps(src, dst)), ...more }),
+			dispatch: (src, dst, { threads = [64, 1, 1], initiator = 1, indirectArgs = 0 } = {}) => ({ kind: 1, csAddr: 0x800002100, threads, groups: [1, 1, 1],
+				initiator, indirectArgs, csUserData: Uint32Array.from(vsharps(src, dst)),
+				registers: { compute: { threads, rsrc2: 32, waveSize: 64, dispatchThreads: initiator & 0x20 ? [1, 1, 1] : null } } }),
 			read: (address) => [...window.kyty.readGuest(address, 0x200)],
 			fill: (address) => window.kyty.writeGuest(address, new Uint8Array(0x200).fill(0xee)),
 		};
@@ -227,9 +202,9 @@ try {
 		return { errors: [...g.drawErrors], drawn: g.stats.drawn, rt0: await read(rt + 0x1000), rt1: await read(rt + 0x5000) };
 	});
 	assert.deepStrictEqual(raster.errors, [], 'no draw was skipped');
-	assert.strictEqual(raster.drawn, 2);
-	assert.deepStrictEqual(raster.rt0, { left: [255, 0, 0, 255], right: [0, 0, 0, 255] }, 'target 0: scissor then stencil');
-	assert.deepStrictEqual(raster.rt1, { left: [0, 255, 0, 255], right: [0, 0, 0, 255] }, 'target 1 written by MRT1');
+	assert.strictEqual(raster.drawn, 3);
+	assert.deepStrictEqual(raster.rt0, { left: [255, 0, 0, 255], right: [0, 0, 0, 0] }, 'target 0: scissor then stencil');
+	assert.deepStrictEqual(raster.rt1, { left: [0, 255, 0, 255], right: [0, 0, 0, 0] }, 'target 1 written by MRT1');
 	console.log('OK: scissor, stencil and a second colour target');
 
 	// A depth buffer the GPU rendered, read back as a texture three ways: a compare sample through
@@ -238,14 +213,15 @@ try {
 	const depthRead = await page.evaluate(async () => {
 		const g = window.kytyGpu, dev = g.device;
 		const base = 0x7000000;
-		const depth = g.depthTarget({ depthControl: 2, renderControl: 1, zInfo: 3, stencilInfo: 0, zWriteBase: base, zReadBase: base }, 4, 4);
+		const depth = g.depthTarget({ depthControl: 2, renderControl: 1, zInfo: 3, stencilInfo: 0, zWriteBase: base, zReadBase: base,
+			depthView: 0, depthWidth: 4, depthHeight: 4 });
 		const clear = dev.createCommandEncoder();
 		clear.beginRenderPass({ colorAttachments: [], depthStencilAttachment: { view: depth.texture.createView(),
 			depthLoadOp: 'clear', depthClearValue: 0.25, depthStoreOp: 'store' } }).end();
 		dev.queue.submit([clear.finish()]);
-		depth.version++;
+		g.changed(depth);
 		dev.pushErrorScope('validation');
-		const image = { dimension: 3, tsharp: [base / 256, 0, 0, 0, 0, 0, 0, 0] };
+		const image = { dimension: 3, format: 'r32float', tsharp: [base / 256, 22 << 20 | 3 << 30, 3 << 14, 9 << 28 | 0x204, 0, 0, 0, 0].map((v) => v >>> 0) }; // 4x4, (r, 0, 0, 1)
 		const module = dev.createShaderModule({ code: `
 @group(0) @binding(0) var shadow: texture_depth_2d;
 @group(0) @binding(1) var cmp: sampler_comparison;
@@ -285,7 +261,7 @@ try {
 		const values = [...new Float32Array(staging.getMappedRange().slice(0))];
 		g.depthTargets.delete(base);
 		return { error: error?.message ?? null, values, copies: g.stats.depthCopies,
-			copyFormat: depth.copy?.format, textureErrors: g.stats.textureErrors ?? 0 };
+			copyFormat: [...depth.derived.values()].map((x) => x.texture.format).join(), textureErrors: g.stats.textureErrors ?? 0 };
 	});
 	assert.strictEqual(depthRead.error, null, 'no WebGPU validation error');
 	assert.deepStrictEqual(depthRead.values.slice(0, 2), [1, 0], 'compare sample: 0.2 < 0.25 passes, 0.3 < 0.25 fails');
@@ -687,6 +663,5 @@ try {
 	assert.deepStrictEqual(errors, []);
 	console.log('OK: a missing function is skipped with the option on and stops the program with it off');
 } finally {
-	await browser.close();
-	server.close();
+	await close();
 }

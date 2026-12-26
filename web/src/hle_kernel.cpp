@@ -2169,12 +2169,18 @@ struct GpuEvent {
 };
 
 std::vector<DrawRecord> g_draws;
+// Batches of draws the page has taken and not reported as finished: their number and records.
+std::deque<std::pair<uint32_t, std::vector<DrawRecord>>> g_taken_draws;
 bool                    g_defer_fences = false;
 std::deque<GpuEvent>    g_gpu_events;             // oldest first
 uint32_t                g_gpu_events_gone = 0;    // the number of the first one
 uint32_t                g_draw_batch = 0, g_draw_batch_done = 0; // last batch taken, last finished
 // The memory that operations changed for the draws after them (HoldGpuMemoryOp), as it was.
 std::vector<std::pair<uint64_t, std::vector<uint8_t>>> g_held_memory;
+
+constexpr uint32_t kMaxDraws      = 4096; // recorded for one batch; the rest are dropped
+constexpr uint32_t kDrawsPerBatch = 1u << 16u; // of record numbers, which memory operations aren't limited to kMaxDraws of
+constexpr uint32_t kMetadataFill  = 256;  // the least a depth or colour buffer's metadata takes
 
 constexpr uint32_t kOcclusionCounters = 16; // one per DB, 16 bytes apart (begin and end pairs)
 uint64_t           g_occlusion_counter = 0; // what the next occlusion query report says
@@ -2235,6 +2241,13 @@ bool GpuPeek(uint64_t addr, void* out, uint32_t size, size_t events = SIZE_MAX) 
 	return true;
 }
 
+// The next draw, dispatch or memory operation for the page.
+DrawRecord& RecordDraw() {
+	DrawRecord& d = g_draws.emplace_back();
+	d.id          = (g_draw_batch + 1u) * kDrawsPerBatch + static_cast<uint32_t>(g_draws.size() - 1);
+	return d;
+}
+
 void WriteMemoryOp(const GpuMemoryOp& op) {
 	constexpr uint32_t   kChunk = 1u << 20u;
 	std::vector<uint8_t> bytes(op.src != 0 ? op.size : std::min(op.size, kChunk));
@@ -2256,18 +2269,22 @@ void RunMemoryOp(const GpuMemoryOp& op) {
 
 void GpuMemory(GpuMemoryOp op) {
 	if (op.dst == 0 || op.size == 0) return;
-	if (!GpuBehind()) {
+	// A fill of whole DWORDs can clear a depth or colour buffer through its compression metadata,
+	// which only the page sees: one big enough for that takes its place among the draws even when
+	// nothing before it is pending.
+	const bool fill = op.src == 0 && !op.clock && op.data.size() == 4 && (op.size & 3u) == 0;
+	if (!GpuBehind() && !(g_defer_fences && fill && op.size >= kMetadataFill)) {
 		RunMemoryOp(op);
 		return;
 	}
-	DrawRecord d;
-	d.kind      = 2;
-	d.memory_op = g_gpu_events_gone + static_cast<uint32_t>(g_gpu_events.size());
+	DrawRecord& d = RecordDraw();
+	d.kind        = 2;
+	d.memory_op   = g_gpu_events_gone + static_cast<uint32_t>(g_gpu_events.size());
 	d.memory_dst  = op.dst;
 	d.memory_src  = op.src;
 	d.memory_size = op.size;
-	d.memory_zero = op.src == 0 && !op.clock && std::all_of(op.data.begin(), op.data.end(), [](uint8_t b) { return b == 0; });
-	g_draws.push_back(d);
+	d.memory_fill = fill;
+	if (fill) std::memcpy(&d.memory_value, op.data.data(), 4);
 	QueueGpuEvent({.kind = GpuEvent::kMemory, .memory = std::move(op)});
 }
 
@@ -2404,59 +2421,6 @@ void GpuSetRegsIndirect(uint32_t* file, uint32_t file_size, const uint32_t* b, b
 	}
 }
 
-// A context register, or KytyPS5's HardwareContext default when the program hasn't set it.
-uint32_t CxOr(uint32_t reg, uint32_t fallback) {
-	return g_regs->cx_set[reg] ? g_regs->cx[reg] : fallback;
-}
-
-// The scissor rectangle a draw ends up with, as KytyPS5's calc_final_scissor (debug.cpp):
-// screen, window and generic scissors, viewport 0's scissor when PA_SC_MODE_CNTL_0 enables it,
-// then the clip rectangles PA_SC_CLIPRECT_RULE selects. {left, top, right, bottom}.
-std::array<int32_t, 4> GpuFinalScissor() {
-	namespace P = Libs::Graphics::Pm4;
-	constexpr uint32_t kFull = (16384u << 16u) | 16384u;
-	const auto xy = [](uint32_t v, uint32_t mask) {
-		return std::array<int32_t, 2> {static_cast<int16_t>(static_cast<uint16_t>(v & mask)),
-		                               static_cast<int16_t>(static_cast<uint16_t>((v >> 16u) & mask))};
-	};
-	const uint32_t offset = CxOr(P::PA_SC_WINDOW_OFFSET, 0);
-	const auto     win    = xy(offset, 0xffffu);
-	std::array<int32_t, 4> rect {0, 0, 16384, 16384};
-	const auto intersect = [&](uint32_t tl_reg, uint32_t br_reg, uint32_t mask, bool has_offset_bit) {
-		const uint32_t tl = CxOr(tl_reg, 0), br = CxOr(br_reg, kFull);
-		const auto a = xy(tl, mask), b = xy(br, mask);
-		std::array<int32_t, 4> r {a[0], a[1], b[0], b[1]};
-		if (has_offset_bit && (tl >> 31u) == 0u) {
-			r[0] += win[0], r[2] += win[0];
-			r[1] += win[1], r[3] += win[1];
-		}
-		rect = {std::max(rect[0], r[0]), std::max(rect[1], r[1]), std::min(rect[2], r[2]), std::min(rect[3], r[3])};
-	};
-	intersect(P::PA_SC_SCREEN_SCISSOR_TL, P::PA_SC_SCREEN_SCISSOR_BR, 0xffffu, false);
-	intersect(P::PA_SC_WINDOW_SCISSOR_TL, P::PA_SC_WINDOW_SCISSOR_BR, 0x7fffu, true);
-	intersect(P::PA_SC_GENERIC_SCISSOR_TL, P::PA_SC_GENERIC_SCISSOR_BR, 0x7fffu, true);
-	if ((CxOr(P::PA_SC_MODE_CNTL_0, 2u) & 2u) != 0) // VPORT_SCISSOR_ENABLE
-		intersect(P::PA_SC_VPORT_SCISSOR_0_TL, P::PA_SC_VPORT_SCISSOR_0_BR, 0x7fffu, true);
-	const uint32_t rule = CxOr(P::PA_SC_CLIPRECT_RULE, 0xffffu) & 0xffffu;
-	if (rule == 0) {
-		rect = {0, 0, 0, 0};
-	} else if (rule != 0xffffu) {
-		// The rule is a truth table over the four clip rectangles; KytyPS5 handles the ones that
-		// mean "inside all of the rectangles in a set" (debug.cpp ScissorClipRuleToIntersectionMask).
-		for (uint32_t set = 0; set < 16; ++set) {
-			uint32_t table = 0;
-			for (uint32_t combination = 0; combination < 16; ++combination)
-				if ((combination & set) == set) table |= 1u << combination;
-			if (table != rule) continue;
-			for (uint32_t i = 0; i < 4; ++i)
-				if ((set & (1u << i)) != 0)
-					intersect(P::PA_SC_CLIPRECT_0_TL + i * 2u, P::PA_SC_CLIPRECT_0_TL + i * 2u + 1u, 0x7fffu, true);
-			break;
-		}
-	}
-	return rect;
-}
-
 uint32_t GpuNumInstances() {
 	if (g_regs->instances_addr != 0) {
 		uint32_t n = 1;
@@ -2466,92 +2430,24 @@ uint32_t GpuNumInstances() {
 	return std::max<uint32_t>(g_regs->instances, 1);
 }
 
-// Program address -> ShaderBinaryType, for telling primitive shaders' front halves from whole ones.
-std::unordered_map<uint64_t, uint8_t> g_shader_programs;
+// Program address -> what sceAgcCreateShader was given there.
+std::unordered_map<uint64_t, ShaderProgram> g_shader_programs;
+uint32_t                                    g_shader_versions = 0;
+
+DrawRegisters Registers() {
+	return {g_regs->sh.data(), g_regs->cx.data(), g_regs->cx_set.data(), g_regs->uc.data()};
+}
 
 DrawRecord* GpuRecordDraw(uint32_t vertex_count, uint64_t index_addr, uint32_t instance_count = 0) {
-	namespace P = Libs::Graphics::Pm4;
-	if (g_draws.size() >= 4096) return nullptr;
-	const auto& sh = g_regs->sh;
-	const auto& cx = g_regs->cx;
-	DrawRecord d;
-	// PS5 runs vertex shaders as NGG primitive shaders: the GS stage's program and user data.
-	const auto pgm = [&](uint32_t lo, uint32_t hi) {
-		return (static_cast<uint64_t>(sh[lo]) << 8u) | (static_cast<uint64_t>(sh[hi] & 0xffu) << 40u);
-	};
-	d.vs_addr = pgm(P::SPI_SHADER_PGM_LO_ES, P::SPI_SHADER_PGM_HI_ES);
-	if (d.vs_addr == 0) d.vs_addr = pgm(P::SPI_SHADER_PGM_LO_GS, P::SPI_SHADER_PGM_HI_GS);
-	d.ps_addr = pgm(P::SPI_SHADER_PGM_LO_PS, P::SPI_SHADER_PGM_HI_PS);
-	std::copy_n(&sh[P::SPI_SHADER_USER_DATA_GS_0], 32, d.vs_user_data);
-	std::copy_n(&sh[P::SPI_SHADER_USER_DATA_PS_0], 32, d.ps_user_data);
+	if (g_draws.size() >= kMaxDraws) return nullptr;
+	const uint32_t instances = instance_count != 0 ? instance_count : GpuNumInstances();
+	DrawRecord&    d         = RecordDraw();
 	d.vertex_count   = vertex_count;
-	d.instance_count = instance_count != 0 ? instance_count : GpuNumInstances();
+	d.instance_count = instances;
 	d.index_addr     = index_addr;
 	d.index_type     = g_regs->index_type & 3u;
-	d.prim_type      = g_regs->uc[P::VGT_PRIMITIVE_TYPE] & 0x3fu;
-	d.ps_in_control  = cx[P::SPI_PS_IN_CONTROL];
-	d.ps_input_ena   = cx[P::SPI_PS_INPUT_ENA];
-	d.ps_input_addr  = cx[P::SPI_PS_INPUT_ADDR];
-	std::copy_n(&cx[P::SPI_PS_INPUT_CNTL_0], 32, d.ps_input_cntl);
-	d.rt_base    = (static_cast<uint64_t>(cx[P::CB_COLOR0_BASE]) << 8u) |
-	               (static_cast<uint64_t>(cx[P::CB_COLOR0_BASE_EXT] & 0xffu) << 40u);
-	d.rt_width   = ((cx[P::CB_COLOR0_ATTRIB2] >> 14u) & 0x3fffu) + 1u;
-	d.rt_height  = (cx[P::CB_COLOR0_ATTRIB2] & 0x3fffu) + 1u;
-	d.rt_info    = cx[P::CB_COLOR0_INFO];
-	d.rt_attrib3 = cx[P::CB_COLOR0_ATTRIB3];
-	for (int i = 0; i < 6; ++i) std::memcpy(&d.viewport[i], &cx[P::PA_CL_VPORT_XSCALE + i], 4);
-	d.blend0 = cx[P::CB_BLEND0_CONTROL];
-	for (int i = 0; i < 4; ++i) std::memcpy(&d.blend_const[i], &cx[P::CB_BLEND_RED + i], 4);
-	d.target_mask    = cx[P::CB_TARGET_MASK] & 0xfu;
-	d.color_control  = cx[P::CB_COLOR_CONTROL];
-	d.mode_cntl      = cx[P::PA_SU_SC_MODE_CNTL];
-	d.depth_control  = cx[P::DB_DEPTH_CONTROL];
-	d.render_control = cx[P::DB_RENDER_CONTROL];
-	d.z_info         = cx[P::DB_Z_INFO];
-	d.z_read_base    = (static_cast<uint64_t>(cx[P::DB_Z_READ_BASE]) << 8u) |
-	                   (static_cast<uint64_t>(cx[P::DB_Z_READ_BASE_HI] & 0xffu) << 40u);
-	d.z_write_base   = (static_cast<uint64_t>(cx[P::DB_Z_WRITE_BASE]) << 8u) |
-	                   (static_cast<uint64_t>(cx[P::DB_Z_WRITE_BASE_HI] & 0xffu) << 40u);
-	d.depth_width    = (cx[P::DB_DEPTH_SIZE_XY] & 0x3fffu) + 1u;
-	d.depth_height   = ((cx[P::DB_DEPTH_SIZE_XY] >> 16u) & 0x3fffu) + 1u;
-	std::memcpy(&d.depth_clear, &cx[P::DB_DEPTH_CLEAR], 4);
-	// All eight colour targets: BASE/INFO repeat every 15 registers, BASE_EXT/ATTRIB2/ATTRIB3
-	// every one (pm4Handlers.cpp).
-	for (uint32_t i = 0; i < 8; ++i) {
-		d.mrt_base[i]    = (static_cast<uint64_t>(cx[P::CB_COLOR0_BASE + i * 15u]) << 8u) |
-		                   (static_cast<uint64_t>(cx[P::CB_COLOR0_BASE_EXT + i] & 0xffu) << 40u);
-		d.mrt_info[i]    = cx[P::CB_COLOR0_INFO + i * 15u];
-		d.mrt_width[i]   = ((cx[P::CB_COLOR0_ATTRIB2 + i] >> 14u) & 0x3fffu) + 1u;
-		d.mrt_height[i]  = (cx[P::CB_COLOR0_ATTRIB2 + i] & 0x3fffu) + 1u;
-		d.mrt_attrib3[i] = cx[P::CB_COLOR0_ATTRIB3 + i];
-		d.mrt_blend[i]   = cx[P::CB_BLEND0_CONTROL + i];
-	}
-	d.target_mask_all     = cx[P::CB_TARGET_MASK];
-	d.shader_mask         = CxOr(P::CB_SHADER_MASK, 0xffffffffu);
-	d.col_format          = cx[P::SPI_SHADER_COL_FORMAT];
-	d.stencil_info        = cx[P::DB_STENCIL_INFO];
-	d.stencil_control     = cx[P::DB_STENCIL_CONTROL];
-	d.stencil_ref_mask    = cx[P::DB_STENCILREFMASK];
-	d.stencil_ref_mask_bf = cx[P::DB_STENCILREFMASK_BF];
-	d.stencil_clear       = cx[P::DB_STENCIL_CLEAR] & 0xffu;
-	d.stencil_write_base  = (static_cast<uint64_t>(cx[P::DB_STENCIL_WRITE_BASE]) << 8u) |
-	                        (static_cast<uint64_t>(cx[P::DB_STENCIL_WRITE_BASE_HI] & 0xffu) << 40u);
-	const auto scissor = GpuFinalScissor();
-	std::copy(scissor.begin(), scissor.end(), d.scissor);
-	d.shader_stages    = cx[P::VGT_SHADER_STAGES_EN];
-	d.gs_rsrc1         = sh[P::SPI_SHADER_PGM_RSRC1_GS];
-	d.gs_rsrc2         = sh[P::SPI_SHADER_PGM_RSRC2_GS];
-	d.ge_cntl          = g_regs->uc[P::GE_CNTL];
-	d.ge_max_output    = cx[P::GE_MAX_OUTPUT_PER_SUBGROUP];
-	d.ngg_subgrp_cntl  = cx[P::GE_NGG_SUBGRP_CNTL];
-	d.gs_out_prim_type = cx[P::VGT_GS_OUT_PRIM_TYPE];
-	d.gs_max_vert_out  = cx[P::VGT_GS_MAX_VERT_OUT];
-	d.primitive_id_en  = cx[P::VGT_PRIMITIVEID_EN] & 1u;
-	d.ge_user_vgpr_en  = g_regs->uc[P::GE_USER_VGPR_EN];
-	d.vs_out_cntl      = cx[P::PA_CL_VS_OUT_CNTL];
-	if (const auto type = g_shader_programs.find(d.vs_addr); type != g_shader_programs.end()) d.vs_type = type->second;
-	g_draws.push_back(d);
-	return &g_draws.back();
+	SetDrawState(d, Registers());
+	return &d;
 }
 
 // DRAW_INDIRECT / DRAW_INDEX_INDIRECT and their _MULTI forms (CommandProcessor::DrawIndirectMulti):
@@ -2581,21 +2477,12 @@ void GpuRecordIndirectDraw(uint32_t data_offset, uint32_t count, uint64_t count_
 }
 
 void GpuRecordDispatch(const uint32_t* b, uint64_t indirect_args = 0) {
-	namespace P = Libs::Graphics::Pm4;
-	if (g_draws.size() >= 4096) return;
-	const auto& sh = g_regs->sh;
-	DrawRecord  d;
-	d.kind    = 1;
-	d.vs_addr = (static_cast<uint64_t>(sh[P::COMPUTE_PGM_LO]) << 8u) | (static_cast<uint64_t>(sh[P::COMPUTE_PGM_HI] & 0xffu) << 40u);
-	std::copy_n(&sh[P::COMPUTE_USER_DATA_0], 16, d.vs_user_data);
-	for (int i = 0; i < 3; ++i) {
-		d.groups[i]  = b[i];
-		d.threads[i] = sh[P::COMPUTE_NUM_THREAD_X + i] & 0x3ffu;
-	}
-	d.cs_rsrc2  = sh[P::COMPUTE_PGM_RSRC2];
-	d.initiator = b[3];
+	if (g_draws.size() >= kMaxDraws) return;
+	DrawRecord& d = RecordDraw();
+	SetDispatchState(d, Registers());
+	std::copy_n(b, 3, d.groups);
+	d.initiator     = b[3];
 	d.indirect_args = indirect_args; // DISPATCH_INDIRECT: groups come from there (x, y, z)
-	g_draws.push_back(d);
 }
 
 }  // namespace
@@ -5670,6 +5557,8 @@ void Reset(const Context& ctx) {
 	g_gpu_queued = 0;
 	g_gpu_waits = g_gpu_waits_timed_out = 0;
 	g_draws.clear();
+	g_taken_draws.clear();
+	g_shader_programs.clear();
 	g_gpu_events.clear();
 	g_gpu_events_gone = 0;
 	g_occlusion_counter = 0;
@@ -5768,16 +5657,34 @@ void Reset(const Context& ctx) {
 	ResetFiber();
 }
 
-void NoteShaderProgram(uint64_t address, uint8_t type) {
-	if (address != 0) g_shader_programs[address] = type;
+void NoteShaderProgram(uint64_t address, ShaderProgram program) {
+	if (address == 0) return;
+	program.version            = ++g_shader_versions;
+	g_shader_programs[address] = program;
 }
 
-void TakeDraws(std::vector<DrawRecord>* out) {
-	out->swap(g_draws);
-	g_draws.clear();
+const ShaderProgram& FindShaderProgram(uint64_t address) {
+	static const ShaderProgram unknown;
+	const auto                 found = g_shader_programs.find(address);
+	return found != g_shader_programs.end() ? found->second : unknown;
+}
+
+const std::vector<DrawRecord>& TakeDraws() {
+	static const std::vector<DrawRecord> none;
 	g_draw_batch++;
 	for (auto& e: g_gpu_events)
 		if (e.batch == 0) e.batch = g_draw_batch;
+	if (!g_defer_fences) g_taken_draws.clear();
+	if (g_draws.empty()) return none;
+	g_taken_draws.emplace_back(g_draw_batch, std::move(g_draws));
+	g_draws.clear();
+	return g_taken_draws.back().second;
+}
+
+const DrawRecord* FindDraw(uint32_t id) {
+	for (const auto& [batch, draws]: g_taken_draws)
+		if (id - batch * kDrawsPerBatch < draws.size()) return &draws[id - batch * kDrawsPerBatch];
+	return nullptr;
 }
 
 uint32_t DrawBatch() { return g_draw_batch; }
@@ -5794,6 +5701,7 @@ void SetGpuFenceDeferral(bool enabled) {
 
 void CompleteDrawBatch(uint32_t batch) {
 	g_held_memory.clear(); // of a batch that failed
+	while (!g_taken_draws.empty() && g_taken_draws.front().first <= batch) g_taken_draws.pop_front();
 	while (!g_gpu_events.empty() && g_gpu_events.front().batch != 0 && g_gpu_events.front().batch <= batch) RunNextGpuEvent();
 	g_draw_batch_done = std::max(g_draw_batch_done, std::min(batch, g_draw_batch));
 	PumpGpu(); // submissions waiting on those labels

@@ -3,6 +3,8 @@
 // to WGSL, which WebGPU compiles for the local GPU.
 
 import { loadSpirvToWgsl } from './spirv_to_wgsl.mjs';
+import { COMPARE, TOPOLOGIES, isRectList, expandPrimitives, restartIndex, viewportState, depthClipped, depthBias,
+	depthSlices, depthUse, stencilState, ColorMode, colorMode, IDENTITY, writeMask, blendState, blendConstant } from './draw_state.mjs';
 
 // Mesh: a primitive (NGG) vertex program, which KytyPS5 runs as a mesh shader and this back end
 // as compute work plus a draw (meshWork).
@@ -15,7 +17,8 @@ export class GpuWeb {
 		if (!adapter) throw new Error('WebGPU found no usable GPU adapter.');
 		const wanted = ['clip-distances', 'rg11b10ufloat-renderable', 'depth32float-stencil8', 'float32-filterable',
 			'texture-formats-tier1', 'texture-formats-tier2', 'bgra8unorm-storage', 'subgroups', 'subgroup-size-control',
-			'texture-compression-bc', 'texture-compression-bc-sliced-3d', 'texture-component-swizzle']
+			'texture-compression-bc', 'texture-compression-bc-sliced-3d', 'texture-component-swizzle',
+			'depth-clip-control', 'dual-source-blending', 'float32-blendable']
 			.filter((f) => adapter.features.has(f));
 		// The adapter's own limits where they pass WebGPU's defaults: primitive shaders use up to
 		// 64 KB of workgroup memory (their LDS), and big draws want big storage buffers.
@@ -23,7 +26,7 @@ export class GpuWeb {
 		for (const name of ['maxComputeWorkgroupStorageSize', 'maxStorageBufferBindingSize', 'maxBufferSize',
 			'maxStorageBuffersPerShaderStage', 'maxStorageTexturesPerShaderStage', 'maxSampledTexturesPerShaderStage',
 			'maxComputeInvocationsPerWorkgroup', 'maxComputeWorkgroupSizeX', 'maxInterStageShaderVariables',
-			'maxColorAttachmentBytesPerSample']) {
+			'maxColorAttachmentBytesPerSample', 'maxTextureDimension2D', 'maxTextureArrayLayers']) {
 			if (typeof adapter.limits?.[name] === 'number') requiredLimits[name] = adapter.limits[name];
 		}
 		const device = await adapter.requestDevice({ requiredFeatures: wanted, requiredLimits });
@@ -77,9 +80,21 @@ export class GpuWeb {
 		this.componentSwizzle = device.features.has('texture-component-swizzle');
 		// The most a primitive shader draw's records take before it is split into several dispatches.
 		this.meshRecordsBudget = MESH_RECORDS_BYTES;
-		this.passes = 0; // counts the passes (dispatches and draws) encoded, across runs
+		this.passes = 0; // counts the dispatches, draws and copies encoded, across runs
+		this.textureCount = 0; // numbers surfaces' textures (surfaceTexture)
+		this.changes = 0; // numbers their changes (changed)
 		this.reset(kyty);
 	}
+
+	// The batch's command encoder (null outside a batch). Taking it, for anything but a draw, ends
+	// the render pass that the last draws share (beginPass).
+	#encoder = null;
+	get encoder() {
+		this.endPass();
+		return this.#encoder;
+	}
+	set encoder(encoder) { this.#encoder = encoder; }
+	get encoding() { return this.#encoder !== null; }
 
 	// Points the renderer at another kyty_web module (a new run) and forgets that run's shaders,
 	// targets and counters. The WebGPU device is kept, since browsers limit how many a page makes.
@@ -88,9 +103,10 @@ export class GpuWeb {
 		// BC textures the device can't take are decoded while they are read (ARM GPUs mostly).
 		kyty?.setTextureCompression?.(this.device.features.has('texture-compression-bc'),
 			this.device.features.has('texture-compression-bc-sliced-3d'));
-		for (const t of this.targets?.values() ?? []) t.texture.destroy();
+		for (const t of [...(this.targets?.values() ?? []), ...(this.depthTargets?.values() ?? [])]) this.retireSurface(t);
 		this.cache = new Map();
-		for (const t of this.depthTargets?.values() ?? []) t.texture.destroy();
+		this.targetFormats = new Map(); // CB_COLORn_INFO's format bits -> what such a target is drawn as (targetFormat)
+		this.stencilStates = new Map(); // the stencil registers -> their WebGPU state (stencilStateOf)
 		for (const t of this.textures?.values() ?? []) t.texture.destroy();
 		for (const t of this.proxies?.values() ?? []) t.destroy();
 		for (const t of this.retired ?? []) t.destroy();
@@ -108,11 +124,15 @@ export class GpuWeb {
 		this.queue = { batches: 0 };
 		this.batch = 0;
 		// Guest address -> the WebGPU texture of what the GPU drew or wrote there (colour targets and
-		// storage images): { texture, width, height, depth, layers, levels, dimension, format, viewFormats }
+		// storage images; see createSurface), and of the depth buffers it draws with (depthTarget).
 		this.targets = new Map();
-		this.depthTargets = new Map(); // guest depth buffer address -> { texture, width, height, format }
+		this.depthTargets = new Map();
+		this.stencilTargets = new Map(); // guest stencil address -> its depth target
+		this.depthMetas = new Map(); // HTILE address -> the slices of its depth buffer drawn to since it was filled (depthAttachment)
 		this.pipelines = new Map(); // key -> { pipeline, checked, refused } (pipelineFor)
-		this.vertexModules = new Map(); // vertex shaders linked to pixel shaders, primitive shaders' draws
+		this.vertexModules = new Map(); // vertex shaders as draws need them (vertexModule)
+		for (const b of this.transforms?.values() ?? []) b.destroy();
+		this.transforms = new Map(); // viewport transforms -> their buffers (transformGroup)
 		this.refusedModules = new Map(); // shader module the browser refused -> why
 		this.isolate = 0; // batches left whose draws each get a command buffer
 		this.meshRecords?.destroy();
@@ -128,18 +148,14 @@ export class GpuWeb {
 		return [i.vendor, i.architecture, i.description].filter(Boolean).join(' ') || 'unknown adapter';
 	}
 
-	// RDNA code (Uint32Array) -> { wgsl, module, bindings, resources } or throws with the stage
-	// that failed. Pixel shaders take WebGPU bindings from 500 up so they don't meet the vertex
-	// shader's in the pipeline's bind group 0.
-	translate(code, stage, userData) {
-		let o = userData && userData.length === undefined ? userData : { userData };
-		const threads = o.compute ? o.compute.threads.reduce((a, n) => a * Math.max(1, n), 1) : 0;
-		// A primitive shader runs as a compute shader of whole waves (VGT_SHADER_STAGES_EN bit 22: wave32).
-		const meshWave = o.mesh ? ((o.mesh.stages & 0x400000) ? 32 : 64) : 0;
-		const waves = meshWave ? this.waveMode(ShaderStage.Compute, meshWave, meshWave)
-			: this.waveMode(stage, o.compute?.waveSize ?? 64, threads);
-		if (o.compute) o = { ...o, compute: { ...o.compute, hostSubgroupSize: waves.hostSubgroupSize } };
-		if (o.mesh) o = { ...o, mesh: { ...o.mesh, hostSubgroupSize: waves.hostSubgroupSize } };
+	// A shader -> { wgsl, module, bindings, resources, ... } or throws with the stage that failed.
+	// code: RDNA words (Uint32Array) or, for a game's shader, its guest address. options: its user
+	// data, or what compileShader takes, such as { draw: a record's id }. Pixel shaders take WebGPU
+	// bindings from 500 up so they don't meet the vertex shader's in the pipeline's bind group 0.
+	translate(code, stage, options = null, waves = null) {
+		const o = options && options.length === undefined ? { ...options } : { userData: options };
+		waves ??= this.waveMode(stage, o.compute?.waveSize ?? 64, (o.compute?.threads ?? []).reduce((a, n) => a * Math.max(1, n), 1));
+		if (waves.hostSubgroupSize) o.hostSubgroupSize = waves.hostSubgroupSize;
 		// kyty_web.wasm keeps each shader's resource plan and compiled variants, so this call is
 		// cheap when only constants changed: it returns fresh bindings and the variant id, and
 		// SPIR-V only for a variant it has just compiled.
@@ -151,6 +167,8 @@ export class GpuWeb {
 			throw NEEDS_GUEST_MEMORY;
 		}
 		if (!compiled.ok) { this.stats.failed++; throw new Error('recompiler: ' + compiled.error); }
+		if (compiled.secondSource !== undefined && !this.device.features.has('dual-source-blending'))
+			throw new Error('blending with a second colour needs dual-source-blending, which this GPU lacks');
 		// WGSL names each storage texture's format, so a shader has a variant per set of formats.
 		const storage = this.planStorage(compiled.bindings);
 		const key = storage ? `${compiled.variant}|${storage}` : compiled.variant;
@@ -163,7 +181,11 @@ export class GpuWeb {
 			}
 			const out = this.spirvToWgsl(compiled.spirv, stage === ShaderStage.Pixel ? 500 : 0, storage,
 				{ singleLaneWaves: waves.singleLane });
-			if (!out.ok) { this.stats.failed++; throw new Error('SPIR-V to WGSL: ' + out.error); }
+			if (!out.ok) {
+				this.stats.failed++;
+				this.cache.set(key, { error: 'SPIR-V to WGSL: ' + out.error });
+				throw new Error('SPIR-V to WGSL: ' + out.error);
+			}
 			let wgsl = out.wgsl;
 			if (waves.subgroupSize && wgsl.includes('enable subgroups;')) {
 				wgsl = wgsl.replace('enable subgroups;', 'enable subgroups;\nenable subgroup_size_control;')
@@ -174,11 +196,18 @@ export class GpuWeb {
 			shader = { id: key, wgsl, module, spirvWords: compiled.spirv.length, bindings: out.bindings,
 				slots: bindingKinds(wgsl) };
 			// What WebGPU matches between stages: a pixel shader's inputs, a vertex shader's outputs.
-			if (stage === ShaderStage.Pixel) shader.inputs = fragmentInputs(wgsl);
+			if (stage === ShaderStage.Pixel) {
+				shader.inputs = fragmentInputs(wgsl);
+				shader.outputs = fragmentOutputLocations(wgsl);
+				shader.writesDepth = wgsl.includes('@builtin(frag_depth)');
+				shader.writesMemory = /var<storage, *read_write>|texture_storage_\w+<\w+, *(write|read_write)>/.test(wgsl);
+				shader.secondSource = compiled.secondSource;
+			}
 			if (stage === ShaderStage.Vertex) shader.vertexInterface = vertexInterface(wgsl);
 			this.cache.set(key, shader);
 			this.stats.compiled++;
 		} else {
+			if (shader.error) throw new Error(shader.error);
 			this.stats.reused = (this.stats.reused || 0) + 1;
 		}
 		return { ...shader, resources: compiled.bindings, mesh: compiled.mesh };
@@ -255,7 +284,7 @@ export class GpuWeb {
 		const ps = this.translate(psCode, ShaderStage.Pixel, psUserData);
 		const pipeline = this.device.createRenderPipeline({
 			layout: 'auto',
-			vertex: { module: this.linkedVertexModule(vs, ps), entryPoint: 'main' },
+			vertex: { module: this.vertexModule(vs, ps), entryPoint: 'main' },
 			fragment: { module: ps.module, entryPoint: 'main', targets: [{ format }] },
 			primitive: { topology: 'triangle-list' },
 		});
@@ -301,48 +330,104 @@ export class GpuWeb {
 
 	// --- Game draws (records from kyty.takeDraws(), registers as in KytyPS5's pm4.h) ---
 
-	// The WebGPU texture standing in for a guest color target (CB_COLOR0_*).
-	target(d) {
-		return this.colorTarget({ base: d.rtBase, width: d.rtWidth, height: d.rtHeight, info: d.rtInfo });
+	// What a colour target is drawn as (CB_COLORn_INFO, by kyty.colorTargetFormat): { format, linear
+	// (that of its texture: UNorm for an sRGB one), mapping (the export each of its channels gets),
+	// storage (the guest's stored channel each one is), packed (an integer the shader packs the
+	// colour into), standsFor (the format it replaces, where this GPU can't draw to that one) }.
+	targetFormat(info) {
+		const layout = (info >>> 2) & 0x1f, type = (info >>> 8) & 7, order = (info >>> 11) & 3;
+		const key = info & 0x1f7c;
+		let f = this.targetFormats.get(key);
+		if (!f) {
+			f = { packed: layout === 6 && type === 0, ...this.kyty.colorTargetFormat(info) };
+			f.linear = linearFormat(f.format);
+			if (this.formatCaps?.get(f.linear)?.render === false && /snorm$|^rg11b10ufloat$/.test(f.linear)) {
+				f.standsFor = f.linear;
+				f.format = f.linear = 'rgba16float'; // holds all their values
+			}
+			this.targetFormats.set(key, f);
+		}
+		if (!f.format) throw new Error(`colour target layout ${layout} type ${type} order ${order} not supported yet`);
+		return f;
 	}
 
-	// The WebGPU texture standing in for a guest colour target { base, width, height, info }
-	// (CB_COLORn_*), created on first use and kept by address. sRGB targets are their UNorm format
-	// with an sRGB view to render through, so a compute shader can write them and the screen
-	// shows their bytes as they are.
+	// The WebGPU texture standing in for a guest colour target (a record's targets[i]: CB_COLORn_*),
+	// made on first use and kept by address, with the level and layers that are drawn to. sRGB
+	// targets are their UNorm format with an sRGB view to render through, so a compute shader can
+	// write them and the screen shows their bytes as they are.
 	colorTarget(c) {
-		const format = linearFormat(colorTargetFormat(c.info, this.device.features));
-		let t = this.targets.get(c.base);
-		if (!t || t.width !== c.width || t.height !== c.height || t.format !== format || t.dimension !== '2d' ||
-			!(t.texture.usage & GPUTextureUsage.RENDER_ATTACHMENT)) {
-			if (t) this.retire(t.texture);
-			t = this.createSurface(c.base, { width: c.width, height: c.height, format });
-			t.fresh = true;
+		const { linear: format, storage: order, standsFor } = this.targetFormat(c.info);
+		const dimension = c.volume ? '3d' : '2d', depth = c.volume ? c.depth : 1;
+		const layers = c.volume ? 1 : c.layer + c.layers, levels = Math.min(c.levels, levelCount(c.width, c.height, depth));
+		const t = this.targets.get(c.base);
+		if (t && t.width === c.width && t.height === c.height && t.depth === depth && t.format === format && t.order === order &&
+			t.dimension === dimension && (t.texture.usage & GPUTextureUsage.RENDER_ATTACHMENT)) {
+			if (t.layers < layers || t.levels < levels) this.growSurface(t, { layers, levels });
+			return t;
 		}
-		return t;
+		if (t) this.retireSurface(t);
+		return this.createSurface(c.base, { width: c.width, height: c.height, depth, layers, levels, dimension, format, order, standsFor });
 	}
 
 	// A WebGPU texture kept by guest address in this.targets: { texture, address, width, height,
-	// depth (3D), layers, levels, dimension, format, viewFormats, storage }. Renderable formats
-	// can be render targets; `storage` adds what compute shaders need to write it.
-	createSurface(address, { width, height, depth = 1, layers = 1, levels = 1, dimension = '2d', format, storage = false }) {
-		const viewFormats = SRGB_OF[format] ? [SRGB_OF[format]] : [];
-		const caps = this.formatCaps?.get(format);
-		let usage = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST;
-		if (dimension !== '1d' && (caps ? caps.render : true)) usage |= GPUTextureUsage.RENDER_ATTACHMENT;
-		if (storage) usage |= GPUTextureUsage.STORAGE_BINDING;
-		const texture = this.device.createTexture({ size: [width, height, dimension === '3d' ? depth : layers], dimension: dimension === '3d' ? '3d' : '2d',
-			format, viewFormats, mipLevelCount: levels, usage });
-		const t = { texture, address, width, height, depth, layers, levels, dimension, format, viewFormats, storage, fresh: false };
+	// depth (3D), layers, levels, dimension, format, viewFormats, order (the guest's stored channel
+	// that each of its channels is), standsFor (targetFormat), storage, version (changed) }. Renderable formats can be render targets; `storage` adds what compute shaders need to
+	// write it.
+	createSurface(address, { width, height, depth = 1, layers = 1, levels = 1, dimension = '2d', format, order = IDENTITY, standsFor, storage = false }) {
+		const t = { address, width, height, depth, layers, levels, dimension, format, viewFormats: SRGB_OF[format] ? [SRGB_OF[format]] : [],
+			order, standsFor, storage, version: 0 };
+		this.surfaceTexture(t);
 		this.targets.set(address, t);
 		return t;
+	}
+
+	// Gives a surface a texture of its size, format and uses.
+	surfaceTexture(t) {
+		const caps = this.formatCaps?.get(t.format);
+		let usage = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST;
+		if (caps ? caps.render : true) usage |= GPUTextureUsage.RENDER_ATTACHMENT;
+		if (t.storage) usage |= GPUTextureUsage.STORAGE_BINDING;
+		t.texture = this.device.createTexture({ size: extentOf(t), dimension: t.dimension, format: t.format, viewFormats: t.viewFormats,
+			mipLevelCount: t.levels, usage });
+		t.id = ++this.textureCount;
+	}
+
+	// Moves a surface to a texture with more layers or levels, or that shaders can write, in the same
+	// object, which draws and the screen may hold.
+	growSurface(t, { layers = t.layers, levels = t.levels, storage = t.storage }) {
+		const old = { ...t };
+		t.layers = Math.max(t.layers, layers);
+		t.levels = Math.max(t.levels, levels);
+		t.storage ||= storage;
+		this.surfaceTexture(t);
+		this.copyLevels(old, t.texture);
+		this.retire(old.texture);
+	}
+
+	// Notes that a surface or depth buffer changes: versions tell which copies of it are out of date,
+	// and which of two at one address was drawn to last.
+	changed(t) {
+		t.version = ++this.changes;
+	}
+
+	// Copies every level and layer of a surface or depth buffer into another texture.
+	copyLevels(from, to) {
+		const encoder = this.encoder ?? this.device.createCommandEncoder();
+		for (let mipLevel = 0; mipLevel < (from.levels ?? 1); mipLevel++)
+			encoder.copyTextureToTexture({ texture: from.texture, mipLevel }, { texture: to, mipLevel }, extentOf(from, mipLevel));
+		if (!this.encoding) this.device.queue.submit([encoder.finish()]);
 	}
 
 	// A texture replaced while a batch is being encoded is destroyed once the batch is submitted
 	// (earlier passes in it may use it).
 	retire(texture) {
-		if (this.encoder) this.retired.push(texture);
+		if (this.encoding) this.retired.push(texture);
 		else texture.destroy();
+	}
+
+	// The same for a surface or depth buffer whose place another takes, with the copies made of it.
+	retireSurface(t) {
+		for (const x of [t, ...(t.derived?.values() ?? [])]) this.retire(x.texture);
 	}
 
 	// The texture of a storage image: what the GPU last drew or wrote at its address, made
@@ -353,31 +438,17 @@ export class GpuWeb {
 	surface(image) {
 		const w = image.tsharp, d = describeTsharp(w);
 		const format = linearFormat(image.format);
-		const dimension = d.type === 10 ? '3d' : '2d';
+		const dimension = d.type === 10 ? '3d' : '2d', depth = dimension === '3d' ? d.depth : 1;
 		const layers = d.type === 12 || d.type === 13 ? d.depth : d.type === 11 ? Math.max(d.depth, 6) : 1;
-		let s = this.targets.get(d.address);
-		const fits = s && s.format === format && s.width === d.width && s.height === d.height && s.dimension === dimension &&
-			s.layers >= layers && (dimension !== '3d' || s.depth === d.depth) && s.levels >= Math.min(d.maxMip + 1, maxLevels(d, dimension));
-		if (fits && (s.storage || !image.plan?.direct)) return s;
-		if (fits) {
-			// Same image, not writable yet (a render target): it moves to a writable copy, in the
-			// same object, which draws and the screen may hold.
-			const old = s.texture;
-			const writable = this.createSurface(d.address, { ...s, storage: true });
-			const encoder = this.encoder ?? this.device.createCommandEncoder();
-			for (let level = 0; level < s.levels; level++) {
-				encoder.copyTextureToTexture({ texture: old, mipLevel: level }, { texture: writable.texture, mipLevel: level },
-					[Math.max(1, s.width >> level), Math.max(1, s.height >> level), dimension === '3d' ? Math.max(1, s.depth >> level) : s.layers]);
+		const s = this.targets.get(d.address);
+		const sameSize = s && s.width === d.width && s.height === d.height && s.depth === depth && s.dimension === dimension;
+		if (sameSize && s.layers >= layers && s.levels >= Math.min(d.maxMip + 1, levelCount(d.width, d.height, depth)) && sameTexels(s, format)) {
+			if (image.plan?.direct && s.format === format && !s.storage) {
+				this.growSurface(s, { storage: true });
+				this.stats.storageUpgrades = (this.stats.storageUpgrades || 0) + 1;
 			}
-			if (!this.encoder) this.device.queue.submit([encoder.finish()]);
-			Object.assign(s, { texture: writable.texture, storage: true });
-			this.targets.set(d.address, s);
-			this.retire(old);
-			this.stats.storageUpgrades = (this.stats.storageUpgrades || 0) + 1;
 			return s;
 		}
-		if (s && s.format !== format && s.width === d.width && s.height === d.height)
-			throw new Error(`a shader writes a ${s.format} render target as ${format}`);
 		// The whole image: levels 0..MAX_MIP from array layer 0.
 		const whole = [...w];
 		whole[3] = (whole[3] & ~0xff000) | (d.maxMip << 16);
@@ -385,26 +456,21 @@ export class GpuWeb {
 		const t = this.kyty.readTexture(whole, 0);
 		if (!t.ok) throw new Error(`storage image: ${t.error}`);
 		this.needGuestMemory(t.sourceAddress, t.sourceSize);
-		const largest = t.dimension === '3d' ? Math.max(t.width, t.height, t.slices) : Math.max(t.width, t.height);
-		const levels = t.levels.slice(0, Math.floor(Math.log2(largest)) + 1);
-		const old = s;
-		s = this.createSurface(d.address, { width: t.width, height: t.height, depth: t.dimension === '3d' ? t.slices : 1,
-			layers: t.dimension === '3d' ? 1 : t.slices, levels: levels.length, dimension: t.dimension, format, storage: !!image.plan?.direct });
+		const volume = t.dimension === '3d';
+		const levels = t.levels.slice(0, levelCount(t.width, t.height, volume ? t.slices : 1));
+		const made = this.createSurface(d.address, { width: t.width, height: t.height, depth: volume ? t.slices : 1,
+			layers: volume ? 1 : t.slices, levels: levels.length, dimension: t.dimension, format, storage: !!image.plan?.direct });
 		levels.forEach((level, mipLevel) => {
-			this.device.queue.writeTexture({ texture: s.texture, mipLevel }, level.data, { bytesPerRow: level.bytesPerRow, rowsPerImage: level.rows },
+			this.device.queue.writeTexture({ texture: made.texture, mipLevel }, level.data, { bytesPerRow: level.bytesPerRow, rowsPerImage: level.rows },
 				[level.columns, level.rows, level.slices]);
 		});
-		if (old) {
-			// What the GPU drew there before (a render target of this format and size) stays.
-			if (old.format === format && old.width === s.width && old.height === s.height && old.dimension === '2d' && s.dimension === '2d') {
-				const encoder = this.encoder ?? this.device.createCommandEncoder();
-				encoder.copyTextureToTexture({ texture: old.texture }, { texture: s.texture }, [s.width, s.height, 1]);
-				if (!this.encoder) this.device.queue.submit([encoder.finish()]);
-			}
-			this.retire(old.texture);
+		if (s) {
+			// What the GPU drew there before, in fewer levels or layers of this image, stays.
+			if (sameSize && s.format === format && s.order === made.order && s.layers <= made.layers && s.levels <= made.levels) this.copyLevels(s, made.texture);
+			this.retireSurface(s);
 		}
 		this.stats.storageImages = (this.stats.storageImages || 0) + 1;
-		return s;
+		return made;
 	}
 
 	// The subresources a T# views of a texture kept by address: BASE_LEVEL..LAST_LEVEL (or the
@@ -432,13 +498,14 @@ export class GpuWeb {
 		const range = this.surfaceRange(s, image, dimension);
 		if (!range) throw new Error('a storage image views levels or layers its texture lacks');
 		const view = { dimension, ...range, mipLevelCount: 1 };
-		if (plan.direct) return s.texture.createView({ ...view, format: s.format });
-		const level = range.baseMipLevel;
-		const size = [Math.max(1, s.width >> level), Math.max(1, s.height >> level),
-			dimension === '3d' ? Math.max(1, s.depth >> level) : view.arrayLayerCount];
-		const proxy = this.proxy(plan.format, size, dimension === '3d' ? '3d' : '2d');
-		const copy = { proxy, surface: s, level, layer: view.baseArrayLayer ?? 0, slices: size[2], volume: dimension === '3d' };
-		this.copyThrough(copy, 'in');
+		if (plan.direct && s.format === plan.format) return s.texture.createView({ ...view, format: s.format });
+		const [width, height, depth] = extentOf(s, range.baseMipLevel), volume = dimension === '3d';
+		const slices = volume ? depth : view.arrayLayerCount;
+		const proxy = this.proxy(plan.format, [width, height, slices], volume ? '3d' : '2d');
+		const copy = { proxy: { texture: proxy, format: plan.format, level: 0, layer: 0 },
+			surface: { of: s, texture: s.texture, format: s.format, level: range.baseMipLevel, layer: view.baseArrayLayer ?? 0 },
+			size: [width, height, slices], volume, format: linearFormat(image.format) };
+		this.copyStandIn(copy, 'in');
 		this.pendingCopies.push(copy);
 		this.stats.storageProxies = (this.stats.storageProxies || 0) + 1;
 		return proxy.createView({ dimension });
@@ -449,26 +516,47 @@ export class GpuWeb {
 		const key = `${format}/${size.join('x')}/${dimension}`;
 		let texture = this.proxies.get(key);
 		if (!texture) {
-			texture = this.device.createTexture({ size, dimension, format,
-				usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT });
+			texture = this.device.createTexture({ size, dimension, format, usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING |
+				GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST });
 			this.proxies.set(key, texture);
 		}
 		return texture;
 	}
 
-	// Copies a stand-in's slices from ('in') or into ('out') its image's level with a render pass
-	// per slice, converting the texels (and reinterpreting uint bits as sint).
-	copyThrough(c, direction) {
-		const s = c.surface;
-		const from = direction === 'in' ? { texture: s.texture, format: s.format } : { texture: c.proxy, format: c.proxy.format };
-		const to = direction === 'in' ? { texture: c.proxy, format: c.proxy.format } : { texture: s.texture, format: s.format };
+	// Loads a storage image's stand-in from its surface ('in') or puts it back ('out'): the texels'
+	// values, or, when the surface was drawn in another format, their bytes as the image's format
+	// has them.
+	copyStandIn(c, direction) {
+		const s = c.surface.of;
+		const [from, to] = direction === 'in' ? [c.surface, c.proxy] : [c.proxy, c.surface];
+		if (s.format === c.format || s.standsFor === c.format) this.copySlices(from, to, { slices: c.size[2], volume: c.volume });
+		else if (c.proxy.format === c.format) this.copyBytes(from, to, c.size);
+		else throw new Error(`a shader writes a ${s.format} render target as ${c.format}`);
+		if (direction === 'out') this.changed(s);
+	}
+
+	// Copies levels between textures of any two formats of the same texel size, as bytes.
+	copyBytes(from, to, [width, height, slices]) {
+		const bytesPerRow = Math.ceil(width * texelBytes(from.format) / 256) * 256;
+		const buffer = this.device.createBuffer({ size: bytesPerRow * height * slices, usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+		const encoder = this.encoder ?? this.device.createCommandEncoder();
+		const side = (x) => ({ texture: x.texture, mipLevel: x.level, origin: [0, 0, x.layer], ...(x.aspect ? { aspect: x.aspect } : {}) });
+		encoder.copyTextureToBuffer(side(from), { buffer, bytesPerRow, rowsPerImage: height }, [width, height, slices]);
+		encoder.copyBufferToTexture({ buffer, bytesPerRow, rowsPerImage: height }, side(to), [width, height, slices]);
+		if (this.encoding) this.transient.push(buffer);
+		else { this.device.queue.submit([encoder.finish()]); buffer.destroy(); }
+	}
+
+	// Copies slices between textures of any two formats with a render pass per slice, converting the
+	// texels (and reinterpreting uint bits as sint). from, to: { texture, format, level, layer }.
+	copySlices(from, to, { slices = 1, volume = false } = {}) {
 		const srcKind = sampleKind(from.format), dstKind = sampleKind(to.format);
-		const key = `${srcKind}/${c.volume ? '3d' : '2d'}/${to.format}`;
+		const key = `${srcKind}/${volume ? '3d' : '2d'}/${to.format}`;
 		this.copyPipelines ??= new Map();
 		let pipeline = this.copyPipelines.get(key);
 		if (!pipeline) {
-			const type = c.volume ? `texture_3d<${srcKind}>` : `texture_2d_array<${srcKind}>`;
-			const load = c.volume ? 'textureLoad(src, vec3i(vec2i(v.pos.xy), i32(v.slice)), 0)' : 'textureLoad(src, vec2i(v.pos.xy), 0, 0)';
+			const type = volume ? `texture_3d<${srcKind}>` : `texture_2d_array<${srcKind}>`;
+			const load = volume ? 'textureLoad(src, vec3i(vec2i(v.pos.xy), i32(v.slice)), 0)' : 'textureLoad(src, vec2i(v.pos.xy), 0, 0)';
 			const value = srcKind === dstKind || srcKind === 'f32' || dstKind === 'f32' ? `vec4<${dstKind}>(${load})` : `bitcast<vec4<${dstKind}>>(${load})`;
 			const module = this.device.createShaderModule({ code: `
 @group(0) @binding(0) var src: ${type};
@@ -482,29 +570,28 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 				fragment: { module, entryPoint: 'fs', targets: [{ format: to.format }] } });
 			this.copyPipelines.set(key, pipeline);
 		}
-		const srcLevel = direction === 'in' ? c.level : 0, dstLevel = direction === 'in' ? 0 : c.level;
-		const srcLayer = direction === 'in' ? c.layer : 0, dstLayer = direction === 'in' ? 0 : c.layer;
 		const encoder = this.encoder ?? this.device.createCommandEncoder();
-		for (let i = 0; i < c.slices; i++) {
-			const source = c.volume
-				? from.texture.createView({ dimension: '3d', format: from.format, baseMipLevel: srcLevel, mipLevelCount: 1 })
-				: from.texture.createView({ dimension: '2d-array', format: from.format, baseMipLevel: srcLevel, mipLevelCount: 1, baseArrayLayer: srcLayer + i, arrayLayerCount: 1 });
-			const target = c.volume
-				? { view: to.texture.createView({ dimension: '3d', format: to.format, baseMipLevel: dstLevel, mipLevelCount: 1 }), depthSlice: i }
-				: { view: to.texture.createView({ dimension: '2d', format: to.format, baseMipLevel: dstLevel, mipLevelCount: 1, baseArrayLayer: dstLayer + i, arrayLayerCount: 1 }) };
+		for (let i = 0; i < slices; i++) {
+			const source = volume
+				? from.texture.createView({ dimension: '3d', format: from.format, baseMipLevel: from.level, mipLevelCount: 1 })
+				: from.texture.createView({ dimension: '2d-array', format: from.format, baseMipLevel: from.level, mipLevelCount: 1, baseArrayLayer: from.layer + i, arrayLayerCount: 1 });
+			const target = volume
+				? { view: to.texture.createView({ dimension: '3d', format: to.format, baseMipLevel: to.level, mipLevelCount: 1 }), depthSlice: i }
+				: { view: to.texture.createView({ dimension: '2d', format: to.format, baseMipLevel: to.level, mipLevelCount: 1, baseArrayLayer: to.layer + i, arrayLayerCount: 1 }) };
 			const pass = encoder.beginRenderPass({ colorAttachments: [{ ...target, loadOp: 'clear', storeOp: 'store' }] });
 			pass.setPipeline(pipeline);
 			pass.setBindGroup(0, this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: source }] }));
-			pass.draw(3, 1, 0, c.volume ? i : 0);
+			pass.draw(3, 1, 0, volume ? i : 0);
 			pass.end();
 		}
-		if (!this.encoder) this.device.queue.submit([encoder.finish()]);
+		if (!this.encoding) this.device.queue.submit([encoder.finish()]);
 	}
 
 	// Before a pass's bindings are made: the images its shaders write (made or found now), and
-	// which levels and layers, so that reads of them in the same pass read a copy.
-	prepareStorage(stages) {
-		this.writing = new Map(); // surface -> [{ baseMipLevel, baseArrayLayer, arrayLayerCount }]
+	// which levels and layers, so that reads of them in the same pass read a copy. `drawn`: those of
+	// a draw's own targets.
+	prepareStorage(stages, drawn = []) {
+		this.writing = new Map(drawn); // surface -> [{ baseMipLevel, baseArrayLayer, arrayLayerCount, volume }]
 		this.passes++;
 		for (const stage of stages) {
 			for (const image of stage.resources?.images ?? []) {
@@ -518,33 +605,13 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 		}
 	}
 
-	// A copy of a texture taken before the current pass (one per pass).
-	snapshotOf(s) {
-		if (s.snapshot?.pass === this.passes && s.snapshot.source === s.texture) return s.snapshot.texture;
-		const size = [s.width, s.height, s.dimension === '3d' ? s.depth : s.layers];
-		if (!s.snapshot || s.snapshot.source !== s.texture) {
-			if (s.snapshot) this.retire(s.snapshot.texture);
-			s.snapshot = { source: s.texture, texture: this.device.createTexture({ size, dimension: s.dimension === '3d' ? '3d' : '2d',
-				format: s.format, viewFormats: s.viewFormats, mipLevelCount: s.levels,
-				usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST }) };
-		}
-		const encoder = this.encoder ?? this.device.createCommandEncoder();
-		for (let level = 0; level < s.levels; level++) {
-			encoder.copyTextureToTexture({ texture: s.texture, mipLevel: level }, { texture: s.snapshot.texture, mipLevel: level },
-				[Math.max(1, s.width >> level), Math.max(1, s.height >> level), s.dimension === '3d' ? Math.max(1, s.depth >> level) : s.layers]);
-		}
-		if (!this.encoder) this.device.queue.submit([encoder.finish()]);
-		s.snapshot.pass = this.passes;
-		this.stats.storageSnapshots = (this.stats.storageSnapshots || 0) + 1;
-		return s.snapshot.texture;
-	}
-
-	// After a pass: stand-ins back into their images.
+	// After a pass: stand-ins back into their images, and the images it wrote have changed.
 	finishStorage() {
 		const copies = this.pendingCopies;
 		this.pendingCopies = [];
+		for (const s of this.writing?.keys() ?? []) this.changed(s);
 		this.writing = null;
-		for (const c of copies) this.copyThrough(c, 'out');
+		for (const c of copies) this.copyStandIn(c, 'out');
 	}
 
 	// A 1x1 storage texture for a storage image without a descriptor: what the shader writes
@@ -560,29 +627,82 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 		return this.missingStorageTextures[key];
 	}
 
-	// The WebGPU depth/stencil texture for a guest depth buffer (DB_Z_INFO, DB_STENCIL_INFO and
-	// their bases), or null when the draw neither tests nor clears depth or stencil.
-	depthTarget(d, width, height) {
-		const usesDepth = (d.depthControl & 2) || (d.renderControl & 1);
-		const usesStencil = (d.depthControl & 1) || (d.renderControl & 2);
-		if (!usesDepth && !usesStencil) return null;
-		const zFormat = d.zInfo & 3, stencil = (d.stencilInfo & 1) !== 0;
-		let format = null;
-		if (zFormat === 3) format = stencil ? (this.device.features.has('depth32float-stencil8') ? 'depth32float-stencil8' : 'depth24plus-stencil8') : 'depth32float';
-		else if (zFormat === 1) format = stencil ? 'depth24plus-stencil8' : 'depth16unorm';
-		else if (stencil) format = 'stencil8';
-		const key = zFormat ? d.zWriteBase || d.zReadBase : d.stencilWriteBase;
-		if (!format || !key) return null;
-		let t = this.depthTargets.get(key);
-		if (!t || t.width !== width || t.height !== height || t.format !== format) {
-			t?.texture.destroy();
-			const texture = this.device.createTexture({ size: [width, height], format,
-				usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
-			t = { texture, width, height, format, address: key, fresh: true, version: 0,
-				hasDepth: format !== 'stencil8', hasStencil: format.includes('stencil') };
-			this.depthTargets.set(key, t);
+	// The WebGPU depth/stencil texture for a draw's depth buffer (DB_Z_INFO, DB_STENCIL_INFO, their
+	// bases, DB_DEPTH_SIZE_XY and DB_DEPTH_VIEW), made on first use and kept by the address it is
+	// read at, with the slices the draw needs: { texture, address, width, height, layers, format,
+	// bytes (of the guest's depths), hasDepth, hasStencil, fresh (the slices never drawn to), meta
+	// (depthAttachment), clearValues (those of its last draw), version (changed) }. Null when the draw
+	// uses neither depth nor stencil. A buffer whose size was never set gets the given one.
+	depthTarget(d, use = depthUse(d), [width, height] = [1, 1]) {
+		if (!use) return null;
+		const address = use.hasDepth ? d.zReadBase || d.zWriteBase : d.stencilReadBase || d.stencilWriteBase;
+		if (!address) return null;
+		if (d.depthWidth > 1 || d.depthHeight > 1) {
+			// The mip of DB_DEPTH_VIEW is a surface of that mip's size at the same address.
+			const mip = (d.depthView >>> 26) & 0xf;
+			[width, height] = [d.depthWidth, d.depthHeight].map((v) => Math.max(1, v >>> mip));
 		}
+		const layers = depthSlices(d)[1] + 1;
+		let t = this.depthTargets.get(address);
+		// One that has stencil too also serves draws that don't say so.
+		const hasStencil = use.hasStencil || (!!t?.hasStencil && t.width === width && t.height === height);
+		const z32 = (d.zInfo & 3) === 3, float = this.device.features.has('depth32float-stencil8');
+		const format = !use.hasDepth ? 'stencil8' : z32 ? (hasStencil ? (float ? 'depth32float-stencil8' : 'depth24plus-stencil8') : 'depth32float')
+			: hasStencil ? 'depth24plus-stencil8' : 'depth16unorm';
+		if (t && t.width === width && t.height === height && t.format === format && t.layers >= layers) return t;
+		const old = t;
+		t = { address, width, height, layers, levels: 1, dimension: '2d', format, bytes: z32 ? 4 : 2, fresh: new Set(), version: 0,
+			meta: null, clearValues: [0, 0], hasDepth: format !== 'stencil8', hasStencil: format.includes('stencil') };
+		const grows = old?.width === width && old.height === height && old.hasDepth && t.hasDepth;
+		if (grows) t.layers = Math.max(layers, old.layers);
+		t.texture = this.device.createTexture({ size: extentOf(t), format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING |
+			GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST });
+		t.id = ++this.textureCount;
+		for (let i = 0; i < t.layers; i++) if (!grows || i >= old.layers || old.fresh.has(i)) t.fresh.add(i);
+		if (old) {
+			if (grows) {
+				// More slices, or stencil from now on: what was drawn stays.
+				t.meta = old.meta;
+				t.clearValues = old.clearValues;
+				if (old.format === format) this.copyLevels(old, t.texture);
+				else this.copyDepth(old, t);
+			}
+			this.retireSurface(old);
+			for (const [at, x] of this.stencilTargets) if (x === old) this.stencilTargets.delete(at);
+		}
+		this.depthTargets.set(address, t);
+		if (use.hasStencil) this.stencilTargets.set(d.stencilReadBase || d.stencilWriteBase, t);
 		return t;
+	}
+
+	// Copies depth between depth buffers of different formats, leaving stencil zero.
+	copyDepth(from, to) {
+		this.depthCopies ??= new Map();
+		let pipeline = this.depthCopies.get(to.format);
+		if (!pipeline) {
+			const module = this.device.createShaderModule({ code: `
+@group(0) @binding(0) var depth: texture_depth_2d;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+	let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+	return vec4f(p * 2.0 - 1.0, 0.0, 1.0);
+}
+@fragment fn fs(@builtin(position) at: vec4f) -> @builtin(frag_depth) f32 { return textureLoad(depth, vec2i(at.xy), 0); }` });
+			pipeline = this.device.createRenderPipeline({ layout: 'auto', vertex: { module, entryPoint: 'vs' }, fragment: { module, entryPoint: 'fs', targets: [] },
+				depthStencil: { format: to.format, depthWriteEnabled: true, depthCompare: 'always' } });
+			this.depthCopies.set(to.format, pipeline);
+		}
+		const encoder = this.encoder ?? this.device.createCommandEncoder();
+		const layer = (t, baseArrayLayer, aspect) => t.texture.createView({ dimension: '2d', baseArrayLayer, arrayLayerCount: 1, aspect });
+		for (let i = 0; i < from.layers; i++) {
+			const pass = encoder.beginRenderPass({ colorAttachments: [], depthStencilAttachment: { view: layer(to, i, 'all'),
+				depthLoadOp: 'clear', depthClearValue: 0, depthStoreOp: 'store',
+				...(to.hasStencil ? { stencilLoadOp: 'clear', stencilStoreOp: 'store' } : {}) } });
+			pass.setPipeline(pipeline);
+			pass.setBindGroup(0, this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: layer(from, i, 'depth-only') }] }));
+			pass.draw(3);
+			pass.end();
+		}
+		if (!this.encoding) this.device.queue.submit([encoder.finish()]);
 	}
 
 	// Renders a batch of draws that a game's command buffers recorded, at once when no batch is in
@@ -623,6 +743,7 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 			} catch (e) {
 				this.pendingCopies = [];
 				this.writing = null;
+				this.drawing = null;
 				if (e === NEEDS_GUEST_MEMORY && restarted !== d) {
 					restarted = d;
 					await this.finishCommands();
@@ -740,12 +861,9 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 			this.stats[key] = (this.stats[key] || 0) + 1;
 		}
 		if (!onGpu && groups.some((n) => n === 0)) return; // nothing to run
-		const dispatchThreads = threadDimensions ? groups : null;
+		const cs = this.translate(d.csAddr, ShaderStage.Compute, { ...registersOf(d, 'csUserData'), ...(d.indirectArgs && !onGpu ? { groups } : {}) },
+			this.waveMode(ShaderStage.Compute, (d.initiator >>> 15) & 1 ? 32 : 64, d.threads.reduce((a, n) => a * Math.max(1, n), 1)));
 		if (threadDimensions) groups = groups.map((n, i) => Math.ceil(n / Math.max(1, d.threads[i])));
-		const code = this.kyty.readShaderCode(d.csAddr);
-		const cs = this.translate(code, ShaderStage.Compute, { userData: d.csUserData, shaderBase: d.csAddr,
-			compute: { threads: [...d.threads], rsrc2: d.csRsrc2, waveSize: (d.initiator >>> 15) & 1 ? 32 : 64,
-				...(dispatchThreads ? { dispatchThreads } : {}) } });
 		const pipeline = this.pipelineFor(`compute|${cs.id}`, () => ({ compute: { module: cs.module, entryPoint: 'main' } }));
 		this.prepareStorage([cs]);
 		const entries = this.bindingEntries(cs);
@@ -767,9 +885,10 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 	// results are still on the GPU, once those are in guest memory. The program often waits for
 	// the value one writes, as a sign that the work before it is done. Draws after it in the batch
 	// do find what it writes (held), in guest memory and in their copies of it.
-	memoryOperation({ op, dst, src, size, zero }) {
+	memoryOperation({ op, dst, src, size, fill, value }) {
 		const { kyty, stats } = this;
 		stats.memoryOperations = (stats.memoryOperations || 0) + 1;
+		if (fill) this.depthMetas.get(dst)?.clear();
 		if (!this.pendingWrites.length) {
 			kyty.runGpuMemoryOp(op, null);
 			this.memoryWrites.push({ start: dst, end: dst + size });
@@ -777,7 +896,7 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 		}
 		const onGpu = src && this.onlyOnGpu(src, size);
 		if (dst % 4 || size % 4 || (onGpu && src % 4)) throw NEEDS_GUEST_MEMORY; // WebGPU copies whole words
-		const write = { address: dst, start: dst, end: dst + size, op, zero, held: false, written: ++this.passes };
+		const write = { address: dst, start: dst, end: dst + size, op, zero: fill && value === 0, held: false, written: ++this.passes };
 		if (onGpu) {
 			const from = this.guestBuffer({ address: src, start: src, size });
 			write.buffer = this.upload(new Uint8Array(size), RESULT_USAGE);
@@ -833,7 +952,7 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 		// Whole words, which is what copies between buffers move. The bytes past the end are the
 		// guest's too, so that such a copy changes nothing there.
 		const contents = () => this.kyty.readShaderMemory(b.address, Math.ceil(b.size / 4) * 4);
-		if (!this.encoder) return this.upload(contents(), usage, true); // draw(), outside a batch
+		if (!this.encoding) return this.upload(contents(), usage, true); // draw(), outside a batch
 		let g = this.guestBuffers.get(key);
 		if (!g || this.changedSince(g, false)) {
 			const bytes = contents();
@@ -979,13 +1098,11 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 				const at = userDataSlot(reg);
 				if (at) (at.stage === 'vs' ? vsUserData : psUserData)[at.slot] = value;
 			}
-			const draw = { ...d, indirectArgs: 0, vsUserData, psUserData, vertexCount: r[0], instanceCount: r[1] };
-			if (indexed) {
-				// INDEX_BUFFER_SIZE bounds each record's count, as KytyPS5 clamps it.
-				if (d.vertexCount) draw.vertexCount = Math.min(r[0], d.vertexCount);
-				draw.indexAddr = d.indexAddr + r[2] * (d.indexType ? 4 : 2);
-			}
-			draws.push(draw);
+			// GE_INDX_OFFSET doesn't count for these; INDEX_BUFFER_SIZE bounds each record's count, as
+			// KytyPS5 clamps it.
+			draws.push(changedRecord(d, { indirectArgs: 0, vsUserData, psUserData, instanceCount: r[1], indexOffset: 0,
+				vertexCount: indexed && d.vertexCount ? Math.min(r[0], d.vertexCount) : r[0],
+				...(indexed ? { indexAddr: d.indexAddr + r[2] * [2, 4, 1, 2][d.indexType & 3] } : {}) }));
 		}
 		return draws;
 	}
@@ -1015,7 +1132,8 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 		for (const [reg, word] of indirectPatches(d.indirectRegs, indexed, (w) => w)) {
 			const at = userDataSlot(reg);
 			const stage = at && (at.stage === 'vs' ? vs : ps);
-			const dword = stage ? [...(stage.resources.userDataRegisters ?? [])].indexOf(at.slot) : -1;
+			if (!stage) continue;
+			const dword = [...(stage.resources.userDataRegisters ?? [])].indexOf(at.slot);
 			if (dword < 0) continue;
 			let s = stages.find((x) => x.stage === stage);
 			if (!s) {
@@ -1077,9 +1195,11 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 	}
 
 	encodeDraw(d) {
-		if (!d.vsAddr || !d.psAddr) throw new Error('draw without vertex or pixel shader');
+		if (!d.indirectArgs && (!d.vertexCount || !d.instanceCount)) return;
+		if (this.encodeTargetOperation(d)) return;
+		if (!d.vsAddr) throw new Error('draw without a vertex shader');
 		// A primitive (NGG) shader runs as compute work, then a draw of the primitives it made.
-		const primitiveShader = isPrimitiveShaderDraw(d);
+		const primitiveShader = d.primitiveShader !== 0;
 		if (d.indirectArgs) {
 			const draws = this.indirectRecords(d);
 			if (draws) {
@@ -1089,198 +1209,374 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 			}
 			if (primitiveShader) throw NEEDS_GUEST_MEMORY;
 		}
-		// Rectangle lists run the vertex shader three times per vertex (rectVertexModule); triangle
-		// fans, polygons, quads and line loops become lists of indices (expandPrimitives).
-		const rect = !primitiveShader && isRectList(d.primType);
-		let expanded = null;
-		if (!primitiveShader && !rect && !TOPOLOGIES[d.primType]) {
-			if (d.indirectArgs) throw NEEDS_GUEST_MEMORY;
-			expanded = expandPrimitives(d.primType, d.indexAddr ? this.guestIndices(d) : Uint32Array.from({ length: d.vertexCount }, (_, i) => i));
-			if (!expanded) throw new Error(`primitive type ${d.primType} not supported yet`);
-			this.stats.expandedDraws = (this.stats.expandedDraws || 0) + 1;
-		}
-		if (rect && d.indirectArgs) throw NEEDS_GUEST_MEMORY;
-		let topology = primitiveShader ? null : rect ? 'triangle-list' : expanded ? expanded.topology : TOPOLOGIES[d.primType];
-		// Rectangles are drawn without culling, as KytyPS5 draws them.
-		const cull = rect ? 0 : ((d.modeCntl & 1) ? 1 : 0) | ((d.modeCntl & 2) ? 2 : 0);
-		if (cull === 3) return; // both faces culled: nothing to draw
 
-		// Colour targets: export e goes to the e-th target CB_SHADER_MASK enables
-		// (ShaderPixelExportTarget), is dropped when SPI_SHADER_COL_FORMAT says ZERO, and a target
-		// is written only where CB_TARGET_MASK allows.
-		const slots = [];
-		let uintMask = 0, sintMask = 0;
-		for (let e = 0; e < 8; e++) {
-			const slot = exportTarget(d.shaderMask >>> 0, e);
-			if (slot >= 8) break;
-			const mode = (d.colFormat >>> (4 * e)) & 0xf, t = d.targets[slot];
-			const mask = (d.targetMaskAll >>> (4 * slot)) & (d.shaderMask >>> (4 * slot)) & 0xf;
-			if (!mode || !mask || !t.base || !((t.info >>> 2) & 0x1f)) continue;
-			const type = (t.info >>> 8) & 7;
-			if (type === 4) uintMask |= 1 << e;
-			if (type === 5) sintMask |= 1 << e;
-			slots.push({ slot, mask, ...t });
-		}
-		const vsCode = this.kyty.readShaderCode(d.vsAddr), psCode = this.kyty.readShaderCode(d.psAddr);
+		const waves = (d.shaderStages & 0x400000) !== 0 ? 32 : 64; // VGT_SHADER_STAGES_EN.GS_W32_EN
 		const vs = primitiveShader
-			? this.translate(vsCode, ShaderStage.Mesh, { userData: d.vsUserData, shaderBase: d.vsAddr, mesh: d.ngg })
-			: this.translate(vsCode, ShaderStage.Vertex, { userData: d.vsUserData, shaderBase: d.vsAddr });
-		if (primitiveShader) topology = ['point-list', 'line-list', 'triangle-list'][vs.mesh.outputPrimitiveSize - 1];
-		const ps = this.translate(psCode, ShaderStage.Pixel, { userData: d.psUserData, shaderBase: d.psAddr,
-			pixel: { inputNum: d.psInControl & 0x3f, settings: d.psInputCntl, inputAddr: d.psInputAddr,
-				shaderMask: d.shaderMask >>> 0, colFormat: d.colFormat >>> 0, uintMask, sintMask } });
-		ps.outputs ??= fragmentOutputLocations(ps.wgsl);
-		// KytyPS5 skips rectangle lists whose vertex shader exports no parameters for a pixel shader
-		// that reads some (RenderExecutor's DrawIndexAuto).
-		if (rect && (ps.inputs ?? fragmentInputs(ps.wgsl)).length &&
-			!(vs.vertexInterface ?? vertexInterface(vs.wgsl))?.outputs.some((o) => o.location >= 0)) {
+			? this.translate(d.vsAddr, ShaderStage.Mesh, registersOf(d, 'vsUserData'), this.waveMode(ShaderStage.Compute, waves, waves))
+			: this.translate(d.vsAddr, ShaderStage.Vertex, registersOf(d, 'vsUserData'));
+		// (Without colour outputs, a pixel shader runs only for the depth or coverage it decides.)
+		const ps = d.pixelActive ? this.translate(d.psAddr, ShaderStage.Pixel, registersOf(d, 'psUserData')) : null;
+		// Rectangle lists run the vertex shader three times per vertex (rectListVertexShader). KytyPS5
+		// skips those whose vertex shader exports no parameters for a pixel shader that reads some
+		// (RenderExecutor's DrawIndexAuto).
+		const rect = !primitiveShader && isRectList(d.primType);
+		if (rect && d.indirectArgs) throw NEEDS_GUEST_MEMORY;
+		if (rect && ps?.inputs.length && !vs.vertexInterface?.outputs.some((o) => o.location >= 0)) {
 			this.stats.rectListsSkipped = (this.stats.rectListsSkipped || 0) + 1;
 			return;
 		}
-		// format: what the draw renders as (an sRGB view of a UNorm texture for sRGB targets).
-		const colors = slots.filter((c) => ps.outputs.has(c.slot))
-			.map((c) => ({ ...c, format: colorTargetFormat(c.info, this.device.features), target: this.colorTarget(c) }));
-		const size = colors[0]?.target ?? null;
-		const width = size ? size.width : d.depthWidth, height = size ? size.height : d.depthHeight;
-		if (colors.some((c) => c.target.width !== width || c.target.height !== height))
-			throw new Error('colour targets of different sizes not supported yet');
-		const depth = this.depthTarget(d, width, height);
-		if (!colors.length && !depth) return; // nothing this draw can change
-		if (depth) depth.version++; // what was read from it as a texture is out of date
-		if (!colors.length && !(width > 1 && height > 1)) throw new Error('depth-only draw without a depth size');
-		this.currentTargets = new Set(colors.map((c) => c.target));
-		this.currentDepth = depth;
 
-		// Scissor (KytyPS5's calc_final_scissor, worked out when the draw was recorded).
-		const [l, t, r, b] = d.scissor ?? [0, 0, 16384, 16384];
-		const sx = Math.min(Math.max(l, 0), width), sy = Math.min(Math.max(t, 0), height);
-		const sw = Math.min(Math.max(r, 0), width) - sx, sh = Math.min(Math.max(b, 0), height) - sy;
-		if (sw <= 0 || sh <= 0) return; // scissored away
-
-		// VGT_INDEX_TYPE 0: 16-bit, 1: 32-bit, 2: 8-bit (widened to 16 bits: WebGPU has no 8-bit indices).
-		const indexFormat = expanded || (d.indexType & 3) === 1 ? 'uint32' : 'uint16';
-		const strip = topology.endsWith('strip') && (d.indexAddr || expanded) && !primitiveShader ? { stripIndexFormat: indexFormat } : {};
-		const primitive = { topology, ...strip, frontFace: (d.modeCntl & 4) ? 'cw' : 'ccw',
-			cullMode: cull === 1 ? 'front' : cull === 2 ? 'back' : 'none' };
-		const fragmentTargets = [];
-		let usesBlendConstant = false;
-		for (const c of colors) {
-			const blend = /int$|32float/.test(c.format) ? null : blendState(c.blend);
-			if (blend && usesConstant(c.blend)) usesBlendConstant = true;
-			fragmentTargets[c.slot] = { format: c.format, writeMask: c.mask, ...(blend ? { blend } : {}) };
-		}
-		for (let i = 0; i < fragmentTargets.length; i++) fragmentTargets[i] ??= null;
-		const stencil = depth?.hasStencil ? stencilState(d) : null;
-		const depthStencil = depth && {
-			format: depth.format,
-			...(depth.hasDepth ? {
-				depthWriteEnabled: !!(d.depthControl & 2) && !!(d.depthControl & 4),
-				depthCompare: (d.depthControl & 2) ? COMPARE[(d.depthControl >>> 4) & 7] : 'always',
-			} : {}),
-			...(stencil ? stencil.pipeline : {}),
-		};
-		// PA_SU_SC_MODE_CNTL.PROVOKING_VTX_LAST: which vertex flat inputs take (WebGPU's is the first).
-		const provokingLast = primitiveShader && !!d.ngg.provokingLast;
-		const pipeKey = [vs.id, ps.id, primitiveShader ? `mesh${provokingLast ? 1 : 0}` : rect ? `rect${d.indexAddr ? 1 : 0}` : '',
-			topology, strip.stripIndexFormat || '',
-			primitive.frontFace, primitive.cullMode, JSON.stringify(fragmentTargets), JSON.stringify(depthStencil)].join('|');
-		const pipeline = this.pipelineFor(pipeKey, () => {
-			const module = primitiveShader ? this.meshVertexModule(vs, ps, provokingLast)
-				: rect ? this.rectVertexModule(vs, ps, !!d.indexAddr) : this.linkedVertexModule(vs, ps);
-			return {
-				vertex: { module, entryPoint: 'main' },
-				fragment: { module: ps.module, entryPoint: 'main', targets: fragmentTargets },
-				primitive,
-				...(depthStencil ? { depthStencil } : {}),
-			};
-		});
-		this.prepareStorage([vs, ps]);
-		const work = primitiveShader ? this.meshWork(d, vs) : null;
-		const entries = primitiveShader ? this.bindingEntries(ps) : [...this.bindingEntries(vs), ...this.bindingEntries(ps)];
-		if (rect && d.indexAddr)
-			entries.push({ binding: RECT_INDICES_SLOT, resource: { buffer: this.upload(new Uint8Array(Uint32Array.from(this.guestIndices(d)).buffer)) } });
-		const indirect = d.indirectArgs && !primitiveShader ? this.prepareIndirect(d, vs, ps, entries) : null;
-		if ((indirect && !indirect.count) || (primitiveShader && !work)) {
-			this.finishStorage();
-			this.currentTargets = null;
-			this.currentDepth = null;
+		// What it draws to, and where there.
+		const colors = ps ? this.colorAttachments(d, ps) : [];
+		let depth = this.depthAttachment(d, colors);
+		const { width, height, area } = passSize(colors, depth, d, this.device.limits.maxTextureDimension2D);
+		const view = viewportState(d, width, height);
+		const scissor = view && intersect(d.scissor, area, view.clip);
+		if (!scissor || (!colors.length && !depth && !ps)) {
+			if (primitiveShader && vs.resources.buffers.some((b) => b.written)) this.encodeMeshOnly(d, vs);
 			return;
 		}
-		// A render pass for the draw; a primitive shader draw too big for one dispatch has one per
-		// dispatch (`first` clears what the draw clears).
-		const begin = (first) => {
-			const colorAttachments = [];
-			for (const c of colors) {
-				const view = c.target.texture.createView({ dimension: '2d', format: c.format, baseMipLevel: 0, mipLevelCount: 1,
-					baseArrayLayer: 0, arrayLayerCount: 1 });
-				colorAttachments[c.slot] = { view, loadOp: c.target.fresh ? 'clear' : 'load', clearValue: { r: 0, g: 0, b: 0, a: 1 }, storeOp: 'store' };
-				c.target.fresh = false;
-			}
-			for (let i = 0; i < colorAttachments.length; i++) colorAttachments[i] ??= null;
-			let depthStencilAttachment;
-			if (depth) {
-				depthStencilAttachment = { view: depth.texture.createView() };
-				if (depth.hasDepth) Object.assign(depthStencilAttachment, {
-					depthLoadOp: (first && (d.renderControl & 1)) || depth.fresh ? 'clear' : 'load',
-					depthClearValue: Math.min(1, Math.max(0, d.depthClear)), depthStoreOp: 'store' });
-				if (depth.hasStencil) Object.assign(depthStencilAttachment, {
-					stencilLoadOp: (first && (d.renderControl & 2)) || depth.fresh ? 'clear' : 'load',
-					stencilClearValue: d.stencilClear & 0xff, stencilStoreOp: 'store' });
-				depth.fresh = false;
-			}
-			const pass = this.encoder.beginRenderPass({ colorAttachments, ...(depth ? { depthStencilAttachment } : {}) });
-			if (usesBlendConstant) pass.setBlendConstant([...d.blendConst]);
-			if (stencil) pass.setStencilReference(stencil.reference);
+		// A pass needs an attachment, and a shader that writes depth a depth buffer.
+		if (ps && !depth && (ps.writesDepth || !colors.length)) depth = this.scratchDepth(width, height);
+		this.drawing = { depth };
+
+		// How its vertices make primitives: as they are, or as lists of indices for the types WebGPU
+		// lacks (fans, polygons, quads, line loops) and for flat inputs from a primitive's last vertex.
+		const triangles = !primitiveShader && !rect && ![1, 2, 3, 18].includes(d.primType);
+		const provokingLast = ((d.modeControl >>> 19) & 1) !== 0 && !!ps?.inputs.some((i) => i.interpolate.includes('flat'));
+		let expanded = null;
+		if (!primitiveShader && !rect && (!TOPOLOGIES[d.primType] || (provokingLast && d.primType !== 1))) {
+			if (d.indirectArgs) throw NEEDS_GUEST_MEMORY;
+			expanded = expandPrimitives(d.primType, d.indexAddr ? this.guestIndices(d) : Uint32Array.from({ length: d.vertexCount }, (_, i) => i),
+				{ restart: restartIndex(d), provokingLast });
+			if (!expanded) throw new Error(`primitive type ${d.primType} not supported yet`);
+			this.stats.expandedDraws = (this.stats.expandedDraws || 0) + 1;
+		}
+		const topology = primitiveShader ? ['point-list', 'line-list', 'triangle-list'][vs.mesh.outputPrimitiveSize - 1]
+			: rect ? 'triangle-list' : expanded ? expanded.topology : TOPOLOGIES[d.primType];
+		// Rectangles are drawn without culling, as KytyPS5 draws them.
+		const cull = rect || !topology.startsWith('triangle') ? 0 : d.modeControl & 3;
+		if (cull === 3) return; // both faces culled: nothing to draw
+
+		this.prepareStorage(ps ? [vs, ps] : [vs], colors.map((c) => [c.target, [{ baseMipLevel: c.level, baseArrayLayer: c.layer, arrayLayerCount: 1, volume: c.volume }]]));
+		const indices = primitiveShader || rect ? null : expanded ? { ...this.indexBuffer(expanded.indices), format: 'uint32', count: expanded.indices.length }
+			: d.indexAddr ? this.drawIndices(d, topology) : null;
+
+		// The pipeline.
+		const stencil = depth?.use.testStencil ? this.stencilStateOf(d, depth.use.writeStencil) : null;
+		const bias = depth?.target.hasDepth && topology.startsWith('triangle') ? depthBias(d, depth.target.format) : null;
+		const compare = depth?.use.testDepth ? (d.depthControl >>> 4) & 7 : 7;
+		const unclipped = !depthClipped(d) && this.device.features.has('depth-clip-control');
+		const strip = topology.endsWith('strip') && indices ? indices.format : '';
+		const vertex = { kind: primitiveShader ? 'mesh' : rect ? 'rect' : '', indexed: rect && (!!d.indexAddr || !!d.indexOffset),
+			provokingLast: primitiveShader && provokingLast, transform: !!view.transform };
+		const key = [vs.id, ps ? ps.id : '', vertex.kind, vertex.indexed ? 1 : 0, vertex.provokingLast ? 1 : 0, vertex.transform ? 1 : 0,
+			topology, strip, cull, d.modeControl & 4, unclipped ? 1 : 0, ...colors.map((c) => `${c.slot} ${c.format} ${c.mask} ${c.blendKey}`),
+			depth ? `${depth.target.format} ${depth.use.writeDepth ? 1 : 0} ${compare} ${stencil?.key ?? ''} ${bias ? Object.values(bias).join(' ') : ''}` : ''].join('|');
+		const pipeline = this.pipelineFor(key, () => {
+			const targets = [];
+			for (const c of colors) targets[c.slot] = { format: c.format, writeMask: c.mask, ...(c.blend ? { blend: c.blend } : {}) };
+			for (let i = 0; i < targets.length; i++) targets[i] ??= null;
+			return {
+				vertex: { module: this.vertexModule(vs, ps, vertex), entryPoint: 'main' },
+				...(ps ? { fragment: { module: ps.module, entryPoint: 'main', targets } } : {}),
+				primitive: { topology, ...(strip ? { stripIndexFormat: strip } : {}), frontFace: (d.modeControl & 4) ? 'cw' : 'ccw',
+					cullMode: ['none', 'front', 'back'][cull], ...(unclipped ? { unclippedDepth: true } : {}) },
+				...(depth ? { depthStencil: { format: depth.target.format,
+					...(depth.target.hasDepth ? { depthWriteEnabled: depth.use.writeDepth, depthCompare: COMPARE[compare] } : {}), ...bias, ...stencil?.pipeline } } : {}),
+			};
+		});
+
+		// What its shaders read.
+		const work = primitiveShader ? this.meshWork(d, vs) : null;
+		const entries = [...(primitiveShader ? [] : this.bindingEntries(vs)), ...(ps ? this.bindingEntries(ps) : [])];
+		if (vertex.indexed) entries.push({ binding: RECT_INDICES_SLOT, resource: { buffer: this.upload(new Uint8Array(this.rectIndices(d).buffer)) } });
+		const indirect = d.indirectArgs ? this.prepareIndirect(d, vs, ps, entries) : null;
+		if ((indirect && !indirect.count) || (primitiveShader && !work)) {
+			this.finishStorage();
+			this.drawing = null;
+			return;
+		}
+		const transform = view.transform && this.transformGroup(pipeline, view.transform);
+		const constant = blendConstant(d, colors.filter((c) => c.blend).map((c) => d.targets[c.slot].blend));
+
+		const pass = () => {
+			const pass = this.beginPass({ colors, depth, width, height, alone: !!ps?.writesMemory });
 			pass.setPipeline(pipeline);
-			const [xs, xo, ys, yo] = d.viewport;
-			if (xs !== 0 && ys !== 0) {
-				const x = Math.max(0, xo - Math.abs(xs)), y = Math.max(0, yo - Math.abs(ys));
-				const w = Math.min(width - x, 2 * Math.abs(xs)), h = Math.min(height - y, 2 * Math.abs(ys));
-				const z0 = d.viewport[5], z1 = d.viewport[5] + d.viewport[4];
-				const clamp = (v) => Math.min(1, Math.max(0, Number.isFinite(v) ? v : 0));
-				const minZ = clamp(Math.min(z0, z1)), maxZ = clamp(Math.max(z0, z1));
-				if (w > 0 && h > 0) pass.setViewport(x, y, w, h, minZ, maxZ === minZ && maxZ === 0 ? 1 : maxZ);
-			}
-			pass.setScissorRect(sx, sy, sw, sh);
+			pass.setViewport(view.x, view.y, view.width, view.height, view.minDepth, view.maxDepth);
+			pass.setScissorRect(...scissor);
+			if (constant) pass.setBlendConstant(constant);
+			if (stencil) pass.setStencilReference(stencil.reference);
+			if (transform) pass.setBindGroup(1, transform);
 			return pass;
 		};
 		if (work) {
 			// Each dispatch's primitives: slot p of record r is vertices p * size .. p * size + size - 1.
 			const layout = pipeline.getBindGroupLayout(0);
 			const m = vs.mesh;
-			work.chunks.forEach((chunk, i) => {
+			for (const chunk of work.chunks) {
 				this.encodeMeshDispatch(work, chunk);
-				const pass = begin(i === 0);
-				pass.setBindGroup(0, this.device.createBindGroup({ layout, entries: [
+				const render = pass();
+				render.setBindGroup(0, this.device.createBindGroup({ layout, entries: [
 					{ binding: 0, resource: { buffer: work.records } },
 					{ binding: 1, resource: { buffer: work.params, offset: chunk.offset, size: m.drawDwords * 4 } },
 					...entries] }));
-				pass.draw(chunk.groups * m.maxPrimitives * m.outputPrimitiveSize, chunk.instances);
-				pass.end();
-			});
+				render.draw(chunk.groups * m.maxPrimitives * m.outputPrimitiveSize, chunk.instances);
+			}
 			this.stats.primitiveShaderDraws = (this.stats.primitiveShaderDraws || 0) + 1;
 		} else {
-			const indices = rect ? null : expanded ? this.indexBuffer(expanded.indices) : d.indexAddr ? this.drawIndices(d, !!strip.stripIndexFormat) : null;
-			const pass = begin(true);
-			if (entries.length) pass.setBindGroup(0, this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries }));
-			if (indices) pass.setIndexBuffer(indices.buffer, indexFormat, indices.offset, indices.size);
+			const group = entries.length ? this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries }) : null;
+			const render = pass();
+			if (group) render.setBindGroup(0, group);
+			if (indices) render.setIndexBuffer(indices.buffer, indices.format, indices.offset, indices.size);
 			if (rect) {
 				// Six vertices (two triangles) per rectangle of three.
-				pass.draw(Math.floor(d.vertexCount / 3) * 6, d.instanceCount);
+				render.draw(Math.floor(d.vertexCount / 3) * 6, d.instanceCount);
 				this.stats.rectListDraws = (this.stats.rectListDraws || 0) + 1;
 			} else if (indirect) {
-				indirect.issue(pass, pipeline.getBindGroupLayout(0));
+				indirect.issue(render, pipeline.getBindGroupLayout(0));
 			} else if (indices) {
-				pass.drawIndexed(expanded ? expanded.indices.length : d.vertexCount, d.instanceCount);
+				render.drawIndexed(indices.count, d.instanceCount, 0, d.indexOffset | 0);
 			} else {
-				pass.draw(d.vertexCount, d.instanceCount);
+				render.draw(d.vertexCount, d.instanceCount, d.indexOffset);
 			}
-			pass.end();
 		}
+		if (depth?.use.writeDepth || depth?.use.writeStencil) this.changed(depth.target);
 		this.finishStorage();
-		this.currentTargets = null;
-		this.currentDepth = null;
+		this.drawing = null;
 		if (colors.length) this.lastTarget = (colors.find((c) => c.slot === 0) ?? colors[0]).target;
+	}
+
+	// The targets that a draw's pixel shader writes: [{ slot, target, format (what it renders as: an
+	// sRGB view of a UNorm texture for sRGB targets), level, layer, volume, width, height, mask,
+	// blend, blendKey }].
+	colorAttachments(d, ps) {
+		const colors = [];
+		for (let slot = 0; slot < 8; slot++) {
+			const t = d.targets[slot];
+			if (!((d.colorOutputs >>> slot) & 1) || !ps.outputs.has(slot) || !t.base || !((t.info >>> 2) & 0x1f)) continue;
+			const f = this.targetFormat(t.info), target = this.colorTarget(t);
+			const level = Math.min(t.level, target.levels - 1), layer = Math.min(t.layer, (t.volume ? extentOf(target, level)[2] : target.layers) - 1);
+			const [width, height] = extentOf(target, level);
+			// Integer targets don't blend, 32-bit float ones where the GPU can; BLEND_BYPASS turns it off.
+			const blends = !f.packed && !/int$/.test(f.linear) && !((t.info >>> 16) & 1) &&
+				(!/32float$/.test(f.linear) || this.device.features.has('float32-blendable'));
+			const secondSource = slot === 0 ? ps.secondSource : undefined;
+			const blend = blends ? blendState(t.blend, { mapping: f.mapping, secondSource }) : null;
+			colors.push({ slot, target, format: f.format, level, layer, volume: !!t.volume, width, height, blend, blendKey: blend ? `${t.blend} ${f.mapping}` : '',
+				mask: f.packed ? 1 : writeMask(f.mapping, (d.targetMask >>> (4 * slot)) & (d.shaderMask >>> (4 * slot)) & 0xf) });
+		}
+		return colors;
+	}
+
+	// The depth buffer a draw uses: { target, use (depthUse), layer, width, height, clearDepth,
+	// clearStencil, depthValue, stencilValue (what its pass starts with), meta, readOnly }, or null.
+	//
+	// Games clear a depth buffer by filling its HTILE, the metadata that says which tiles have
+	// nothing drawn yet, with a compute shader or a DMA fill. KytyPS5 keeps no HTILE: a fill at
+	// the address of one marks all slices as cleared, and the next draw to a slice starts by
+	// clearing it to DB_DEPTH_CLEAR. Here this.depthMetas has the slices drawn to since the last fill.
+	depthAttachment(d, colors) {
+		const use = depthUse(d);
+		const target = this.depthTarget(d, use, colors.length ? [colors[0].width, colors[0].height] : undefined);
+		if (!target) return null;
+		const [layer] = depthSlices(d);
+		let meta = null;
+		if (d.htileBase && (d.zInfo >>> 29) & 1) { // TILE_SURFACE_ENABLE
+			meta = this.depthMetas.get(d.htileBase);
+			if (!meta) {
+				meta = new Set(Array.from({ length: target.layers }, (_, i) => i).filter((i) => !target.fresh.has(i)));
+				this.depthMetas.set(d.htileBase, meta);
+			}
+		}
+		const fresh = target.fresh.has(layer), cleared = !!meta && !meta.has(layer);
+		const tileStencil = ((d.stencilInfo >>> 29) & 1) === 0; // TILE_STENCIL_DISABLE
+		const depthValue = Math.min(1, Math.max(0, d.depthClear || 0)), stencilValue = d.stencilClear & 0xff;
+		target.meta = meta;
+		target.clearValues = [depthValue, stencilValue];
+		return { target, use, layer, width: target.width, height: target.height, meta, readOnly: false, depthValue, stencilValue,
+			clearDepth: target.hasDepth && (use.clearDepth || fresh || cleared),
+			clearStencil: target.hasStencil && (use.clearStencil || fresh || (cleared && tileStencil)) };
+	}
+
+	// Clears a draw's depth buffer before its pass.
+	clearDepth(depth) {
+		this.encoder.beginRenderPass({ colorAttachments: [], depthStencilAttachment: this.depthStencilAttachment(depth) }).end();
+	}
+
+	// Carries out the clears that slices of a depth buffer wait for, before something other than a draw
+	// to them needs their contents.
+	settleDepth(t) {
+		const [depthValue, stencilValue] = t.clearValues;
+		for (let layer = 0; t.meta && layer < t.layers; layer++) {
+			if (!t.meta.has(layer)) this.clearDepth({ target: t, layer, meta: t.meta, clearDepth: t.hasDepth, clearStencil: t.hasStencil, depthValue, stencilValue });
+		}
+	}
+
+	// A depth buffer for draws that have no attachment, or whose shader writes a depth nothing keeps.
+	scratchDepth(width, height) {
+		const key = `depth/${width}x${height}`, format = 'depth16unorm';
+		let texture = this.proxies.get(key);
+		if (!texture) {
+			texture = this.device.createTexture({ size: [width, height], format, usage: GPUTextureUsage.RENDER_ATTACHMENT });
+			this.proxies.set(key, texture);
+		}
+		return { target: { texture, id: 'scratch', format, hasDepth: true, hasStencil: false }, use: { writeDepth: false }, layer: 0, width, height,
+			clearDepth: false, clearStencil: false, scratch: true };
+	}
+
+	// The render pass for a draw: the one the draws before it opened, if it draws to the same
+	// attachments, clears none, and no shader of either writes memory or textures (alone), since
+	// WebGPU doesn't let a pass read what it writes. Attachments of one pass have one size in WebGPU:
+	// a colour target of another is drawn through a stand-in of the pass's.
+	beginPass({ colors, depth, width, height, alone }) {
+		const key = [...colors.map((c) => `${c.slot} ${c.target.id} ${c.format} ${c.level} ${c.layer}`),
+			depth ? `${depth.target.id} ${depth.layer} ${depth.readOnly ? 1 : 0}` : '', width, height].join('|');
+		const open = this.openPass;
+		if (open && !alone && open.key === key && !depth?.clearDepth && !depth?.clearStencil) return open.pass;
+		const encoder = this.encoder, standIns = [], colorAttachments = [];
+		for (const c of colors) {
+			let { texture } = c.target, baseMipLevel = c.level, layer = c.layer, dimension = c.volume ? '3d' : '2d';
+			if (c.width !== width || c.height !== height) {
+				const x = { texture: this.drawStandIn(c.slot, c.target, width, height), of: { texture, mipLevel: c.level, origin: [0, 0, c.layer] },
+					size: [Math.min(width, c.width), Math.min(height, c.height), 1] };
+				encoder.copyTextureToTexture(x.of, { texture: x.texture }, x.size);
+				standIns.push(x);
+				({ texture } = x);
+				baseMipLevel = layer = 0;
+				dimension = '2d';
+			}
+			colorAttachments[c.slot] = { view: texture.createView({ dimension, format: c.format, baseMipLevel, mipLevelCount: 1,
+				...(dimension === '3d' ? {} : { baseArrayLayer: layer, arrayLayerCount: 1 }) }), ...(dimension === '3d' ? { depthSlice: layer } : {}),
+				loadOp: 'load', storeOp: 'store' };
+		}
+		for (let i = 0; i < colorAttachments.length; i++) colorAttachments[i] ??= null;
+		const pass = encoder.beginRenderPass({ colorAttachments, ...(depth ? { depthStencilAttachment: this.depthStencilAttachment(depth) } : {}) });
+		this.openPass = { pass, key: alone ? null : key, standIns };
+		this.stats.renderPasses = (this.stats.renderPasses || 0) + 1;
+		return pass;
+	}
+
+	// A pass's depth attachment. What it clears it clears once.
+	depthStencilAttachment(depth) {
+		const { target, readOnly } = depth;
+		const out = { view: target.texture.createView({ dimension: '2d', baseArrayLayer: depth.layer, arrayLayerCount: 1 }) };
+		if (depth.scratch) return { ...out, depthLoadOp: 'clear', depthClearValue: 0, depthStoreOp: 'discard' };
+		if (target.hasDepth) Object.assign(out, readOnly ? { depthReadOnly: true }
+			: { depthLoadOp: depth.clearDepth ? 'clear' : 'load', depthClearValue: depth.depthValue, depthStoreOp: 'store' });
+		if (target.hasStencil) Object.assign(out, readOnly ? { stencilReadOnly: true }
+			: { stencilLoadOp: depth.clearStencil ? 'clear' : 'load', stencilClearValue: depth.stencilValue, stencilStoreOp: 'store' });
+		if (depth.clearDepth || depth.clearStencil) this.changed(target);
+		target.fresh.delete(depth.layer);
+		depth.meta?.add(depth.layer);
+		depth.clearDepth = depth.clearStencil = false;
+		return out;
+	}
+
+	endPass() {
+		const open = this.openPass;
+		if (!open) return;
+		this.openPass = null;
+		open.pass.end();
+		for (const x of open.standIns) this.#encoder.copyTextureToTexture({ texture: x.texture }, x.of, x.size);
+	}
+
+	// A texture of a pass's size that a colour target of another size is drawn through.
+	drawStandIn(slot, target, width, height) {
+		const key = `draw${slot}/${target.format}/${width}x${height}`;
+		let texture = this.proxies.get(key);
+		if (!texture) {
+			texture = this.device.createTexture({ size: [width, height], format: target.format, viewFormats: target.viewFormats,
+				usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST });
+			this.proxies.set(key, texture);
+		}
+		this.stats.standInTargets = (this.stats.standInTargets || 0) + 1;
+		return texture;
+	}
+
+	stencilStateOf(d, writes) {
+		const key = `${d.depthControl & 0x700f81} ${d.stencilControl} ${d.stencilRefMask} ${writes ? 1 : 0}`;
+		let state = this.stencilStates.get(key);
+		if (!state) {
+			state = stencilState(d, writes);
+			state.key = JSON.stringify(state.pipeline);
+			this.stencilStates.set(key, state);
+		}
+		return state;
+	}
+
+	// Draws that carry out something on their targets instead of drawing. Returns whether `d` is one.
+	encodeTargetOperation(d) {
+		switch (colorMode(d)) {
+			// These write no colours: KytyPS5's images, and this renderer's, are never compressed.
+			case ColorMode.EliminateFastClear: case ColorMode.FmaskDecompress: case ColorMode.DccDecompress: return true;
+			case ColorMode.Disable: return this.copyDepthBuffers(d);
+			case ColorMode.Resolve:
+				if (!d.targets[0].base || !d.targets[1].base) return false;
+				this.resolveTarget(d.targets[0], d.targets[1]);
+				return true;
+			default:
+		}
+		if ((d.renderControl & 4) === 0 || !d.targets[0].base) return false;
+		this.copyDepthToColor(d);
+		return true;
+	}
+
+	// Colour target 0 into 1, as KytyPS5's ResolveColorTargets does it (textures here have one sample).
+	resolveTarget(from, to) {
+		const source = this.colorTarget(from), target = this.colorTarget(to);
+		if (source === target && from.level === to.level && from.layer === to.layer) return;
+		const a = extentOf(source, from.level), b = extentOf(target, to.level);
+		const side = (s, c) => ({ texture: s.texture, format: s.format, level: c.level, layer: c.layer });
+		if (source.format === target.format) {
+			this.encoder.copyTextureToTexture({ texture: source.texture, mipLevel: from.level, origin: [0, 0, from.layer] },
+				{ texture: target.texture, mipLevel: to.level, origin: [0, 0, to.layer] }, [Math.min(a[0], b[0]), Math.min(a[1], b[1]), 1]);
+		} else {
+			this.copySlices(side(source, from), side(target, to));
+		}
+		this.changed(target);
+		this.lastTarget = target;
+		this.stats.resolves = (this.stats.resolves || 0) + 1;
+	}
+
+	// A draw that copies the depth buffer it reads into the one it writes, at another address
+	// (DB_RENDER_OVERRIDE forces all of it valid and dirty), as KytyPS5's DepthStencilCopy.
+	copyDepthBuffers(d) {
+		const forced = (bits) => (d.renderOverride & bits) === bits;
+		const depth = forced(0x28000000) && (d.zInfo & 3) !== 0 && d.zReadBase && d.zWriteBase && d.zReadBase !== d.zWriteBase;
+		const stencil = forced(0x50000000) && (d.stencilInfo & 1) !== 0 && d.stencilReadBase && d.stencilWriteBase && d.stencilReadBase !== d.stencilWriteBase;
+		if (!depth && !stencil) return false;
+		const use = { hasDepth: (d.zInfo & 3) !== 0, hasStencil: (d.stencilInfo & 1) !== 0 };
+		const from = this.depthTarget(d, use);
+		const to = this.depthTarget(changedRecord(d, { zReadBase: d.zWriteBase, stencilReadBase: d.stencilWriteBase }), use);
+		if (from === to || from.format !== to.format) return true;
+		this.settleDepth(from);
+		const [first, last] = depthSlices(d);
+		this.encoder.copyTextureToTexture({ texture: from.texture, origin: [0, 0, first] }, { texture: to.texture, origin: [0, 0, first] },
+			[from.width, from.height, last - first + 1]);
+		for (let i = first; i <= last; i++) {
+			to.fresh.delete(i);
+			to.meta?.add(i);
+		}
+		this.changed(to);
+		this.stats.depthBufferCopies = (this.stats.depthBufferCopies || 0) + 1;
+		return true;
+	}
+
+	// DB_RENDER_CONTROL's DEPTH_COPY: the draw's area of the depth buffer goes to colour target 0, as
+	// KytyPS5's CopyDepthToColor does it.
+	copyDepthToColor(d) {
+		const c = d.targets[0], target = this.colorTarget(c);
+		const depth = this.depthAttachment(d, [target])?.target;
+		if (!depth?.hasDepth) return;
+		this.settleDepth(depth);
+		const [width, height] = extentOf(target, c.level);
+		const scissor = intersect(d.scissor, [0, 0, Math.min(width, depth.width), Math.min(height, depth.height)]);
+		if (!scissor) return;
+		this.depthToColor(depth, depthSlices(d)[0], target.format,
+			target.texture.createView({ dimension: '2d', baseMipLevel: c.level, mipLevelCount: 1, baseArrayLayer: c.layer, arrayLayerCount: 1 }), scissor);
+		this.changed(target);
+		this.lastTarget = target;
 	}
 
 	// --- Primitive (NGG) shaders ---
@@ -1333,7 +1629,7 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 		const words = new Uint32Array(chunks.length * stride / 4);
 		chunks.forEach((c, i) => {
 			c.offset = i * stride;
-			words.set([count, 0, elementSize, indexOffset, 0], c.offset / 4);
+			words.set([count, d.indexOffset, elementSize, indexOffset, 0], c.offset / 4);
 			words[c.offset / 4 + m.groupsDword] = c.groups;
 			words[c.offset / 4 + m.firstGroupDword] = c.x;
 			words[c.offset / 4 + m.firstGroupDword + 1] = c.y;
@@ -1365,18 +1661,15 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 		this.stats.meshDispatches = (this.stats.meshDispatches || 0) + 1;
 	}
 
-	// The vertex shader that draws a primitive shader's records for a pixel shader.
-	meshVertexModule(vs, ps, provokingLast) {
-		const inputs = ps.inputs ?? fragmentInputs(ps.wgsl);
-		const key = `mesh|${vs.id}|${interfaceKey(inputs)}|${provokingLast ? 1 : 0}`;
-		let module = this.vertexModules.get(key);
-		if (!module) {
-			const code = meshVertexShader(vs.mesh, inputs, { provokingLast, clipDistances: this.clipDistances });
-			module = this.shaderModule(code);
-			this.vertexModules.set(key, module);
-		}
-		return module;
+	// A primitive shader that draws nothing: its compute half alone, for the memory it writes.
+	encodeMeshOnly(d, vs) {
+		this.prepareStorage([vs]);
+		const work = this.meshWork(d, vs);
+		for (const chunk of work?.chunks ?? []) this.encodeMeshDispatch(work, chunk);
+		this.finishStorage();
 	}
+
+	// --- Vertices ---
 
 	// A draw's indices from guest memory (VGT_INDEX_TYPE 0: 16-bit, 1: 32-bit, 2: 8-bit).
 	guestIndices(d) {
@@ -1386,17 +1679,22 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 		return size === 4 ? new Uint32Array(data.buffer, 0, d.vertexCount) : size === 2 ? new Uint16Array(data.buffer, 0, d.vertexCount) : data;
 	}
 
-	// An indexed draw's index buffer: where a shader of this batch wrote it, else a copy of guest
-	// memory. restart: 0xffff ends a strip.
-	drawIndices(d, restart) {
-		const type = d.indexType & 3;
-		// WebGPU has no 8-bit indices: as 16-bit ones, 0xff ending a strip as 0xffff does.
-		if (type === 2) return this.indexBuffer(Uint16Array.from(this.guestIndices(d), (v) => (restart && v === 0xff ? 0xffff : v)));
-		const size = d.vertexCount * (type === 1 ? 4 : 2);
-		const onGpu = size && this.residentRange(d.indexAddr, size);
-		if (onGpu && onGpu.size >= size) return { buffer: onGpu.buffer, offset: onGpu.offset, size };
-		if (size) this.needGuestMemory(d.indexAddr, size, Infinity);
-		return this.indexBuffer(this.kyty.readShaderMemory(d.indexAddr, size));
+	// An indexed draw's index buffer { buffer, offset, size, format, count }: where a shader of this
+	// batch wrote it, else a copy of guest memory. In WebGPU the all ones index always starts a new
+	// strip, and no other does; a strip that wants it otherwise, and 8-bit indices, are rewritten.
+	drawIndices(d, topology) {
+		const type = d.indexType & 3, count = d.vertexCount;
+		const strip = topology.endsWith('strip'), restart = strip ? restartIndex(d) : -1;
+		const [format, all, size] = type === 1 ? ['uint32', 0xffffffff, count * 4] : ['uint16', 0xffff, count * 2];
+		if (type !== 2 && (!strip || restart === all)) {
+			const onGpu = size && this.residentRange(d.indexAddr, size);
+			if (onGpu && onGpu.size >= size) return { buffer: onGpu.buffer, offset: onGpu.offset, size, format, count };
+		}
+		const indices = this.guestIndices(d);
+		if (type === 2) return { ...this.indexBuffer(Uint16Array.from(indices, (v) => (v === restart ? all : v))), format, count };
+		if (strip && restart !== all && (restart >= 0 || (type !== 1 && indices.includes(all))))
+			return { ...this.indexBuffer(Uint32Array.from(indices, (v) => (v === restart ? 0xffffffff : v))), format: 'uint32', count };
+		return { ...this.indexBuffer(indices), format, count };
 	}
 
 	indexBuffer(data) {
@@ -1407,36 +1705,51 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 		return { buffer, offset: 0, size: buffer.size };
 	}
 
-	// The vertex shader that draws `vs` as a rectangle list for `ps` (rectListVertexShader).
-	rectVertexModule(vs, ps, indexed) {
-		const inputs = ps.inputs ?? fragmentInputs(ps.wgsl);
-		const iface = vs.vertexInterface ?? vertexInterface(vs.wgsl);
-		if (!iface) throw new Error('a rectangle list vertex shader whose outputs the page can\'t read');
-		const key = `rect|${vs.id}|${interfaceKey(inputs)}|${indexed ? 1 : 0}`;
+	// The vertices of a rectangle list's rectangles, for one that is indexed or starts further on.
+	rectIndices(d) {
+		const indices = d.indexAddr ? this.guestIndices(d) : { length: d.vertexCount };
+		return Uint32Array.from(indices, (v, i) => (v ?? i) + d.indexOffset);
+	}
+
+	// The module that runs a draw's vertex shader for pixel shader `ps` (null: for depth alone).
+	// kind: '' for the shader itself, as WebGPU links it to a pixel shader: each of the pixel
+	// shader's inputs needs a vertex output of the same location, type and interpolation, which
+	// Vulkan doesn't ask (and KytyPS5 decorates only pixel shader inputs, flat ones among them). It is
+	// the shader's own module when they already match. 'rect' for rectangle lists
+	// (rectListVertexShader), 'mesh' for a primitive shader's records (meshVertexShader).
+	// transform: its positions go through a viewport's transform (viewportState), in bind group 1.
+	vertexModule(vs, ps, { kind = '', indexed = false, provokingLast = false, transform = false } = {}) {
+		const inputs = ps?.inputs ?? [], iface = vs.vertexInterface;
+		if (!kind && !transform && (!iface || !needsLinking(iface, inputs))) return vs.module;
+		if (kind !== 'mesh' && !iface) throw new Error('a vertex shader whose outputs the page can\'t read');
+		const key = `${kind}|${vs.id}|${interfaceKey(inputs)}|${indexed ? 1 : 0}${provokingLast ? 1 : 0}${transform ? 1 : 0}`;
 		let module = this.vertexModules.get(key);
 		if (!module) {
-			module = this.shaderModule(rectListVertexShader(vs.wgsl, iface, inputs, { indexed }));
+			module = this.shaderModule(kind === 'mesh' ? meshVertexShader(vs.mesh, inputs, { provokingLast, clipDistances: this.clipDistances, transform })
+				: kind === 'rect' ? rectListVertexShader(vs.wgsl, iface, inputs, { indexed, transform })
+				: linkVertexShader(vs.wgsl, iface, inputs, { transform }));
 			this.vertexModules.set(key, module);
+			if (!kind) this.stats.linkedVertexShaders = (this.stats.linkedVertexShaders || 0) + 1;
 		}
 		return module;
 	}
 
-	// A vertex shader as WebGPU links it to a pixel shader: each of the pixel shader's inputs needs
-	// a vertex output of the same location, type and interpolation, which Vulkan doesn't ask (and
-	// KytyPS5 decorates only pixel shader inputs, flat ones among them). The vertex shader's own
-	// module when they already match.
-	linkedVertexModule(vs, ps) {
-		const inputs = ps.inputs ?? fragmentInputs(ps.wgsl);
-		const iface = vs.vertexInterface ?? vertexInterface(vs.wgsl);
-		if (!iface || !needsLinking(iface, inputs)) return vs.module;
-		const key = `link|${vs.id}|${interfaceKey(inputs)}`;
-		let module = this.vertexModules.get(key);
-		if (!module) {
-			module = this.shaderModule(linkVertexShader(vs.wgsl, iface, inputs));
-			this.vertexModules.set(key, module);
-			this.stats.linkedVertexShaders = (this.stats.linkedVertexShaders || 0) + 1;
+	// Bind group 1 of a pipeline whose vertex shader transforms its positions: the transform, in a
+	// buffer kept for the draws that use the same one.
+	transformGroup(pipeline, transform) {
+		const key = transform.join(' ');
+		let buffer = this.transforms.get(key);
+		if (!buffer) {
+			if (this.transforms.size >= MAX_TRANSFORMS) {
+				for (const b of this.transforms.values()) this.retire(b);
+				this.transforms.clear();
+			}
+			buffer = this.device.createBuffer({ size: transform.byteLength, usage: GPUBufferUsage.UNIFORM, mappedAtCreation: true });
+			new Float32Array(buffer.getMappedRange()).set(transform);
+			buffer.unmap();
+			this.transforms.set(key, buffer);
 		}
-		return module;
+		return this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(1), entries: [{ binding: 0, resource: { buffer } }] });
 	}
 
 	// Shows a render target on a WebGPU canvas context.
@@ -1493,46 +1806,112 @@ struct Out { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		return { width, height, format: target.format, data: out };
 	}
 
-	// A PS5 texture (T#) read from guest memory and detiled by kyty_web.wasm, with every level and
-	// layer it views, as a view of the dimension the shader declares. `slot` is what the WGSL
-	// binding expects (bindingKinds): a depth texture, or float, uint or sint texels, and whether
-	// a sampler reads it (filtering) or only loads do.
+	// A texture (T#) as a view of the dimension the shader declares: what the GPU last drew or wrote
+	// at its address, or else guest memory. `slot` is what the WGSL binding expects (bindingKinds): a
+	// depth texture, or float, uint or sint texels, and whether a sampler reads it (filtering) or
+	// only loads do.
 	textureView(image, slot = {}) {
-		const dim = image?.dimension;
-		const viewDimension = viewDimensionOf(dim);
-		const kind = slot.kind ?? 'f32';
+		const viewDimension = viewDimensionOf(image?.dimension), kind = slot.kind ?? 'f32';
 		if (!image) return this.missingTexture('no descriptor', viewDimension, kind);
-		const w = image.tsharp;
-		const address = (w[0] + (w[1] & 0xff) * 2 ** 32) * 256;
-		const flat = viewDimension === '2d' || viewDimension === '2d-array';
-		// A depth buffer the GPU rendered (shadow maps, depth read in post-processing): compare
-		// samples and loads read it as it is; filtered samples read a float copy of it.
-		const depth = this.depthTargets.get(address);
-		if (depth?.hasDepth && flat && kind !== 'u32' && kind !== 'i32') {
-			if (depth === this.currentDepth) return this.missingTexture('a depth buffer read while it is drawn to', viewDimension, kind);
-			if (kind === 'depth' || !slot.sampled) return depth.texture.createView({ dimension: viewDimension, aspect: 'depth-only' });
-			return this.depthAsColor(depth).createView({ dimension: viewDimension });
-		}
+		const { address } = describeTsharp(image.tsharp);
+		const depth = this.depthTargets.get(address) ?? this.stencilTargets.get(address), surface = this.targets.get(address);
+		const view = depth && !(surface?.version > depth.version) ? this.depthView(depth, image, slot, viewDimension)
+			: surface && this.surfaceView(surface, image, viewDimension, kind);
+		if (view) return view;
 		if (kind === 'depth') return this.missingTexture('a depth texture that the GPU did not render', viewDimension, kind);
-		// A texture at a colour target's or storage image's address is its WebGPU texture
-		// (post-processing reads what earlier draws and compute shaders wrote), as long as this
-		// draw isn't rendering into it.
-		const rendered = this.targets.get(address);
-		if (rendered && !this.currentTargets?.has(rendered)) {
-			const format = image.format || rendered.format;
-			if (format !== rendered.format && !rendered.viewFormats.includes(format))
-				return this.missingTexture(`a ${rendered.format} texture the GPU wrote read as ${format}`, viewDimension, kind);
-			const range = this.surfaceRange(rendered, image, viewDimension);
-			if (!range) return this.missingTexture('a texture the GPU wrote read at levels or layers it lacks', viewDimension, kind);
-			// A shader that reads what the same pass writes (KytyPS5 reads an image a shader also
-			// writes through a sampled binding) reads a copy taken before the pass, as WebGPU
-			// doesn't let a pass sample what it writes.
-			const writes = this.writing?.get(rendered) ?? [];
-			const texture = writes.some((w) => overlaps(w, range, viewDimension)) ? this.snapshotOf(rendered) : rendered.texture;
-			return texture.createView({ dimension: viewDimension, format, ...range });
+		return this.guestTexture(image, viewDimension, kind);
+	}
+
+	// A depth buffer as the texture that a T# at its address, or its stencil's, describes (shadow maps,
+	// depth read in post-processing), or null if the T# is of another texture. Compare samples and
+	// loads read it as it is, filtered samples a float copy, since WebGPU can't filter depth formats.
+	depthView(t, image, { kind = 'f32', sampled = false }, viewDimension) {
+		const d = describeTsharp(image.tsharp), bytes = texelBytes(linearFormat(image.format || ''));
+		const stencil = bytes === 1 && t.hasStencil && this.stencilTargets.get(d.address) === t;
+		if (viewDimension === '3d' || viewDimension === '1d' || (!stencil && !t.hasDepth)) return null;
+		if (bytes ? !stencil && (bytes !== t.bytes || !sameLayout(t, d, bytes)) : kind !== 'depth') return null;
+		const range = { dimension: viewDimension, baseArrayLayer: Math.min(d.baseArray, t.layers - 1) };
+		range.arrayLayerCount = viewDimension === '2d-array' ? t.layers - range.baseArrayLayer : 1;
+		if (stencil) {
+			if (kind !== 'u32') return this.missingTexture(`stencil read as ${kind}`, viewDimension, kind);
+			return this.readableDepth(t).createView({ ...range, aspect: 'stencil-only' });
 		}
-		// Other textures are cached by T# and re-read only when their guest bytes change, checked
-		// at most once per batch of draws.
+		if (kind === 'u32' || kind === 'i32') {
+			if (t.format.startsWith('depth24')) return this.missingTexture('the bits of a depth buffer this GPU keeps in 24 bits', viewDimension, kind);
+			this.settleDepth(t);
+			return this.castOf(t, linearFormat(image.format), 'depth-only').createView(range);
+		}
+		const whole = d.width === t.width && d.height === t.height;
+		if (kind === 'depth' || (!sampled && whole)) return this.readableDepth(t).createView({ ...range, aspect: 'depth-only' });
+		this.settleDepth(t);
+		return this.depthAsColor(t, d.width, d.height).createView({ ...range, ...this.swizzled(image.tsharp, 1) });
+	}
+
+	// The texture of a depth buffer for the draw being encoded to read: its own, also when it is the
+	// draw's depth buffer and the draw doesn't change it, or else a copy of what it held before.
+	readableDepth(t) {
+		const bound = this.drawing?.depth;
+		if (bound?.target !== t) {
+			this.settleDepth(t);
+			return t.texture;
+		}
+		if (bound.clearDepth || bound.clearStencil) this.clearDepth(bound);
+		this.settleDepth(t);
+		if (bound.use.writeDepth || bound.use.writeStencil) return this.snapshotOf(t);
+		bound.readOnly = true;
+		return t.texture;
+	}
+
+	// A texture that the GPU drew or wrote as the texture that a T# at its address describes, or null
+	// if the T# is of another one, which took its place in memory.
+	surfaceView(t, image, viewDimension, kind) {
+		const d = describeTsharp(image.tsharp), format = image.format || t.format, linear = linearFormat(format), bytes = texelBytes(linear);
+		// Its own format, or that one's channels in another order (BGRA targets), needs no copy.
+		const own = t.format === linear || t.standsFor === linear || (t.format === 'bgra8unorm' && linear === 'rgba8unorm');
+		if (!own && (t.standsFor || !bytes || bytes !== texelBytes(t.format))) return null;
+		if (t.dimension === '2d' && bytes && !sameLayout(t, d, bytes)) return null;
+		const range = this.surfaceRange(t, image, viewDimension);
+		if (!range) return this.missingTexture('a texture the GPU wrote read at levels or layers it lacks', viewDimension, kind);
+		let { texture } = t;
+		if (!own) {
+			texture = this.castOf(t, linear);
+		} else if (t.dimension === '2d' && (d.width !== t.width || d.height !== t.height)) {
+			texture = this.cropOf(t, d.width, d.height);
+			range.baseMipLevel = 0;
+			range.mipLevelCount = 1;
+		} else if (this.writing?.get(t)?.some((w) => overlaps(w, range, viewDimension))) {
+			// A shader that reads what its pass writes (KytyPS5 reads an image a shader also writes
+			// through a sampled binding) reads a copy taken before the pass, as WebGPU doesn't let a
+			// pass sample what it writes.
+			texture = this.snapshotOf(t);
+		}
+		const viewFormat = !own ? format : format.endsWith('-srgb') ? SRGB_OF[t.format] ?? t.format : t.format;
+		return texture.createView({ dimension: viewDimension, format: viewFormat, ...range,
+			...this.swizzled(image.tsharp, channelCount(own ? t.format : linear), own ? t.order : IDENTITY) });
+	}
+
+	// The part of a texture view's descriptor that a T#'s DST_SEL asks for: which channel each of the
+	// shader's four gets, of a texture with this many whose channels hold the guest's stored ones in
+	// `order`.
+	swizzled(tsharp, channels, order = IDENTITY) {
+		let swizzle = '';
+		for (let i = 0; i < 4; i++) {
+			const select = (tsharp[3] >>> (3 * i)) & 7; // DST_SEL: 0 and 1, or 4 up: a stored channel
+			let from = select === 1 || select === 7 ? '1' : '0';
+			for (let c = 0; c < channels && select >= 4; c++) if (((order >>> (2 * c)) & 3) === select - 4) from = 'rgba'[c];
+			swizzle += from;
+		}
+		if (swizzle === 'rgba'.slice(0, channels) + '001'.slice(channels - 1)) return null;
+		const counter = this.componentSwizzle ? 'swizzledViews' : 'swizzlesIgnored';
+		this.stats[counter] = (this.stats[counter] || 0) + 1;
+		return this.componentSwizzle ? { swizzle } : null;
+	}
+
+	// A texture (T#) read from guest memory and detiled by kyty_web.wasm, with every level and layer it
+	// views. Cached by T#, and read again only when its guest bytes change, checked at most once per
+	// batch of draws.
+	guestTexture(image, viewDimension, kind) {
+		const w = image.tsharp, dim = image.dimension;
 		const key = `${Array.prototype.join.call(w, ',')}/${dim ?? 0}`;
 		const cached = this.textures.get(key);
 		if (cached) this.needGuestMemory(cached.address, cached.size);
@@ -1549,8 +1928,7 @@ struct Out { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		const block = t.format.startsWith('bc') ? 4 : 1;
 		const round = (v) => Math.ceil(v / block) * block;
 		const size = t.dimension === '1d' ? [t.width, 1, 1] : [round(t.width), round(t.height), t.slices];
-		const largest = t.dimension === '3d' ? Math.max(size[0], size[1], size[2]) : Math.max(size[0], size[1]);
-		const levels = t.levels.slice(0, Math.floor(Math.log2(largest)) + 1);
+		const levels = t.levels.slice(0, levelCount(size[0], size[1], t.dimension === '3d' ? size[2] : 1));
 		const texture = this.device.createTexture({ size, dimension: t.dimension, format: t.format, mipLevelCount: levels.length,
 			usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
 		levels.forEach((level, mipLevel) => {
@@ -1571,19 +1949,73 @@ struct Out { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		return view;
 	}
 
-	// A float copy of a depth buffer, for shaders that sample it with filtering (WebGPU can't
-	// filter depth formats): 32-bit where the device filters r32float, 16-bit otherwise. Made
-	// again only after the depth buffer was drawn to.
-	depthAsColor(depth) {
-		if (depth.copy?.version === depth.version) return depth.copy.texture;
-		const format = this.device.features.has('float32-filterable') ? 'r32float' : 'r16float';
-		if (!depth.copy || depth.copy.format !== format) {
-			depth.copy?.texture.destroy();
-			depth.copy = { format, texture: this.device.createTexture({ size: [depth.width, depth.height], format,
-				usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING }) };
+	// --- Copies of what the GPU drew ---
+
+	// A texture made from a surface or depth buffer and kept under `key`: fill(texture) makes it, and
+	// makes it again once the original has changed.
+	derived(t, key, descriptor, fill) {
+		t.derived ??= new Map();
+		let x = t.derived.get(key);
+		if (x?.source !== t.texture) {
+			if (x) this.retire(x.texture);
+			x = { source: t.texture, version: null, texture: this.device.createTexture(descriptor) };
+			t.derived.set(key, x);
 		}
-		this.depthCopy ??= {};
-		if (!this.depthCopy[format]) {
+		if (x.version !== t.version) {
+			fill(x.texture);
+			x.version = t.version;
+		}
+		return x.texture;
+	}
+
+	// What it held before the current pass, for a pass that also writes it.
+	snapshotOf(t) {
+		return this.derived(t, 'snapshot', { size: extentOf(t), dimension: t.dimension, format: t.format, viewFormats: t.viewFormats, mipLevelCount: t.levels,
+			usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST }, (texture) => {
+			this.copyLevels(t, texture);
+			this.stats.storageSnapshots = (this.stats.storageSnapshots || 0) + 1;
+		});
+	}
+
+	// Its bytes as texels of another format of the same size.
+	castOf(t, format, aspect) {
+		return this.derived(t, `cast ${format}`, { size: extentOf(t), dimension: t.dimension, format, viewFormats: SRGB_OF[format] ? [SRGB_OF[format]] : [],
+			mipLevelCount: t.levels, usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST }, (texture) => {
+			for (let level = 0; level < t.levels; level++)
+				this.copyBytes({ texture: t.texture, format: t.format, level, layer: 0, aspect }, { texture, level, layer: 0 }, extentOf(t, level));
+			this.stats.textureCasts = (this.stats.textureCasts || 0) + 1;
+		});
+	}
+
+	// Its level 0 as a texture of another size with the same layout in memory: cut off, or zero past its edges.
+	cropOf(t, width, height) {
+		return this.derived(t, `crop ${width}x${height}`, { size: [width, height, t.layers], format: t.format, viewFormats: t.viewFormats,
+			usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST }, (texture) => {
+			const encoder = this.encoder ?? this.device.createCommandEncoder();
+			encoder.copyTextureToTexture({ texture: t.texture }, { texture }, [Math.min(width, t.width), Math.min(height, t.height), t.layers]);
+			if (!this.encoding) this.device.queue.submit([encoder.finish()]);
+			this.stats.textureCrops = (this.stats.textureCrops || 0) + 1;
+		});
+	}
+
+	// A depth buffer's depths in the red channel of a float texture of a given size: 32-bit where the
+	// device filters r32float, 16-bit otherwise.
+	depthAsColor(t, width = t.width, height = t.height) {
+		const format = this.device.features.has('float32-filterable') ? 'r32float' : 'r16float';
+		return this.derived(t, `colour ${width}x${height}`, { size: [width, height, t.layers], format,
+			usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING }, (texture) => {
+			for (let layer = 0; layer < t.layers; layer++)
+				this.depthToColor(t, layer, format, texture.createView({ dimension: '2d', baseArrayLayer: layer, arrayLayerCount: 1 }));
+			this.stats.depthCopies = (this.stats.depthCopies || 0) + 1;
+		});
+	}
+
+	// Draws a slice of a depth buffer into a colour attachment, all of it or a scissor rectangle, where
+	// the batch has got to, so that it sees the draws before it.
+	depthToColor(t, layer, format, view, scissor = null) {
+		this.depthToColorPipelines ??= new Map();
+		let pipeline = this.depthToColorPipelines.get(format);
+		if (!pipeline) {
 			const module = this.device.createShaderModule({ code: `
 @group(0) @binding(0) var depth: texture_depth_2d;
 @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
@@ -1593,24 +2025,18 @@ struct Out { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 @fragment fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {
 	return vec4f(textureLoad(depth, vec2i(at.xy), 0), 0.0, 0.0, 1.0);
 }` });
-			this.depthCopy[format] = this.device.createRenderPipeline({ layout: 'auto', vertex: { module, entryPoint: 'vs' },
-				fragment: { module, entryPoint: 'fs', targets: [{ format }] } });
+			pipeline = this.device.createRenderPipeline({ layout: 'auto', vertex: { module, entryPoint: 'vs' }, fragment: { module, entryPoint: 'fs', targets: [{ format }] } });
+			this.depthToColorPipelines.set(format, pipeline);
 		}
-		const pipeline = this.depthCopy[format];
-		// Encoded where the batch has got to (bindings are made before a draw's pass begins), so
-		// the copy sees the draws before it.
 		const encoder = this.encoder ?? this.device.createCommandEncoder();
-		const pass = encoder.beginRenderPass({ colorAttachments: [{ view: depth.copy.texture.createView(), loadOp: 'clear',
-			clearValue: { r: 1, g: 0, b: 0, a: 1 }, storeOp: 'store' }] });
+		const pass = encoder.beginRenderPass({ colorAttachments: [{ view, loadOp: scissor ? 'load' : 'clear', storeOp: 'store' }] });
 		pass.setPipeline(pipeline);
+		if (scissor) pass.setScissorRect(...scissor);
 		pass.setBindGroup(0, this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0),
-			entries: [{ binding: 0, resource: depth.texture.createView({ aspect: 'depth-only' }) }] }));
+			entries: [{ binding: 0, resource: t.texture.createView({ dimension: '2d', baseArrayLayer: layer, arrayLayerCount: 1, aspect: 'depth-only' }) }] }));
 		pass.draw(3);
 		pass.end();
-		if (!this.encoder) this.device.queue.submit([encoder.finish()]);
-		depth.copy.version = depth.version;
-		this.stats.depthCopies = (this.stats.depthCopies || 0) + 1;
-		return depth.copy.texture;
+		if (!this.encoding) this.device.queue.submit([encoder.finish()]);
 	}
 
 	// A 1x1 stand-in for a texture that can't be read, of the dimension and kind the shader
@@ -1681,7 +2107,7 @@ struct Out { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		const buffer = this.device.createBuffer({ size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | extraUsage, mappedAtCreation: true });
 		new Uint8Array(buffer.getMappedRange()).set(bytes);
 		buffer.unmap();
-		if (this.encoder && !keep) this.transient.push(buffer);
+		if (this.encoding && !keep) this.transient.push(buffer);
 		this.stats.bytesUploaded = (this.stats.bytesUploaded || 0) + size;
 		return buffer;
 	}
@@ -1691,7 +2117,7 @@ struct Out { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		const ps = this.translate(psCode, ShaderStage.Pixel);
 		return this.device.createRenderPipeline({
 			layout: 'auto',
-			vertex: { module: this.linkedVertexModule(vs, ps), entryPoint: 'main' },
+			vertex: { module: this.vertexModule(vs, ps), entryPoint: 'main' },
 			fragment: { module: ps.module, entryPoint: 'main', targets: [{ format }] },
 			primitive: { topology: 'triangle-list' },
 		});
@@ -1720,9 +2146,10 @@ export function changedSpans(bytes, base) {
 // draw and dispatch arguments, and indices.
 const RESULT_USAGE = 0x4 | 0x10 | 0x100; // GPUBufferUsage: COPY_SRC | INDEX | INDIRECT
 
-const COMPARE = ['never', 'less', 'equal', 'less-equal', 'greater', 'not-equal', 'greater-equal', 'always'];
-
 const MESH_RECORDS_BYTES = 32 << 20;
+
+// Viewport transforms whose buffers are kept (transformGroup).
+const MAX_TRANSFORMS = 256;
 
 // Thrown while a draw is encoded that needs, in guest memory, what earlier draws of its batch wrote.
 const NEEDS_GUEST_MEMORY = new Error('needs what earlier shaders wrote in guest memory');
@@ -1741,15 +2168,6 @@ function browserReason(message) {
 	const wgsl = /^Error while parsing WGSL: *:\d+:\d+ (.*)$/.exec(lines[0] ?? '');
 	const text = wgsl ? `${wgsl[1]}${lines[1] ? ` in "${lines[1].slice(0, 160)}"` : ''}` : lines.slice(0, 2).join(' ');
 	return text.slice(0, 400);
-}
-
-// Whether KytyPS5 runs a draw's vertex program as a mesh shader (PrepareProgram): when
-// VGT_SHADER_STAGES_EN merges stages (bit 5), or when the program is a GS program (as
-// sceAgcCreateShader saw it; 0xff: not seen) that uses LDS (SPI_SHADER_PGM_RSRC2_GS.LDS_SIZE).
-export function isPrimitiveShaderDraw(d) {
-	const n = d.ngg;
-	if (!n) return false;
-	return (n.stages & 0x20) !== 0 || (((n.rsrc2 >>> 19) & 0xff) !== 0 && (n.type === 2 || n.type === 0xff));
 }
 
 // --- Stage interfaces in WGSL (naga's output) ---
@@ -1868,16 +2286,23 @@ export function convertValue(expr, from, to) {
 	return b.n === 1 ? parts[0] : `vec${b.n}<${b.scalar}>(${parts.join(', ')})`;
 }
 
-// A vertex shader whose outputs match `inputs` (see linkedVertexModule): its entry point becomes
-// an ordinary function, called by a new one that returns its builtins and, for each input, the
-// output of that location (as the input's type) or zero.
-export function linkVertexShader(wgsl, iface, inputs) {
+// What vertex shaders whose positions go through a viewport's transform (viewportState) declare, and
+// a position that did.
+const VIEWPORT_WGSL = `struct KytyViewport { scale: vec4<f32>, offset: vec4<f32> }
+@group(1) @binding(0) var<uniform> kyty_viewport: KytyViewport;
+`;
+const transformed = (position) => `(${position} * kyty_viewport.scale + ${position}.w * kyty_viewport.offset)`;
+
+// A vertex shader whose outputs match `inputs` (see vertexModule): its entry point becomes an
+// ordinary function, called by a new one that returns its builtins and, for each input, the output
+// of that location (as the input's type) or zero.
+export function linkVertexShader(wgsl, iface, inputs, { transform = false } = {}) {
 	const fields = [], values = [];
 	const value = (o) => (iface.struct ? `o.${o.name}` : 'o');
 	iface.outputs.forEach((o, i) => {
 		if (!o.builtin) return;
 		fields.push(`${o.attrs.join(' ')} b${i}: ${o.type}`);
-		values.push(value(o));
+		values.push(transform && o.builtin === '@builtin(position)' ? transformed(value(o)) : value(o));
 	});
 	for (const input of inputs) {
 		const from = iface.outputs.find((o) => o.location === input.location);
@@ -1886,7 +2311,7 @@ export function linkVertexShader(wgsl, iface, inputs) {
 	}
 	const inner = `fn kyty_vertex_main(${iface.params.map((p) => `${p.name}: ${p.type}`).join(', ')}) -> ${iface.returnType} `;
 	return `${wgsl.slice(0, iface.start)}${inner}${wgsl.slice(iface.bodyStart)}
-struct KytyLinkedOutput {
+${transform ? VIEWPORT_WGSL : ''}struct KytyLinkedOutput {
 ${fields.map((f) => `\t${f},`).join('\n')}
 }
 
@@ -1896,31 +2321,6 @@ fn main(${iface.params.map((p) => [...p.attrs, `${p.name}: ${p.type}`].join(' ')
 	return KytyLinkedOutput(${values.join(', ')});
 }
 `;
-}
-
-// VGT_PRIMITIVE_TYPE values WebGPU draws as they are.
-const TOPOLOGIES = { 1: 'point-list', 2: 'line-list', 3: 'line-strip', 4: 'triangle-list', 6: 'triangle-strip' };
-
-// Rectangle lists: RECTLIST (7) and its older number (17).
-export const isRectList = (primType) => primType === 7 || primType === 17;
-
-// Primitive types WebGPU lacks as lists of indices, from the draw's indices (or 0 .. n - 1):
-// triangle fans and polygons as Vulkan draws fans (triangle i is vertices i + 1, i + 2 and 0, so
-// the provoking vertex comes first and the winding stays), quads as a fan of four each (as
-// KytyPS5 draws them), line loops as a strip back to the first vertex. Null for other types.
-export function expandPrimitives(primType, indices) {
-	const n = indices.length, out = [];
-	if (primType === 5 || primType === 21) {
-		for (let i = 1; i + 1 < n; i++) out.push(indices[i], indices[i + 1], indices[0]);
-	} else if (primType === 19) {
-		for (let q = 0; q + 3 < n; q += 4) out.push(indices[q + 1], indices[q + 2], indices[q], indices[q + 2], indices[q + 3], indices[q]);
-	} else if (primType === 18) {
-		if (n >= 2) out.push(...indices, indices[0]);
-		return { topology: 'line-strip', indices: Uint32Array.from(out) };
-	} else {
-		return null;
-	}
-	return { topology: 'triangle-list', indices: Uint32Array.from(out) };
 }
 
 // The binding of a rectangle list's indices: between the vertex shader's bindings (from 0) and
@@ -1935,7 +2335,7 @@ export const RECT_INDICES_SLOT = 499;
 // the fourth is those two minus it, for the position and every smooth input; flat inputs take
 // the first vertex's value. Vertices 6r .. 6r + 5 draw rectangle r; with `indexed`, rectangle
 // vertex v's index is kyty_rect_indices[v].
-export function rectListVertexShader(wgsl, iface, inputs, { indexed = false } = {}) {
+export function rectListVertexShader(wgsl, iface, inputs, { indexed = false, transform = false } = {}) {
 	const builtin = (o, name) => o.builtin === `@builtin(${name})`;
 	const position = iface.outputs.find((o) => builtin(o, 'position'));
 	if (!position) throw new Error('a rectangle list vertex shader without a position');
@@ -1952,6 +2352,7 @@ export function rectListVertexShader(wgsl, iface, inputs, { indexed = false } = 
 	const three = (f) => [0, 1, 2].map(f);
 	const fields = ['@builtin(position) position: vec4<f32>'];
 	const body = [`k_out.position = ${corner(three((k) => `k_p${k}`))};`];
+	if (transform) body.push(`k_out.position = ${transformed('k_out.position')};`);
 	if (clip) {
 		fields.push(`@builtin(clip_distances) clip: ${clip.type}`);
 		const n = Number(/,(\d+)u?>$/.exec(clip.type)?.[1] ?? 0);
@@ -1967,7 +2368,7 @@ export function rectListVertexShader(wgsl, iface, inputs, { indexed = false } = 
 	const index = (k) => (indexed ? `kyty_rect_indices[k_rect * 3u + ${k}u]` : `k_rect * 3u + ${k}u`);
 	const inner = `fn kyty_vertex_main(${iface.params.map((p) => `${p.name}: ${p.type}`).join(', ')}) -> ${iface.returnType} `;
 	return `${wgsl.slice(0, iface.start)}${inner}${wgsl.slice(iface.bodyStart)}
-${indexed ? `@group(0) @binding(${RECT_INDICES_SLOT}) var<storage, read> kyty_rect_indices: array<u32>;\n` : ''}
+${indexed ? `@group(0) @binding(${RECT_INDICES_SLOT}) var<storage, read> kyty_rect_indices: array<u32>;\n` : ''}${transform ? VIEWPORT_WGSL : ''}
 struct KytyRectOutput {
 ${fields.map((f) => `\t${f},`).join('\n')}
 }
@@ -2010,7 +2411,7 @@ ${body.map((l) => `\t${l}`).join('\n')}
 // outside a cull distance's plane (or a clip distance's, where WebGPU has no clip distances)
 // get a position outside the clip volume. With the provoking vertex last, corners rotate so that
 // WebGPU's flat inputs (from the first) take the same vertex.
-export function meshVertexShader(m, inputs, { provokingLast = false, clipDistances = false } = {}) {
+export function meshVertexShader(m, inputs, { provokingLast = false, clipDistances = false, transform = false } = {}) {
 	const size = m.outputPrimitiveSize, u = (n) => `${n >>> 0}u`;
 	const position = m.outputs.find((o) => o.kind === 'position' && o.index === 0);
 	const clips = clipDistances ? m.outputs.filter((o) => o.kind === 'clip') : [];
@@ -2021,7 +2422,10 @@ export function meshVertexShader(m, inputs, { provokingLast = false, clipDistanc
 	for (const input of inputs) fields.push(`@location(${input.location}) ${input.interpolate} l${input.location}: ${input.type}`);
 	if (clipCount) fields.push(`@builtin(clip_distances) clip: array<f32, ${clipCount}>`);
 	const body = [];
-	if (position) body.push(`out.position = bitcast<vec4<f32>>(word4(at + ${u(position.offset)}));`);
+	if (position) {
+		body.push(`let position = bitcast<vec4<f32>>(word4(at + ${u(position.offset)}));`,
+			`out.position = ${transform ? transformed('position') : 'position'};`);
+	}
 	for (const input of inputs) {
 		const param = m.outputs.find((o) => o.kind === 'parameter' && o.location === input.location);
 		if (param) body.push(`out.l${input.location} = ${convertValue(`word4(at + ${u(param.offset)})`, 'vec4<u32>', input.type)};`);
@@ -2030,7 +2434,7 @@ export function meshVertexShader(m, inputs, { provokingLast = false, clipDistanc
 	const outside = planes.map((p) => `(${corners.map((k) => `bitcast<f32>(records[v${k} + ${u(p.offset)}]) < 0.0`).join(' && ')})`);
 	return `${clipCount ? 'enable clip_distances;\n' : ''}@group(0) @binding(0) var<storage, read> records: array<u32>;
 @group(0) @binding(1) var<storage, read> draw: array<u32>;
-
+${transform ? VIEWPORT_WGSL : ''}
 struct Out {
 ${fields.map((f) => `\t${f},`).join('\n')}
 }
@@ -2136,6 +2540,72 @@ const PROBED_FORMATS = ['r8unorm', 'r8snorm', 'r8uint', 'r8sint', 'rg8unorm', 'r
 	'r32uint', 'r32sint', 'r32float', 'rg32uint', 'rg32sint', 'rg32float', 'rgba32uint', 'rgba32sint', 'rgba32float',
 	'rgb10a2uint', 'rgb10a2unorm', 'rg11b10ufloat', 'rgb9e5ufloat'];
 
+// A draw's or dispatch's registers as compileShader takes them, with the user data under `key`: those
+// of the record the game's commands made, except for user data that an indirect draw changed. (Records
+// that tests make have them in `registers`.)
+function registersOf(d, key) {
+	return { ...(d.registers ?? { draw: d.id }), ...(Object.hasOwn(d, key) ? { userData: d[key] } : {}) };
+}
+
+// A draw like `d` except for these properties.
+function changedRecord(d, changes) {
+	return Object.create(d, Object.getOwnPropertyDescriptors(changes));
+}
+
+// The part that rectangles [left, top, right, bottom] share (null: everything), as setScissorRect
+// takes it, or null when there is none.
+function intersect(...rectangles) {
+	let [left, top, right, bottom] = [0, 0, Infinity, Infinity];
+	for (const r of rectangles) {
+		if (!r) continue;
+		left = Math.max(left, r[0]);
+		top = Math.max(top, r[1]);
+		right = Math.min(right, r[2]);
+		bottom = Math.min(bottom, r[3]);
+	}
+	return left < right && top < bottom ? [left, top, right - left, bottom - top] : null;
+}
+
+// The size of a draw's render pass, and the area [left, top, right, bottom] that all of its
+// attachments have. WebGPU wants attachments of one size: the depth buffer's or else the largest
+// colour target's (beginPass draws the others through stand-ins). Without any, where the scissor and
+// the viewport end.
+function passSize(colors, depth, { scissor, viewport }, limit) {
+	if (!colors.length && !depth) {
+		const [width, height] = [0, 1].map((i) => {
+			const end = Math.ceil(viewport[2 * i + 1] + Math.abs(viewport[2 * i]));
+			return Math.min(Math.max(1, Math.min(scissor[2 + i], end || limit)), limit);
+		});
+		return { width, height, area: [0, 0, width, height] };
+	}
+	const { width, height } = depth ?? colors.reduce((a, b) => (b.width * b.height > a.width * a.height ? b : a));
+	const all = depth ? [...colors, depth] : colors;
+	return { width, height, area: [0, 0, Math.min(...all.map((x) => x.width)), Math.min(...all.map((x) => x.height))] };
+}
+
+// The extent of a surface's or depth buffer's level: width, height, and depth or layers.
+function extentOf(t, level = 0) {
+	const at = (v) => Math.max(1, v >> level);
+	return [at(t.width), at(t.height), t.dimension === '3d' ? at(t.depth) : t.layers];
+}
+
+// How many levels a texture of this size can have in WebGPU.
+function levelCount(width, height, depth = 1) {
+	return Math.floor(Math.log2(Math.max(width, height, depth))) + 1;
+}
+
+// Whether a surface's texels are, or can be copied to and from, those of an image of this format.
+function sameTexels(s, format) {
+	return s.format === format || s.standsFor === format || (!s.standsFor && texelBytes(format) > 0 && texelBytes(s.format) === texelBytes(format));
+}
+
+// Whether a T#'s level 0 is laid out in memory as a surface or depth buffer of `bytes` per texel is:
+// as many of the 64 KB blocks wide in which PS5 GPUs tile what they draw to.
+function sameLayout(t, d, bytes) {
+	const block = { 1: 256, 2: 256, 4: 128, 8: 128, 16: 64 }[bytes];
+	return Math.ceil(t.width / block) === Math.ceil(d.width / block);
+}
+
 // UNorm formats with an sRGB view.
 const SRGB_OF = { 'rgba8unorm': 'rgba8unorm-srgb', 'bgra8unorm': 'bgra8unorm-srgb' };
 export function linearFormat(format) {
@@ -2147,11 +2617,16 @@ export function sampleKind(format) {
 	return /uint$/.test(format) ? 'u32' : /sint$/.test(format) ? 'i32' : 'f32';
 }
 
-// Bytes per texel of uncompressed colour formats.
+// How many channels a colour format has.
+function channelCount(format) {
+	return /^r\d/.test(format) ? 1 : /^rg\d+(?![\db])/.test(format) ? 2 : /^rg11b10|^rgb9/.test(format) ? 3 : 4;
+}
+
+// Bytes per texel of uncompressed colour formats and of what depth formats' aspects copy as.
 export function texelBytes(format) {
-	if (/^r8/.test(format)) return 1;
-	if (/^(rg8|r16)/.test(format)) return 2;
-	if (/^(rgba8|bgra8|rgb10a2|rg11b10|rgb9e5|r32|rg16)/.test(format)) return 4;
+	if (/^(r8|stencil8)/.test(format)) return 1;
+	if (/^(rg8|r16|depth16)/.test(format)) return 2;
+	if (/^(rgba8|bgra8|rgb10a2|rg11b10|rgb9e5|r32|rg16|depth32)/.test(format)) return 4;
 	if (/^(rgba16|rg32)/.test(format)) return 8;
 	if (/^rgba32/.test(format)) return 16;
 	return 0;
@@ -2189,12 +2664,6 @@ export function isNullTsharp(w) {
 	return w[0] === 0 && (w[1] & 0xff) === 0;
 }
 
-// How many levels a texture of the T#'s size can have in WebGPU.
-function maxLevels(d, dimension) {
-	const largest = dimension === '3d' ? Math.max(d.width, d.height, d.depth) : Math.max(d.width, d.height);
-	return Math.floor(Math.log2(largest)) + 1;
-}
-
 // What each WGSL binding of a shader expects, by @binding number: textures as 'depth', 'f32',
 // 'u32' or 'i32' with `sampled` when a textureSample/textureGather call reads them (WebGPU's
 // automatic layout then wants a filterable format), samplers as 'sampler' or 'comparison', and
@@ -2221,17 +2690,6 @@ export function bindingKinds(wgsl) {
 	return slots;
 }
 
-// The colour target export e lands in: the e-th one CB_SHADER_MASK enables (KytyPS5's
-// ShaderPixelExportTarget), or 8 when there is none.
-export function exportTarget(shaderMask, e) {
-	for (let target = 0; target < 8; target++) {
-		if (((shaderMask >>> (target * 4)) & 0xf) === 0) continue;
-		if (e === 0) return target;
-		e--;
-	}
-	return 8;
-}
-
 // The @location(n) outputs of a WGSL fragment entry point (naga writes either a single
 // "-> @location(0) vec4<f32>" or a struct of them).
 export function fragmentOutputLocations(wgsl) {
@@ -2251,95 +2709,6 @@ export function fragmentOutputLocations(wgsl) {
 	}
 	for (const m of text.matchAll(/@location\((\d+)\)/g)) out.add(Number(m[1]));
 	return out;
-}
-
-// DB_DEPTH_CONTROL / DB_STENCIL_CONTROL / DB_STENCILREFMASK(_BF) -> WebGPU stencil state, as
-// KytyPS5's ConvertStencilOp / ConvertStencilState (depthRenderTarget.cpp). WebGPU has one
-// reference and one pair of masks for both faces, so the back face shares the front's.
-const STENCIL_OPS = { 0: 'keep', 1: 'zero', 3: 'replace', 4: 'replace', 5: 'increment-clamp', 6: 'decrement-clamp',
-	7: 'invert', 8: 'increment-wrap', 9: 'decrement-wrap' };
-export function stencilState(d) {
-	if (!(d.depthControl & 1)) return null;
-	const ref = d.stencilRefMask, test = ref & 0xff, readMask = (ref >>> 8) & 0xff, writeMask = (ref >>> 16) & 0xff, opValue = (ref >>> 24) & 0xff;
-	let reference = test;
-	const face = (compareCode, ops) => {
-		const compare = COMPARE[compareCode];
-		let required = compareCode === 0 || compareCode === 7 ? 0 : readMask;
-		const converted = ops.map((op) => {
-			if (writeMask === 0) return 'keep';
-			if (op === 4 && (opValue & writeMask) === 0) return 'zero';
-			if (op === 12) { // XOR with the op value: an invert when it covers the write mask
-				if ((writeMask & opValue) === 0) return 'keep';
-				if ((writeMask & ~opValue) !== 0) throw new Error('stencil XOR with a partial mask not supported');
-				return 'invert';
-			}
-			const out = STENCIL_OPS[op];
-			if (!out) throw new Error(`stencil op ${op} not supported`);
-			if (out === 'replace') {
-				const replacement = op === 4 ? opValue : test;
-				if (((reference ^ replacement) & required & writeMask) !== 0) throw new Error('stencil replace value differs from the test value');
-				reference = (reference & ~writeMask) | (replacement & writeMask);
-				required |= writeMask;
-			}
-			return out;
-		});
-		return { compare, failOp: converted[0], passOp: converted[1], depthFailOp: converted[2] };
-	};
-	const c = d.stencilControl;
-	const front = face((d.depthControl >>> 8) & 7, [c & 0xf, (c >>> 4) & 0xf, (c >>> 8) & 0xf]);
-	const back = (d.depthControl & 0x80)
-		? face((d.depthControl >>> 20) & 7, [(c >>> 12) & 0xf, (c >>> 16) & 0xf, (c >>> 20) & 0xf])
-		: front;
-	return { reference: reference & 0xff, pipeline: { stencilFront: front, stencilBack: back, stencilReadMask: readMask, stencilWriteMask: writeMask } };
-}
-
-// CB_COLOR0_INFO -> WebGPU texture format. Channel layouts and types are KytyPS5's
-// Prospero::ChannelLayout / ChannelType (gpu_defs.h); swap is ChannelOrder.
-const TARGET_FORMATS = {
-	1: { 0: 'r8unorm', 1: 'r8snorm', 4: 'r8uint', 5: 'r8sint' },
-	2: { 4: 'r16uint', 5: 'r16sint', 7: 'r16float' },
-	3: { 0: 'rg8unorm', 1: 'rg8snorm', 4: 'rg8uint', 5: 'rg8sint' },
-	4: { 4: 'r32uint', 5: 'r32sint', 7: 'r32float' },
-	5: { 4: 'rg16uint', 5: 'rg16sint', 7: 'rg16float' },
-	6: { 7: 'rg11b10ufloat' },
-	8: { 0: 'rgb10a2unorm', 4: 'rgb10a2uint' },
-	10: { 0: 'rgba8unorm', 1: 'rgba8snorm', 4: 'rgba8uint', 5: 'rgba8sint', 6: 'rgba8unorm-srgb' },
-	11: { 4: 'rg32uint', 5: 'rg32sint', 7: 'rg32float' },
-	12: { 4: 'rgba16uint', 5: 'rgba16sint', 7: 'rgba16float' },
-	14: { 4: 'rgba32uint', 5: 'rgba32sint', 7: 'rgba32float' },
-};
-export function colorTargetFormat(info, features = new Set()) {
-	const layout = (info >>> 2) & 0x1f, type = (info >>> 8) & 7, swap = (info >>> 11) & 3;
-	let format = TARGET_FORMATS[layout]?.[type];
-	if (!format) throw new Error(`color target layout ${layout} type ${type} not supported yet`);
-	if (format === 'rg11b10ufloat' && !features.has('rg11b10ufloat-renderable')) throw new Error('rg11b10ufloat targets need a GPU feature this device lacks');
-	if (swap === 1 && layout === 10 && (type === 0 || type === 6)) format = format.replace('rgba8', 'bgra8');
-	else if (swap !== 0 && layout !== 1 && layout !== 2 && layout !== 4) throw new Error(`color target channel order ${swap} not supported yet`);
-	return format;
-}
-
-// CB_BLEND0_CONTROL -> WebGPU blend state (null when blending is off). Factors and ops are
-// KytyPS5's Prospero::BlendFactor / BlendOp (gpu_defs.h).
-const BLEND_FACTORS = { 0: 'zero', 1: 'one', 2: 'src', 3: 'one-minus-src', 4: 'src-alpha', 5: 'one-minus-src-alpha',
-	6: 'dst-alpha', 7: 'one-minus-dst-alpha', 8: 'dst', 9: 'one-minus-dst', 10: 'src-alpha-saturated',
-	13: 'constant', 14: 'one-minus-constant', 19: 'constant', 20: 'one-minus-constant' };
-const BLEND_OPS = ['add', 'subtract', 'min', 'max', 'reverse-subtract'];
-function blendComponent(src, op, dst) {
-	const operation = BLEND_OPS[op];
-	if (!operation) throw new Error(`blend op ${op} not supported`);
-	if (operation === 'min' || operation === 'max') return { operation, srcFactor: 'one', dstFactor: 'one' };
-	const srcFactor = BLEND_FACTORS[src], dstFactor = BLEND_FACTORS[dst];
-	if (!srcFactor || !dstFactor) throw new Error(`blend factor ${srcFactor ? dst : src} (dual source) not supported yet`);
-	return { operation, srcFactor, dstFactor };
-}
-export function blendState(control) {
-	if (!((control >>> 30) & 1)) return null;
-	const color = blendComponent(control & 0x1f, (control >>> 5) & 7, (control >>> 8) & 0x1f);
-	const alpha = (control >>> 29) & 1 ? blendComponent((control >>> 16) & 0x1f, (control >>> 21) & 7, (control >>> 24) & 0x1f) : color;
-	return { color, alpha };
-}
-function usesConstant(control) {
-	return [control & 0x1f, (control >>> 8) & 0x1f, (control >>> 16) & 0x1f, (control >>> 24) & 0x1f].some((f) => f === 13 || f === 14 || f === 19 || f === 20);
 }
 
 // Devices without the clip-distances feature: the recompiler's clip distance only culls

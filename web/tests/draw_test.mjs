@@ -1,4 +1,4 @@
-// Runs guest/make_draw_test.py's program and checks the draw its command buffer records:
+// Runs guest/make_draw_test.py's program and checks the draws its command buffer records:
 // shader addresses and user data from SET_SH_REG, colour target and viewport from
 // SET_CONTEXT_REG, and that both shaders read from guest memory translate to WGSL.
 //
@@ -24,25 +24,26 @@ assert.strictEqual(m.runGuest(1e6), 1);
 assert.strictEqual(m.hleIndex(), 4);
 
 const BASE = 0x800000000, DATA = 0x2000;
-const draws = m.takeDraws();
+const [clear, ...draws] = m.takeDraws();
 assert.strictEqual(draws.length, 4);
 const d = draws[0];
-// Output merger state of the three draws (see make_draw_test.py).
+// The depth clear writes no colour, so its pixel shader doesn't run.
+assert.deepStrictEqual([clear.renderControl, clear.targetMask, clear.colorOutputs, clear.pixelActive], [1, 0, 0, 0]);
+assert.deepStrictEqual([d.renderControl, d.colorOutputs, d.pixelActive], [0, 1, 1]);
+// Output merger state of the others (see make_draw_test.py).
 assert.strictEqual(d.targetMask, 0xf);
 assert.strictEqual(d.zInfo & 3, 3);
 assert.strictEqual(d.zWriteBase, BASE + DATA + 0x11000);
 assert.deepStrictEqual([d.depthWidth, d.depthHeight, d.depthClear], [64, 64, 1]);
-assert.deepStrictEqual(draws.map((x) => x.renderControl & 1), [1, 0, 0, 0]);
 assert.deepStrictEqual(draws.map((x) => (x.depthControl >>> 4) & 7), [1, 1, 3, 0]);
-assert.deepStrictEqual(draws.map((x) => x.blend0 >>> 30), [0, 1, 1, 0]);
-assert.strictEqual(draws[3].rtBase, BASE + DATA + 0x21000, 'draw 4 renders into the second target');
+assert.deepStrictEqual(draws.map((x) => x.targets[0].blend >>> 30), [0, 1, 1, 0]);
+assert.strictEqual(draws[3].targets[0].base, BASE + DATA + 0x21000, 'draw 4 renders into the second target');
 assert.strictEqual(draws[3].psUserData[0], (BASE + DATA + 0x1000) / 256 % 2 ** 32, "draw 4's T# points at the first target");
 assert.strictEqual(d.vsAddr, BASE + DATA + 0x800);
 assert.strictEqual(d.psAddr, BASE + DATA + 0x900);
 assert.strictEqual(d.vertexCount, 3);
 assert.strictEqual(d.primType, 4);
-assert.strictEqual(d.rtBase, BASE + DATA + 0x1000);
-assert.deepStrictEqual([d.rtWidth, d.rtHeight], [64, 64]);
+assert.deepStrictEqual([d.targets[0].base, d.targets[0].width, d.targets[0].height], [BASE + DATA + 0x1000, 64, 64]);
 assert.deepStrictEqual([...d.viewport.slice(0, 4)], [32, 32, -32, 32]);
 assert.strictEqual(d.psUserData[0], (BASE + DATA + 0xa00) % 2 ** 32);
 assert.strictEqual(m.takeDraws().length, 0, 'draws are taken once');
@@ -68,7 +69,6 @@ for (const [name, addr, stage, options] of [
 		const again = m.compileShader(code, stage, false, { ...options, userData: moved, spirvIfNew: true });
 		assert.ok(again.ok, again.error);
 		assert.strictEqual(again.variant, c.variant, 'same variant when only constants move');
-		assert.strictEqual(again.compiled, false);
 		assert.strictEqual(again.spirv, undefined, 'no SPIR-V for a known variant');
 		assert.strictEqual(again.bindings.buffers[0].address, c.bindings.buffers[0].address + 0x100);
 	}

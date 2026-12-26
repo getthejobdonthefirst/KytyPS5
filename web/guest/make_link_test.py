@@ -45,7 +45,9 @@ LOAD_SIZE = 0x3000
 def write_elf(path, e_type, entry, code, data, libs, modules, symbols, jmprel, init=0, tls=None,
               std_tags=False, rela=()):
     """symbols: list of (name, value, type); jmprel: list of (got vaddr, symbol index); rela: other
-    relocations, as (vaddr, symbol index, type, addend)."""
+    relocations, as (vaddr, symbol index, type, addend). Data past LOAD_SIZE moves the tables after it."""
+    load_size = max(LOAD_SIZE, (DATA + len(data) + 0xfff) & ~0xfff)
+    dynlib_at, dynamic_at = load_size, load_size + DYNAMIC - DYNLIB
     strtab = bytearray(b"\0")
 
     def string(s):
@@ -101,17 +103,17 @@ def write_elf(path, e_type, entry, code, data, libs, modules, symbols, jmprel, i
     dyn.append((0, 0))
     dynamic = b"".join(struct.pack("<qQ", t, v) for t, v in dyn)
 
-    image = bytearray(DYNAMIC + len(dynamic))
+    image = bytearray(dynamic_at + len(dynamic))
     image[CODE:CODE + len(code)] = code
     image[DATA:DATA + len(data)] = data
-    image[DYNLIB:DYNLIB + len(dynlib)] = dynlib
+    image[dynlib_at:dynlib_at + len(dynlib)] = dynlib
     image[TABLES:TABLES + len(tables)] = tables
-    image[DYNAMIC:DYNAMIC + len(dynamic)] = dynamic
+    image[dynamic_at:dynamic_at + len(dynamic)] = dynamic
 
-    phdrs = [(1, 7, 0, 0, 0, LOAD_SIZE, LOAD_SIZE, 0x1000),
-             (2, 4, DYNAMIC, 0, 0, len(dynamic), len(dynamic), 8)]
+    phdrs = [(1, 7, 0, 0, 0, load_size, load_size, 0x1000),
+             (2, 4, dynamic_at, 0, 0, len(dynamic), len(dynamic), 8)]
     if not std_tags:
-        phdrs.append((0x61000000, 4, DYNLIB, 0, 0, len(dynlib), len(dynlib), 16))
+        phdrs.append((0x61000000, 4, dynlib_at, 0, 0, len(dynlib), len(dynlib), 16))
     if tls:
         vaddr, filesz, memsz = tls
         phdrs.append((7, 4, vaddr, vaddr, vaddr, filesz, memsz, 8))

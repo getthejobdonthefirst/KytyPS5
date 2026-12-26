@@ -41,7 +41,12 @@ struct WebFormat {
 	const char*  name;   // WebGPU texture format
 	bool         swizzle; // 4-byte RGBA texels that the T#'s DST_SEL can reorder on upload
 	Convert      convert = Convert::None;
+	// Which of the guest's stored channels each channel of the WebGPU format is.
+	Prospero::ColorComponentMapping storage {};
 };
+
+// 2_10_10_10 stores its two bits first, then what rgb10a2unorm has as red, green and blue.
+constexpr Prospero::ColorComponentMapping kStorage2_10_10_10 {1u | 2u << 2u | 3u << 4u | 0u << 6u};
 
 // As KytyPS5's Vulkan format table (host_gpu/vulkanCommon.cpp), where WebGPU has the format.
 // 8 and 8_8 sRGB are stored as UNorm there too: the recompiler decodes them in the shader.
@@ -86,10 +91,11 @@ constexpr std::array kFormats {
     WebFormat {BufferFormat::k32_32_32_32UInt, "rgba32uint", false},
     WebFormat {BufferFormat::k32_32_32_32SInt, "rgba32sint", false},
     WebFormat {BufferFormat::k11_11_10Float, "rg11b10ufloat", false},
+    WebFormat {BufferFormat::k10_11_11Float, "rg11b10ufloat", false, Convert::None, Prospero::ColorMappingBgra},
     WebFormat {BufferFormat::k10_10_10_2UNorm, "rgb10a2unorm", false},
     WebFormat {BufferFormat::k10_10_10_2UInt, "rgb10a2uint", false},
     WebFormat {BufferFormat::k9_9_9_5Float, "rgb9e5ufloat", false},
-    WebFormat {BufferFormat::k2_10_10_10UNorm, "rgb10a2unorm", false},
+    WebFormat {BufferFormat::k2_10_10_10UNorm, "rgb10a2unorm", false, Convert::None, kStorage2_10_10_10},
     WebFormat {BufferFormat::kBc1UNorm, "bc1-rgba-unorm", false},
     WebFormat {BufferFormat::kBc1Srgb, "bc1-rgba-unorm-srgb", false},
     WebFormat {BufferFormat::kBc2UNorm, "bc2-rgba-unorm", false},
@@ -204,6 +210,43 @@ std::string TextureFormatName(const uint32_t* words) {
 	for (const auto& f: kFormats)
 		if (f.format == t.Format()) return f.name;
 	return {};
+}
+
+namespace {
+
+// kRenderTargetColorMappings in textureCommon.cpp: which exported channel each stored one gets, by
+// channel order and number of channels.
+constexpr Prospero::ColorComponentMapping kTargetMappings[4][4] = {
+    {Prospero::ColorMappingRgba, Prospero::ColorMappingRgba, Prospero::ColorMappingRgba, Prospero::ColorMappingRgba},
+    {Prospero::ColorMappingGr, Prospero::ColorMappingRabg, Prospero::ColorMappingRgab, Prospero::ColorMappingBgra},
+    {Prospero::ColorMappingBgra, Prospero::ColorMappingGr, Prospero::ColorMappingBgra, Prospero::ColorMappingAbgr},
+    {Prospero::ColorMappingAgba, Prospero::ColorMappingArbg, Prospero::ColorMappingAgbr, Prospero::ColorMappingArgb},
+};
+
+} // namespace
+
+TargetFormat ColorTargetFormat(uint32_t info) {
+	const auto layout = static_cast<Prospero::ChannelLayout>((info >> 2u) & 0x1fu);
+	const auto type   = static_cast<Prospero::ChannelType>((info >> 8u) & 7u);
+	const auto order  = static_cast<Prospero::ChannelOrder>((info >> 11u) & 3u);
+	const auto encoding = Prospero::ResolveRenderTargetFormat(layout, type);
+	if (!encoding.SupportsOrder(order)) return {};
+	TargetFormat out;
+	// (11_11_10 UNorm, which GPUs lack, is drawn as the R32 UInt that the shader packs it into.)
+	const auto format = encoding.buffer_format == BufferFormat::k11_11_10UNorm ? BufferFormat::k32UInt : encoding.buffer_format;
+	for (const auto& f: kFormats) {
+		if (f.format != format) continue;
+		out.name    = f.name;
+		out.storage = f.storage;
+	}
+	// WebGPU has the BGRA order for 8-bit UNorm and sRGB alone, where blending reads alpha as stored
+	// alpha; the others are stored as RGBA, with the exports reordered.
+	if (order == Prospero::ChannelOrder::kAlt && (format == BufferFormat::k8_8_8_8UNorm || format == BufferFormat::k8_8_8_8Srgb)) {
+		out.name    = format == BufferFormat::k8_8_8_8UNorm ? "bgra8unorm" : "bgra8unorm-srgb";
+		out.storage = Prospero::ColorMappingBgra;
+	}
+	if (encoding.components != 0) out.mapping = out.storage.Then(kTargetMappings[static_cast<size_t>(order)][encoding.components - 1u]);
+	return out;
 }
 
 namespace {
@@ -455,8 +498,10 @@ bool ReadTexture(const uint32_t* words, TextureData& out, int shader_dimension) 
 	// leave it to the view (WebGPU's texture-component-swizzle, where the device has it).
 	const std::array sel {t.DstSelX(), t.DstSelY(), t.DstSelZ(), t.DstSelW()};
 	if (!rgba8) {
+		std::array<char, 4> stored {};
+		for (uint32_t i = 0; i < 4; ++i) stored[web->storage.Map(i)] = "rgba"[i];
 		out.swizzle.clear();
-		for (const auto c: sel) out.swizzle += c >= 4 && c <= 7 ? "rgba"[c - 4] : c == 1 ? '1' : '0';
+		for (const auto c: sel) out.swizzle += c >= 4 && c <= 7 ? stored[c - 4] : c == 1 ? '1' : '0';
 	}
 	if (rgba8) {
 		if (sel != std::array<uint8_t, 4> {4, 5, 6, 7}) {

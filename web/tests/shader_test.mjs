@@ -3,7 +3,8 @@
 import createModule from '../../_Build/web/kyty_web.js';
 import { loadSpirvToWgsl } from '../src/spirv_to_wgsl.mjs';
 import { TestShaders, fragmentInputs, vertexInterface, needsLinking, linkVertexShader, meshVertexShader, interfaceKey,
-	rectListVertexShader, expandPrimitives, RECT_INDICES_SLOT } from '../src/gpu_web.mjs';
+	rectListVertexShader, RECT_INDICES_SLOT } from '../src/gpu_web.mjs';
+import { expandPrimitives } from '../src/draw_state.mjs';
 import fs from 'fs';
 import { execFileSync } from 'child_process';
 
@@ -196,7 +197,7 @@ console.log('resource shaders OK');
 	check(w.wgsl.includes('@compute @workgroup_size(64, 1, 1)'), `primitive shader WGSL: ${w.wgsl}`);
 	check(w.bindings.map((b) => b.binding).join() === `56,${m.drawBinding},${m.recordsBinding},${m.indicesBinding}`, `bindings ${JSON.stringify(w.bindings)}`);
 	const front = kyty.compileShader(new Uint32Array(ngg), 4, false, { userData: [], mesh: { ...mesh, type: 4 } });
-	check(!front.ok && /two halves/.test(front.error), `a front half alone is refused: ${front.error}`);
+	check(!front.ok && /without its back half/.test(front.error), `a front half alone is refused: ${front.error}`);
 	const p = toWgsl(kyty.compileShader(new Uint32Array(pixel), 2, false, { pixel: { inputNum: 1, settings: [1 << 10], inputAddr: 2 } }).spirv, 500);
 	const inputs = fragmentInputs(p.wgsl);
 	check(interfaceKey(inputs) === '0@interpolate(flat):vec4<f32>', `flat pixel input: ${interfaceKey(inputs)}`);

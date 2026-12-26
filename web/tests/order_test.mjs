@@ -51,9 +51,9 @@ assert.strictEqual(word(m, IN), 1000, 'with nothing before it, a write happens a
 assert.deepStrictEqual(draws.map((d) => d.kind), [DISPATCH, MEMORY, DISPATCH, MEMORY, MEMORY, DISPATCH, DISPATCH, MEMORY, DISPATCH, MEMORY,
 	DISPATCH, DISPATCH, DISPATCH, MEMORY, MEMORY, DISPATCH, DISPATCH, MEMORY]);
 const [, copy, , fill, seven, , , nine, , table] = draws, flag = draws.at(-1);
-assert.deepStrictEqual([copy.dst, copy.src, copy.size, copy.zero], [B, A, 256, false]);
-assert.deepStrictEqual([fill.dst, fill.src, fill.size, fill.zero], [A, 0, 128, true]);
-assert.deepStrictEqual([seven.dst, seven.size, seven.zero], [IN + 4, 4, false]);
+assert.deepStrictEqual([copy.dst, copy.src, copy.size, copy.fill], [B, A, 256, 0]);
+assert.deepStrictEqual([fill.dst, fill.src, fill.size, fill.fill, fill.value], [A, 0, 128, 1, 0]);
+assert.deepStrictEqual([seven.dst, seven.size, seven.fill, seven.value], [IN + 4, 4, 1, 7]);
 assert.strictEqual(word(m, IN + 4), 10, 'the rest waits');
 
 // While the page encodes the draws after them, those find what the commands write; the program doesn't.
