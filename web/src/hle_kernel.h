@@ -132,6 +132,9 @@ bool HoldGpuMemoryOp(uint32_t number);
 void ReleaseGpuMemoryOps();
 // What a held operation, or a fill, writes.
 std::vector<uint8_t> GpuMemoryOpData(uint32_t number);
+// Fills guest memory with a DWORD where a shader or the renderer would (`by`, for NoteGpuWrite), for
+// good, or held as HoldGpuMemoryOp does. False if it can't be done.
+bool FillGpuMemory(uint64_t address, uint32_t size, uint32_t value, bool hold, const char* by);
 
 struct GpuStats {
 	uint64_t submits = 0, packets = 0, draws = 0, dispatches = 0, labels = 0;

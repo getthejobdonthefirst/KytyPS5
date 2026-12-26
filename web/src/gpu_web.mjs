@@ -153,13 +153,18 @@ export class GpuWeb {
 	// data, or what compileShader takes, such as { draw: a record's id }. Pixel shaders take WebGPU
 	// bindings from 500 up so they don't meet the vertex shader's in the pipeline's bind group 0.
 	translate(code, stage, options = null, waves = null) {
+		return this.shaderFor(this.compile(code, stage, options, waves));
+	}
+
+	// The recompiler's half of that: { compiled (compileShader's result), code, stage, options, waves }.
+	compile(code, stage, options = null, waves = null) {
 		const o = options && options.length === undefined ? { ...options } : { userData: options };
 		waves ??= this.waveMode(stage, o.compute?.waveSize ?? 64, (o.compute?.threads ?? []).reduce((a, n) => a * Math.max(1, n), 1));
 		if (waves.hostSubgroupSize) o.hostSubgroupSize = waves.hostSubgroupSize;
 		// kyty_web.wasm keeps each shader's resource plan and compiled variants, so this call is
 		// cheap when only constants changed: it returns fresh bindings and the variant id, and
 		// SPIR-V only for a variant it has just compiled.
-		let compiled = this.kyty.compileShader(code, stage, false, { ...o, spirvIfNew: true });
+		const compiled = this.kyty.compileShader(code, stage, false, { ...o, spirvIfNew: true });
 		if (compiled.readGpuOnly && this.descriptorLandings < MAX_DESCRIPTOR_LANDINGS) {
 			// A shader of this batch may have written the descriptors.
 			this.descriptorLandings++;
@@ -169,13 +174,18 @@ export class GpuWeb {
 		if (!compiled.ok) { this.stats.failed++; throw new Error('recompiler: ' + compiled.error); }
 		if (compiled.secondSource !== undefined && !this.device.features.has('dual-source-blending'))
 			throw new Error('blending with a second colour needs dual-source-blending, which this GPU lacks');
+		return { compiled, code, stage, options: o, waves };
+	}
+
+	// WebGPU's half: the shader compiled there, or the one kept from an earlier draw.
+	shaderFor({ compiled, code, stage, options, waves }) {
 		// WGSL names each storage texture's format, so a shader has a variant per set of formats.
 		const storage = this.planStorage(compiled.bindings);
 		const key = storage ? `${compiled.variant}|${storage}` : compiled.variant;
 		let shader = this.cache.get(key);
 		if (!shader) {
 			if (!compiled.spirv) {
-				compiled = this.kyty.compileShader(code, stage, false, o);
+				compiled = this.kyty.compileShader(code, stage, false, options);
 				if (!compiled.ok) { this.stats.failed++; throw new Error('recompiler: ' + compiled.error); }
 				this.planStorage(compiled.bindings);
 			}
@@ -333,7 +343,8 @@ export class GpuWeb {
 	// What a colour target is drawn as (CB_COLORn_INFO, by kyty.colorTargetFormat): { format, linear
 	// (that of its texture: UNorm for an sRGB one), mapping (the export each of its channels gets),
 	// storage (the guest's stored channel each one is), packed (an integer the shader packs the
-	// colour into), standsFor (the format it replaces, where this GPU can't draw to that one) }.
+	// colour into), guest (its BufferFormat), standsFor (the format it replaces, where this GPU can't draw
+	// to that one) }.
 	targetFormat(info) {
 		const layout = (info >>> 2) & 0x1f, type = (info >>> 8) & 7, order = (info >>> 11) & 3;
 		const key = info & 0x1f7c;
@@ -356,7 +367,7 @@ export class GpuWeb {
 	// targets are their UNorm format with an sRGB view to render through, so a compute shader can
 	// write them and the screen shows their bytes as they are.
 	colorTarget(c) {
-		const { linear: format, storage: order, standsFor } = this.targetFormat(c.info);
+		const { linear: format, storage: order, standsFor, guest } = this.targetFormat(c.info);
 		const dimension = c.volume ? '3d' : '2d', depth = c.volume ? c.depth : 1;
 		const layers = c.volume ? 1 : c.layer + c.layers, levels = Math.min(c.levels, levelCount(c.width, c.height, depth));
 		const t = this.targets.get(c.base);
@@ -366,16 +377,19 @@ export class GpuWeb {
 			return t;
 		}
 		if (t) this.retireSurface(t);
-		return this.createSurface(c.base, { width: c.width, height: c.height, depth, layers, levels, dimension, format, order, standsFor });
+		return this.createSurface(c.base, { width: c.width, height: c.height, depth, layers, levels, dimension, format, order, standsFor,
+			guest, tile: (c.attrib3 >>> 14) & 0x1f });
 	}
 
 	// A WebGPU texture kept by guest address in this.targets: { texture, address, width, height,
 	// depth (3D), layers, levels, dimension, format, viewFormats, order (the guest's stored channel
-	// that each of its channels is), standsFor (targetFormat), storage, version (changed) }. Renderable formats can be render targets; `storage` adds what compute shaders need to
-	// write it.
-	createSurface(address, { width, height, depth = 1, layers = 1, levels = 1, dimension = '2d', format, order = IDENTITY, standsFor, storage = false }) {
+	// that each of its channels is), standsFor (targetFormat), guest and tile (the guest's BufferFormat
+	// and tile mode), storage, version (changed), clears (settleSurface) }. Renderable formats can be
+	// render targets; `storage` adds what compute shaders need to write it.
+	createSurface(address, { width, height, depth = 1, layers = 1, levels = 1, dimension = '2d', format, order = IDENTITY, standsFor, guest = 0, tile = 0,
+		storage = false }) {
 		const t = { address, width, height, depth, layers, levels, dimension, format, viewFormats: SRGB_OF[format] ? [SRGB_OF[format]] : [],
-			order, standsFor, storage, version: 0 };
+			order, standsFor, guest, tile, storage, version: 0, clears: new Map() };
 		this.surfaceTexture(t);
 		this.targets.set(address, t);
 		return t;
@@ -399,6 +413,7 @@ export class GpuWeb {
 		t.layers = Math.max(t.layers, layers);
 		t.levels = Math.max(t.levels, levels);
 		t.storage ||= storage;
+		t.guestBytes = null;
 		this.surfaceTexture(t);
 		this.copyLevels(old, t.texture);
 		this.retire(old.texture);
@@ -459,14 +474,18 @@ export class GpuWeb {
 		const volume = t.dimension === '3d';
 		const levels = t.levels.slice(0, levelCount(t.width, t.height, volume ? t.slices : 1));
 		const made = this.createSurface(d.address, { width: t.width, height: t.height, depth: volume ? t.slices : 1,
-			layers: volume ? 1 : t.slices, levels: levels.length, dimension: t.dimension, format, storage: !!image.plan?.direct });
+			layers: volume ? 1 : t.slices, levels: levels.length, dimension: t.dimension, format, guest: d.format, tile: d.tile,
+			storage: !!image.plan?.direct });
 		levels.forEach((level, mipLevel) => {
 			this.device.queue.writeTexture({ texture: made.texture, mipLevel }, level.data, { bytesPerRow: level.bytesPerRow, rowsPerImage: level.rows },
 				[level.columns, level.rows, level.slices]);
 		});
 		if (s) {
 			// What the GPU drew there before, in fewer levels or layers of this image, stays.
-			if (sameSize && s.format === format && s.order === made.order && s.layers <= made.layers && s.levels <= made.levels) this.copyLevels(s, made.texture);
+			if (sameSize && s.format === format && s.order === made.order && s.layers <= made.layers && s.levels <= made.levels) {
+				this.settleSurface(s);
+				this.copyLevels(s, made.texture);
+			}
 			this.retireSurface(s);
 		}
 		this.stats.storageImages = (this.stats.storageImages || 0) + 1;
@@ -497,6 +516,7 @@ export class GpuWeb {
 		const s = this.surface(image);
 		const range = this.surfaceRange(s, image, dimension);
 		if (!range) throw new Error('a storage image views levels or layers its texture lacks');
+		this.settleSurface(s);
 		const view = { dimension, ...range, mipLevelCount: 1 };
 		if (plan.direct && s.format === plan.format) return s.texture.createView({ ...view, format: s.format });
 		const [width, height, depth] = extentOf(s, range.baseMipLevel), volume = dimension === '3d';
@@ -845,7 +865,8 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 		return p.pipeline;
 	}
 
-	// Compute dispatch (DISPATCH_DIRECT, DISPATCH_INDIRECT) with KytyPS5's compute input setup.
+	// Compute dispatch (DISPATCH_DIRECT, DISPATCH_INDIRECT) with KytyPS5's compute input setup. Most of
+	// those that only clear or fill something need no GPU (clearOrFill).
 	encodeDispatch(d) {
 		if (!d.csAddr) throw new Error('dispatch without a compute shader');
 		// DISPATCH_INITIATOR USE_THREAD_DIMENSIONS (bit 5): x, y and z count threads, not groups.
@@ -861,10 +882,13 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 			this.stats[key] = (this.stats[key] || 0) + 1;
 		}
 		if (!onGpu && groups.some((n) => n === 0)) return; // nothing to run
-		const cs = this.translate(d.csAddr, ShaderStage.Compute, { ...registersOf(d, 'csUserData'), ...(d.indirectArgs && !onGpu ? { groups } : {}) },
+		const shader = this.compile(d.csAddr, ShaderStage.Compute, { ...registersOf(d, 'csUserData'), ...(d.indirectArgs && !onGpu ? { groups } : {}) },
 			this.waveMode(ShaderStage.Compute, (d.initiator >>> 15) & 1 ? 32 : 64, d.threads.reduce((a, n) => a * Math.max(1, n), 1)));
+		if (!onGpu && this.clearOrFill(shader.compiled)) return;
+		const cs = this.shaderFor(shader);
 		if (threadDimensions) groups = groups.map((n, i) => Math.ceil(n / Math.max(1, d.threads[i])));
 		const pipeline = this.pipelineFor(`compute|${cs.id}`, () => ({ compute: { module: cs.module, entryPoint: 'main' } }));
+		this.clearImages([cs]);
 		this.prepareStorage([cs]);
 		const entries = this.bindingEntries(cs);
 		const pass = this.encoder.beginComputePass();
@@ -888,7 +912,7 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 	memoryOperation({ op, dst, src, size, fill, value }) {
 		const { kyty, stats } = this;
 		stats.memoryOperations = (stats.memoryOperations || 0) + 1;
-		if (fill) this.depthMetas.get(dst)?.clear();
+		if (fill) this.clearFilled(dst, size, value);
 		if (!this.pendingWrites.length) {
 			kyty.runGpuMemoryOp(op, null);
 			this.memoryWrites.push({ start: dst, end: dst + size });
@@ -909,6 +933,16 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 		this.addWrite(write);
 	}
 
+	// Fills guest memory with a DWORD where a shader (or, for `metadata`, startClears) would, at once or
+	// held as memoryOperation does it.
+	fillMemory(address, size, value, metadata = false) {
+		const held = this.pendingWrites.length > 0;
+		if (!this.kyty.fillGuestMemory(address, size, value, held, metadata)) return;
+		const range = { start: address, end: address + size, held };
+		this.memoryWrites.push(range);
+		if (held) this.addWrite({ ...range, address, value, metadata, zero: value === 0, written: ++this.passes });
+	}
+
 	// Puts a write at the end of the pending ones, wherever it was.
 	addWrite(x) {
 		const at = this.pendingWrites.lastIndexOf(x);
@@ -919,9 +953,10 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 		this.kyty.noteGpuOnly(x.start, x.end);
 	}
 
-	// The buffer with what a pending write wrote. A held operation's is made when a draw needs it.
+	// The buffer with what a pending write wrote. A held operation's or fill's is made when a draw needs it.
 	resultBuffer(x) {
-		return x.buffer ??= this.upload(this.kyty.gpuMemoryOpData(x.op), RESULT_USAGE);
+		return x.buffer ??= this.upload(x.op !== undefined ? this.kyty.gpuMemoryOpData(x.op)
+			: new Uint8Array(new Uint32Array((x.end - x.start) / 4).fill(x.value).buffer), RESULT_USAGE);
 	}
 
 	// Whether shaders before `pass` wrote some of these bytes of guest memory, and only the GPU has
@@ -1052,6 +1087,7 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 			const live = this.kyty === kyty, size = w.end - w.address;
 			const bytes = w.staging && new Uint8Array(w.staging.getMappedRange(), 0, size);
 			if (live && w.op !== undefined) kyty.runGpuMemoryOp(w.op, bytes ?? null);
+			else if (live && w.held) kyty.fillGuestMemory(w.start, size, w.value, false, w.metadata);
 			else if (live) for (const [from, to] of changedSpans(bytes, w.base)) kyty.writeGuestChanges(w.address + from, bytes.subarray(from, to), w.base.subarray(from, to));
 			// Where a later pass wrote through another buffer, it started from these results (syncBuffer).
 			for (const later of live ? staged.slice(i + 1) : []) {
@@ -1226,6 +1262,7 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 			return;
 		}
 
+		this.clearImages(ps ? [vs, ps] : [vs]);
 		// What it draws to, and where there.
 		const colors = ps ? this.colorAttachments(d, ps) : [];
 		let depth = this.depthAttachment(d, colors);
@@ -1356,6 +1393,7 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 			const t = d.targets[slot];
 			if (!((d.colorOutputs >>> slot) & 1) || !ps.outputs.has(slot) || !t.base || !((t.info >>> 2) & 0x1f)) continue;
 			const f = this.targetFormat(t.info), target = this.colorTarget(t);
+			this.clearTarget(d, slot, target);
 			const level = Math.min(t.level, target.levels - 1), layer = Math.min(t.layer, (t.volume ? extentOf(target, level)[2] : target.layers) - 1);
 			const [width, height] = extentOf(target, level);
 			// Integer targets don't blend, 32-bit float ones where the GPU can; BLEND_BYPASS turns it off.
@@ -1373,9 +1411,10 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 	// clearStencil, depthValue, stencilValue (what its pass starts with), meta, readOnly }, or null.
 	//
 	// Games clear a depth buffer by filling its HTILE, the metadata that says which tiles have
-	// nothing drawn yet, with a compute shader or a DMA fill. KytyPS5 keeps no HTILE: a fill at
-	// the address of one marks all slices as cleared, and the next draw to a slice starts by
-	// clearing it to DB_DEPTH_CLEAR. Here this.depthMetas has the slices drawn to since the last fill.
+	// nothing drawn yet, with a compute shader or a DMA fill (clearOrFill, clearFilled). KytyPS5 keeps
+	// no HTILE: a fill at the address of one marks all slices as cleared, and the next draw to a slice
+	// starts by clearing it to DB_DEPTH_CLEAR. Here this.depthMetas has the slices drawn to since the
+	// last fill.
 	depthAttachment(d, colors) {
 		const use = depthUse(d);
 		const target = this.depthTarget(d, use, colors.length ? [colors[0].width, colors[0].height] : undefined);
@@ -1413,6 +1452,152 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 		}
 	}
 
+	// Clears some slices of a depth buffer to a depth or a stencil value.
+	fillDepth(t, { first = 0, last = t.layers - 1, depth, stencil }) {
+		this.settleDepth(t);
+		for (let layer = first; layer <= last; layer++) {
+			this.clearDepth({ target: t, layer, meta: t.meta, clearDepth: t.hasDepth && depth !== undefined, clearStencil: t.hasStencil && stencil !== undefined,
+				depthValue: depth, stencilValue: stencil });
+		}
+	}
+
+	// --- Clears that no draw makes ---
+	// Games clear a colour target by filling its compression metadata (DCC or CMASK) with a code that
+	// stands for a colour. KytyPS5's images, like the surfaces here, are never compressed: one is cleared
+	// when the metadata of the target or texture that a draw is about to use says so, which then gets the
+	// code for texels stored as they are (TextureCache::MaterializeColorClear).
+
+	// Takes up the clears that the metadata of a draw's colour target asks for, of the slices it views.
+	clearTarget(d, slot, surface) {
+		const t = d.targets[slot];
+		if (!t.metaKind) return;
+		this.depthMetas.delete(t.metaBase); // if it was a depth buffer's before
+		this.needGuestMemory(t.metaBase, t.metaSize, Infinity);
+		this.startClears(surface, t.level, this.kyty.colorTargetClears(d.id, slot));
+	}
+
+	// The same for the textures and storage images of a draw's or dispatch's shaders.
+	clearImages(stages) {
+		for (const { resources } of stages) {
+			for (const image of resources?.images ?? []) {
+				const w = image.tsharp, format = linearFormat(image.format || '');
+				if (!w || !((w[6] >>> 21) & 1) || !this.formatCaps?.has(format)) continue; // META_COMPRESS
+				if (this.gpuWrites.size) {
+					const metadata = this.kyty.textureMetadata(w);
+					if (metadata) this.needGuestMemory(metadata.address, metadata.size, Infinity);
+				}
+				const clears = this.kyty.textureClears(w, viewDimensionOf(image.dimension) === '2d-array');
+				if (!clears) continue;
+				const s = this.surface(image);
+				// The codes stand for a colour of the T#'s format, zero in any.
+				if (sameChannels(s, format) || clears.every((c) => c.value.every((v) => v === 0))) this.startClears(s, describeTsharp(w).baseLevel, clears);
+			}
+		}
+	}
+
+	// clears: [{ slice, value (the guest's stored channels), address, size (its metadata) }] of a level, or null.
+	startClears(t, level, clears) {
+		if (!clears) return;
+		for (const { slice, value, address, size } of clears) {
+			this.noteClear(t, level, slice, value);
+			this.fillMemory(address, size, 0xffffffff, true);
+		}
+		this.stats.colorClears = (this.stats.colorClears || 0) + clears.length;
+	}
+
+	// Notes that a slice of a surface is cleared to a colour: the next pass that draws to it starts with
+	// that (beginPass), or settleSurface clears it for anything else.
+	noteClear(t, level, slice, value) {
+		if (level >= t.levels || slice >= extentOf(t, level)[2]) return;
+		t.clears.set(`${level} ${slice}`, { level, slice, value: [0, 1, 2, 3].map((c) => value[(t.order >>> (2 * c)) & 3]) });
+		this.changed(t);
+	}
+
+	settleSurface(t) {
+		if (!t.clears.size) return;
+		const encoder = this.encoder ?? this.device.createCommandEncoder();
+		for (const { level, slice, value } of t.clears.values()) {
+			if (t.texture.usage & GPUTextureUsage.RENDER_ATTACHMENT) {
+				encoder.beginRenderPass({ colorAttachments: [{ ...sliceAttachment(t, level, slice), loadOp: 'clear', clearValue: value, storeOp: 'store' }] }).end();
+				continue;
+			}
+			// A format that this GPU can't draw to.
+			if (value.some((v) => v !== 0)) this.drawErrors.set(`this GPU can't clear ${t.format} textures`, 1);
+			const [width, height] = extentOf(t, level), bytesPerRow = Math.ceil(width * texelBytes(t.format) / 256) * 256;
+			const buffer = this.upload(new Uint8Array(bytesPerRow * height), GPUBufferUsage.COPY_SRC);
+			encoder.copyBufferToTexture({ buffer, bytesPerRow }, { texture: t.texture, mipLevel: level, origin: [0, 0, slice] }, [width, height, 1]);
+		}
+		t.clears.clear();
+		if (!this.encoding) this.device.queue.submit([encoder.finish()]);
+	}
+
+	// Guest memory is being filled with a DWORD. If a depth buffer's HTILE is there, all of its slices
+	// are cleared (depthAttachment), and what the GPU drew inside that memory is cleared to what the
+	// DWORD is there. Returns whether one surface or depth buffer is all of it.
+	clearFilled(address, size, value) {
+		this.depthMetas.get(address)?.clear();
+		const end = address + size;
+		let whole = false;
+		const covers = (start, bytes) => {
+			if (!bytes || start < address || start + bytes > end) return false;
+			whole ||= bytes === size;
+			return true;
+		};
+		for (const t of this.targets.values()) {
+			if (t.address < address || t.address >= end) continue;
+			const { width, height, depth, layers, levels, guest: format, tile } = t;
+			t.guestBytes ??= this.kyty.surfaceBytes({ format, tile, width, height, depth, layers, levels, volume: t.dimension === '3d' });
+			if (!covers(t.address, t.guestBytes)) continue;
+			const channels = this.kyty.fillColor(format, value);
+			if (channels) {
+				for (let level = 0; level < levels; level++)
+					for (let slice = 0; slice < extentOf(t, level)[2]; slice++) this.noteClear(t, level, slice, channels);
+			} else {
+				// Its texels differ now: they are read from guest memory.
+				this.targets.delete(t.address);
+				this.retireSurface(t);
+				whole = false;
+			}
+			this.stats.filledSurfaces = (this.stats.filledSurfaces || 0) + 1;
+		}
+		const byte = value & 0xff, half = value & 0xffff;
+		for (const t of this.depthTargets.values()) {
+			if (!t.hasDepth || t.address < address || t.address >= end) continue;
+			const depth = t.bytes === 4 ? new Float32Array(Uint32Array.of(value).buffer)[0] : half === value >>> 16 ? half / 0xffff : -1;
+			if (depth >= 0 && depth <= 1 && covers(t.address, this.kyty.depthSliceBytes(t.width, t.height, t.bytes) * t.layers)) this.fillDepth(t, { depth });
+		}
+		for (const [at, t] of this.stencilTargets) {
+			if (t.hasStencil && at >= address && at < end && value === byte * 0x01010101 && covers(at, this.kyty.depthSliceBytes(t.width, t.height, 1) * t.layers))
+				this.fillDepth(t, { stencil: byte });
+		}
+		return whole;
+	}
+
+	// Carries out a dispatch that does no more than clear a depth buffer through its HTILE, or fill memory
+	// or a stencil buffer with one value (TryConsumeComputeMetaClear and TryConsumeComputeFill in
+	// renderCompute.cpp). `compiled` is compileShader's result. Returns whether it is one.
+	clearOrFill({ clearsMetadata, fill, bindings: { buffers } }) {
+		const { stats } = this;
+		const written = buffers.filter((b) => b.written);
+		// Metadata that the shader also reads may not be overwritten, and other memory it writes needs it to run.
+		if (clearsMetadata && written.length && buffers.every((b) => b.written === this.depthMetas.has(b.start) && !(b.written && b.read))) {
+			for (const b of written) this.depthMetas.get(b.start).clear();
+			stats.metadataClears = (stats.metadataClears || 0) + 1;
+			return true;
+		}
+		if (!fill) return false;
+		const { value } = fill;
+		if (fill.stencil !== undefined) {
+			const t = this.stencilTargets.get(fill.stencil), { first, last } = fill;
+			if (!t?.hasStencil || t.width !== fill.width || t.height !== fill.height || last >= t.layers) return false;
+			this.fillDepth(t, { first, last, stencil: value });
+		} else if (!this.clearFilled(fill.address, fill.size, value)) {
+			this.fillMemory(fill.address, fill.size, value);
+		}
+		stats.computeFills = (stats.computeFills || 0) + 1;
+		return true;
+	}
+
 	// A depth buffer for draws that have no attachment, or whose shader writes a depth nothing keeps.
 	scratchDepth(width, height) {
 		const key = `depth/${width}x${height}`, format = 'depth16unorm';
@@ -1426,29 +1611,29 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 	}
 
 	// The render pass for a draw: the one the draws before it opened, if it draws to the same
-	// attachments, clears none, and no shader of either writes memory or textures (alone), since
+	// attachments, none waits for a clear, and no shader of either writes memory or textures (alone), since
 	// WebGPU doesn't let a pass read what it writes. Attachments of one pass have one size in WebGPU:
 	// a colour target of another is drawn through a stand-in of the pass's.
 	beginPass({ colors, depth, width, height, alone }) {
 		const key = [...colors.map((c) => `${c.slot} ${c.target.id} ${c.format} ${c.level} ${c.layer}`),
 			depth ? `${depth.target.id} ${depth.layer} ${depth.readOnly ? 1 : 0}` : '', width, height].join('|');
-		const open = this.openPass;
-		if (open && !alone && open.key === key && !depth?.clearDepth && !depth?.clearStencil) return open.pass;
+		const open = this.openPass, clearKey = (c) => `${c.level} ${c.layer}`;
+		if (open && !alone && open.key === key && !depth?.clearDepth && !depth?.clearStencil && !colors.some((c) => c.target.clears.has(clearKey(c)))) return open.pass;
 		const encoder = this.encoder, standIns = [], colorAttachments = [];
 		for (const c of colors) {
-			let { texture } = c.target, baseMipLevel = c.level, layer = c.layer, dimension = c.volume ? '3d' : '2d';
 			if (c.width !== width || c.height !== height) {
-				const x = { texture: this.drawStandIn(c.slot, c.target, width, height), of: { texture, mipLevel: c.level, origin: [0, 0, c.layer] },
+				this.settleSurface(c.target);
+				const x = { texture: this.drawStandIn(c.slot, c.target, width, height), of: { texture: c.target.texture, mipLevel: c.level, origin: [0, 0, c.layer] },
 					size: [Math.min(width, c.width), Math.min(height, c.height), 1] };
 				encoder.copyTextureToTexture(x.of, { texture: x.texture }, x.size);
 				standIns.push(x);
-				({ texture } = x);
-				baseMipLevel = layer = 0;
-				dimension = '2d';
+				colorAttachments[c.slot] = { view: x.texture.createView({ format: c.format }), loadOp: 'load', storeOp: 'store' };
+				continue;
 			}
-			colorAttachments[c.slot] = { view: texture.createView({ dimension, format: c.format, baseMipLevel, mipLevelCount: 1,
-				...(dimension === '3d' ? {} : { baseArrayLayer: layer, arrayLayerCount: 1 }) }), ...(dimension === '3d' ? { depthSlice: layer } : {}),
-				loadOp: 'load', storeOp: 'store' };
+			const clear = c.target.clears.get(clearKey(c))?.value;
+			c.target.clears.delete(clearKey(c));
+			colorAttachments[c.slot] = { ...sliceAttachment(c.target, c.level, c.layer, c.format), storeOp: 'store',
+				...(clear ? { loadOp: 'clear', clearValue: c.format.endsWith('-srgb') ? linearColor(clear) : clear } : { loadOp: 'load' }) };
 		}
 		for (let i = 0; i < colorAttachments.length; i++) colorAttachments[i] ??= null;
 		const pass = encoder.beginRenderPass({ colorAttachments, ...(depth ? { depthStencilAttachment: this.depthStencilAttachment(depth) } : {}) });
@@ -1508,12 +1693,16 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 	// Draws that carry out something on their targets instead of drawing. Returns whether `d` is one.
 	encodeTargetOperation(d) {
 		switch (colorMode(d)) {
-			// These write no colours: KytyPS5's images, and this renderer's, are never compressed.
-			case ColorMode.EliminateFastClear: case ColorMode.FmaskDecompress: case ColorMode.DccDecompress: return true;
+			// These write no colours: KytyPS5's images, and this renderer's, are never compressed. The first
+			// carries out the clear that the target's metadata asks for.
+			case ColorMode.EliminateFastClear:
+				if (d.targets[0].base && d.targets[0].metaKind) this.clearTarget(d, 0, this.colorTarget(d.targets[0]));
+				return true;
+			case ColorMode.FmaskDecompress: case ColorMode.DccDecompress: return true;
 			case ColorMode.Disable: return this.copyDepthBuffers(d);
 			case ColorMode.Resolve:
 				if (!d.targets[0].base || !d.targets[1].base) return false;
-				this.resolveTarget(d.targets[0], d.targets[1]);
+				this.resolveTargets(d);
 				return true;
 			default:
 		}
@@ -1523,9 +1712,13 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 	}
 
 	// Colour target 0 into 1, as KytyPS5's ResolveColorTargets does it (textures here have one sample).
-	resolveTarget(from, to) {
-		const source = this.colorTarget(from), target = this.colorTarget(to);
+	resolveTargets(d) {
+		const [from, to] = d.targets, source = this.colorTarget(from), target = this.colorTarget(to);
 		if (source === target && from.level === to.level && from.layer === to.layer) return;
+		[source, target].forEach((s, slot) => {
+			this.clearTarget(d, slot, s);
+			this.settleSurface(s);
+		});
 		const a = extentOf(source, from.level), b = extentOf(target, to.level);
 		const side = (s, c) => ({ texture: s.texture, format: s.format, level: c.level, layer: c.layer });
 		if (source.format === target.format) {
@@ -1573,6 +1766,8 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 		const [width, height] = extentOf(target, c.level);
 		const scissor = intersect(d.scissor, [0, 0, Math.min(width, depth.width), Math.min(height, depth.height)]);
 		if (!scissor) return;
+		this.clearTarget(d, 0, target);
+		this.settleSurface(target);
 		this.depthToColor(depth, depthSlices(d)[0], target.format,
 			target.texture.createView({ dimension: '2d', baseMipLevel: c.level, mipLevelCount: 1, baseArrayLayer: c.layer, arrayLayerCount: 1 }), scissor);
 		this.changed(target);
@@ -1756,6 +1951,7 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice:
 	present(context, target = this.lastTarget) {
 		// Integer targets can't be shown as colour; sRGB ones show their bytes as the screen takes them.
 		if (!target || /int$/.test(target.format) || target.dimension !== '2d') return false;
+		this.settleSurface(target);
 		if (!this.blit) {
 			const module = this.device.createShaderModule({ code: `
 @group(0) @binding(0) var src: texture_2d<f32>;
@@ -1793,6 +1989,7 @@ struct Out { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		const { width, height } = target;
 		const texel = texelBytes(target.format);
 		if (!texel) throw new Error(`readTarget can't read ${target.format}`);
+		this.settleSurface(target);
 		const bytesPerRow = Math.ceil(width * texel / 256) * 256;
 		const buffer = this.device.createBuffer({ size: bytesPerRow * height, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
 		const encoder = this.device.createCommandEncoder();
@@ -1866,12 +2063,12 @@ struct Out { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 	// if the T# is of another one, which took its place in memory.
 	surfaceView(t, image, viewDimension, kind) {
 		const d = describeTsharp(image.tsharp), format = image.format || t.format, linear = linearFormat(format), bytes = texelBytes(linear);
-		// Its own format, or that one's channels in another order (BGRA targets), needs no copy.
-		const own = t.format === linear || t.standsFor === linear || (t.format === 'bgra8unorm' && linear === 'rgba8unorm');
+		const own = sameChannels(t, linear); // needs no copy
 		if (!own && (t.standsFor || !bytes || bytes !== texelBytes(t.format))) return null;
 		if (t.dimension === '2d' && bytes && !sameLayout(t, d, bytes)) return null;
 		const range = this.surfaceRange(t, image, viewDimension);
 		if (!range) return this.missingTexture('a texture the GPU wrote read at levels or layers it lacks', viewDimension, kind);
+		this.settleSurface(t);
 		let { texture } = t;
 		if (!own) {
 			texture = this.castOf(t, linear);
@@ -1887,7 +2084,7 @@ struct Out { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		}
 		const viewFormat = !own ? format : format.endsWith('-srgb') ? SRGB_OF[t.format] ?? t.format : t.format;
 		return texture.createView({ dimension: viewDimension, format: viewFormat, ...range,
-			...this.swizzled(image.tsharp, channelCount(own ? t.format : linear), own ? t.order : IDENTITY) });
+			...this.swizzled(image.tsharp, channelCount(own ? t.standsFor ?? t.format : linear), own ? t.order : IDENTITY) });
 	}
 
 	// The part of a texture view's descriptor that a T#'s DST_SEL asks for: which channel each of the
@@ -2594,6 +2791,24 @@ function levelCount(width, height, depth = 1) {
 	return Math.floor(Math.log2(Math.max(width, height, depth))) + 1;
 }
 
+// A level and layer (or a volume's slice) of a surface as a pass's colour attachment.
+function sliceAttachment(t, level, slice, format = t.format) {
+	const view = { format, baseMipLevel: level, mipLevelCount: 1 };
+	return t.dimension === '3d' ? { view: t.texture.createView({ dimension: '3d', ...view }), depthSlice: slice }
+		: { view: t.texture.createView({ dimension: '2d', ...view, baseArrayLayer: slice, arrayLayerCount: 1 }) };
+}
+
+// A clear value for an sRGB view whose texels should hold these encoded values.
+function linearColor([r, g, b, a]) {
+	return [...[r, g, b].map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)), a];
+}
+
+// Whether a surface holds an image of this format as that format does, maybe with its channels in
+// another order (BGRA targets).
+function sameChannels(s, format) {
+	return s.format === format || s.standsFor === format || (s.format === 'bgra8unorm' && format === 'rgba8unorm');
+}
+
 // Whether a surface's texels are, or can be copied to and from, those of an image of this format.
 function sameTexels(s, format) {
 	return s.format === format || s.standsFor === format || (!s.standsFor && texelBytes(format) > 0 && texelBytes(s.format) === texelBytes(format));
@@ -2644,6 +2859,8 @@ export function describeTsharp(w) {
 		lastLevel: (w[3] >>> 16) & 0xf,
 		baseArray: (w[4] >>> 16) & 0x1fff,
 		maxMip: (w[5] >>> 4) & 0xf,
+		format: (w[1] >>> 20) & 0x1ff, // Prospero::BufferFormat
+		tile: (w[3] >>> 20) & 0x1f, // Prospero::TileMode
 	};
 }
 

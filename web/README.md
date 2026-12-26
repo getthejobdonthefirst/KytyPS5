@@ -623,9 +623,10 @@ calls `pthread_once` twice and calls `__error`; `tests/hle_test.mjs` checks the 
 the file in memory and once read on demand.
 
 `guest/kernel_test.c` is a C program that looks up libkernel functions by NID at run time (through
-a sixth HLE call, `resolve`) and checks 300 results: thread attributes and user stacks,
-per-thread keys, errno and core numbers, the time stamp counter, mutexes, conditions, rwlocks, semaphores, `SyncOnAddress`, `_umtx_op`, timer
-events, time zones, `mmap`, direct memory (allocation in a window, reuse after a release, partial
+a sixth HLE call, `resolve`) and checks 330 results: thread attributes and user stacks,
+per-thread keys, errno and core numbers, the time stamp counter, mutexes, conditions, rwlocks,
+semaphores, `SyncOnAddress`, `_umtx_op`, event queues (asking without waiting, events that stay
+triggered and ones delivered once, waking a thread, deleted queues), timer events, time zones, `mmap`, direct memory (allocation in a window, reuse after a release, partial
 and checked releases, releases unmapping, the requests the kernel refuses), translated code kept
 when fresh memory is mapped and dropped when its own memory is replaced, code that loses its
 translation cache entry found again instead of translated again, `argc`/`argv`, file and
@@ -756,7 +757,22 @@ command buffers to a PM4 front end in `src/hle_kernel.cpp` that walks them like 
 out the packets whose effects the CPU can see: `WRITE_DATA`, `COPY_DATA`, `DMA_DATA` copies and
 fills, and `RELEASE_MEM`/`EVENT_WRITE_EOP` fence labels (32-bit, 64-bit and clock) with interrupts
 that wake `sceAgcDriverAddEqEvent` queues. So programs that wait on GPU fences carry on.
+Occlusion queries (`EVENT_WRITE` of the depth buffers' counters) report every draw as visible, as
+KytyPS5 does without `--occlusion-queries`, and `SET_PREDICATION` skips the packets it should, by an
+occlusion query's result or a value in memory.
 `guest/make_gpu_test.py` and `tests/gpu_test.mjs` check the packets.
+
+What the packets do to memory happens in the order of the command buffer, also with the draws and
+dispatches among them, which the page carries out later. So once something is recorded for the page,
+fences, flips, query results and memory commands queue up behind it, and each takes effect when
+everything before it has (`GpuEvent`). The page meets a memory command among the draws: it is carried
+out there and then if no shader before it has results on their way to guest memory. If one has, it has
+to wait for them (a game may take the value it writes as the sign that they are there), but the draws
+after it must already see what it writes. So it is held: guest memory has what it writes only while the
+page encodes the rest of the batch, and gets its old contents back before the program runs again, until
+the results have landed. A copy of memory that only the GPU has the results of yet is made on the GPU.
+"GPU memory commands in order" (`guest/make_order_test.py`, `tests/order_test.mjs`) mixes them with
+dispatches.
 
 The queues work like KytyPS5's `GuestGpu`: queue 0 is graphics and each driver compute queue
 (0x20 to 0x57) has its own, each with its own registers, running its submissions in order. A
@@ -893,22 +909,60 @@ The PM4 front end in `hle_kernel.cpp` keeps the SH, context and uconfig register
 `SET_SH_REG`, `SET_CONTEXT_REG` and `SET_UCONFIG_REG` write (and their indirect forms), plus
 `INDEX_BASE`, `INDEX_TYPE`, `INDEX_BUFFER_SIZE`, `NUM_INSTANCES`, `SET_BASE` and `CLEAR_STATE`.
 Each `DRAW_INDEX_AUTO`, `DRAW_INDEX_2`, `DRAW_INDEX_OFFSET_2`, `DRAW_INDEX_MULTI_INST` or
-indirect draw (below) snapshots what a draw needs: the NGG vertex shader (`SPI_SHADER_PGM_*_ES`) and pixel shader
-addresses and user data, the pixel shader input setup, all eight colour targets (`CB_COLORn_*`)
-with their blending (`CB_BLENDn_CONTROL`, `CB_BLEND_*`) and write masks (`CB_TARGET_MASK`), the
-colour export setup (`CB_SHADER_MASK`, `SPI_SHADER_COL_FORMAT`), the viewport, the primitive
-type, culling (`PA_SU_SC_MODE_CNTL`), the depth and stencil buffers and tests (`DB_Z_INFO`,
-`DB_STENCIL_INFO`, their bases, `DB_DEPTH_CONTROL`, `DB_STENCIL_CONTROL`, `DB_STENCILREFMASK*`,
-`DB_RENDER_CONTROL` clears) and the scissor rectangle, worked out as KytyPS5's
-`calc_final_scissor` does from the screen, window, generic, viewport and clip-rectangle
-scissors (registers the program never set take KytyPS5's `HardwareContext` defaults). Pixel
-shaders are compiled with KytyPS5's export rules: export n goes to the n-th target
-`CB_SHADER_MASK` enables, `SPI_SHADER_COL_FORMAT` ZERO drops it, and integer targets get
-integer outputs. Stencil follows KytyPS5's `ConvertStencilState`, except that WebGPU has one
-reference value and one pair of masks for both faces. `run.html` takes these records every frame,
-recompiles the shaders read from guest memory, renders into a WebGPU texture per guest colour
-target (8, 16 and 32-bit per channel, 10:10:10:2 and 11:11:10 layouts) and depth buffer, and
-caches pipelines by shader and state. When the game flips (`sceVideoOutSubmitFlip`) to a buffer
+indirect draw (below) snapshots what a draw needs (`src/draw_record.cpp`): the NGG vertex shader
+(`SPI_SHADER_PGM_*_ES`) and pixel shader addresses, user data and `RSRC` words, the pixel shader's
+inputs, all eight colour targets with their metadata, blending and write masks, the colour export
+setup, the depth and stencil buffers, tests and clears, the viewport, clipping, culling and depth
+bias, the primitive type and restart index, and the scissor rectangle, worked out as KytyPS5's
+`calc_final_scissor` does from the screen, window, generic, viewport and clip-rectangle scissors.
+Registers the program never set take KytyPS5's `HardwareContext` defaults. `compileShader` sets up a
+stage's inputs from the record as KytyPS5's pipeline cache does: which export goes to which target
+and in what channel order, integer and packed targets, what a shader's second colour is for,
+early exits, wave size.
+
+`run.html` hands these records every frame to `src/gpu_web.mjs`, which recompiles the shaders read
+from guest memory, renders into a WebGPU texture per guest colour target (8, 16 and 32-bit per
+channel, 10:10:10:2 and 11:11:10 layouts) and depth buffer, and caches pipelines by shader and
+state. `src/draw_state.mjs` makes WebGPU state of the registers the way KytyPS5 makes Vulkan's,
+where WebGPU has the same:
+
+- A viewport that mirrors the picture, reaches past the target or has depths outside 0 to 1 becomes
+  one over the whole target, with the vertex shader's positions transformed and a scissor for what
+  the guest's would clip.
+- Targets with their channels in another order are BGRA textures or get the shader's channels in
+  that order, and a texture read puts them right again. Where that moves alpha, blending takes it
+  from a second output (KytyPS5's `ClassifyBlendMapping`), as shaders with two colours do; both need
+  the device's `dual-source-blending`.
+- WebGPU has one depth bias, one stencil reference and one pair of stencil masks for both faces, and
+  restarts strips only at the index that is all ones: other restart indices, and flat inputs from a
+  primitive's last vertex, make the page rewrite the indices (`expandPrimitives`).
+- Draws without a pixel shader or colour targets draw to the depth buffer alone.
+- `CB_COLOR_CONTROL`'s modes that carry out compression metadata draw nothing, one resolves target 0
+  into target 1, and `DB_RENDER_CONTROL` can copy a depth buffer to a colour target.
+
+Consecutive draws to the same attachments share a render pass, unless a shader of theirs writes memory
+or textures, which WebGPU keeps apart from what a pass reads. A pass's attachments have one size in
+WebGPU, so a colour target of another is drawn through a stand-in and copied back.
+
+PS5 games clear most surfaces without drawing. They fill a surface's compression metadata (HTILE for
+depth, DCC or CMASK for colour) with a code, or its own memory with one value, by `DMA_DATA` or a
+compute shader. KytyPS5's images are never compressed, and neither are these. As there, a fill at the
+address of a depth buffer's HTILE clears each of its slices to `DB_DEPTH_CLEAR` at the next draw to it.
+The metadata of a colour target or texture is read when a draw is about to use it: if all of a slice's
+is one code, the slice is cleared to what the code stands for (black, white, either with alpha of zero
+or one, or `CB_COLOR_CLEAR_WORD`), and the metadata gets the code for texels stored as they are
+(`TextureCache::MaterializeColorClear`; `src/fast_clear_web.cpp`). A render pass that draws to the slice
+next starts with the clear. Compute shaders that only store one value all over a buffer or a stencil
+plane, which KytyPS5's recompiler recognizes, are carried out without the GPU (`clearOrFill`). A fill of
+all of a surface's memory clears its texture.
+
+"GPU draw state test" (`guest/make_state_test.py`) draws 29 pictures with 62 draws that each use a
+different piece of that state, and "GPU clear test" (`guest/make_clear_test.py`) 24 pictures of cleared
+surfaces. `tests/browser_state_test.mjs` checks their pixels, twice, since a pipeline's first draws get
+command buffers of their own (below) and only later ones share passes. `tests/draw_state_test.mjs` checks
+the rest of `draw_state.mjs` in Node.
+
+When the game flips (`sceVideoOutSubmitFlip`) to a buffer
 the GPU rendered, that texture is shown directly; otherwise the buffer is read from guest memory
 as before. Programs that never flip show the last target drawn, and a flip a program makes
 just before it exits is shown once the GPU work before it is done. sRGB colour targets are
@@ -1060,10 +1114,10 @@ each) and line loops become lists of indices (`expandPrimitives`), and 8-bit ind
 16 bits. The "GPU rectangle lists, fans, quads and 8-bit indices test" (`guest/make_prim_test.py`)
 draws each with smoothly shaded corners, and the browser test checks their colours.
 
-Not done yet: colour targets of different sizes, separate back-face stencil masks, dual-source
-blending, colour targets with unusual channel orders, shaders that write integer targets,
-depth buffer arrays, and copying render targets back to guest memory for games that read them
-on the CPU.
+Not done yet: multisampling, tessellation, drawing to several layers at once, user clip planes, lines
+and points as polygon modes, separate back-face stencil references and masks, the depth bounds test,
+5:6:5, 5:5:5:1 and 4:4:4:4 targets and textures, and copying render targets back to guest memory for
+games that read them on the CPU (or loading what the CPU put in a target's memory).
 
 Shaders are cached the way KytyPS5's shader cache works: `kyty_web.wasm` extracts a shader's
 resource plan once, re-materializes resources from each draw's user data, and compiles a new

@@ -51,6 +51,7 @@ std::string TextureFormatName(const uint32_t* words);
 // What a colour target is drawn as (TextureGetRenderTargetFormat in textureCommon.cpp).
 struct TargetFormat {
 	const char* name = ""; // the WebGPU format, "" for ones it has no equal of
+	Libs::Graphics::Prospero::BufferFormat guest = Libs::Graphics::Prospero::BufferFormat::kInvalid; // the guest's
 	// Which of the exported channels each channel of that format stores.
 	Libs::Graphics::Prospero::ColorComponentMapping mapping;
 	// Which of the guest's stored channels it is.

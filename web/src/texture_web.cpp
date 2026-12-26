@@ -232,6 +232,7 @@ TargetFormat ColorTargetFormat(uint32_t info) {
 	const auto encoding = Prospero::ResolveRenderTargetFormat(layout, type);
 	if (!encoding.SupportsOrder(order)) return {};
 	TargetFormat out;
+	out.guest = encoding.buffer_format;
 	// (11_11_10 UNorm, which GPUs lack, is drawn as the R32 UInt that the shader packs it into.)
 	const auto format = encoding.buffer_format == BufferFormat::k11_11_10UNorm ? BufferFormat::k32UInt : encoding.buffer_format;
 	for (const auto& f: kFormats) {

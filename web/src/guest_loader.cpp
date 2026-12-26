@@ -2300,6 +2300,12 @@ emscripten::val GpuMemoryOpData(uint32_t op) {
 	return emscripten::val(emscripten::typed_memory_view(bytes.size(), bytes.data())).call<emscripten::val>("slice");
 }
 
+// Fills guest memory with a DWORD (FillGpuMemory). metadata: with the code of a target's metadata after
+// a clear, instead of what a shader wrote.
+bool FillGuestMemory(double address, uint32_t size, uint32_t value, bool hold, bool metadata) {
+	return WebHle::FillGpuMemory(static_cast<uint64_t>(address), size, value, hold, metadata ? "colour clears" : "shaders");
+}
+
 // A shader's code: DWORDs from addr up to and including the first S_ENDPGM (at most 64K).
 emscripten::val ReadShaderCode(double addr) {
 	std::vector<uint32_t> code;
@@ -2332,6 +2338,7 @@ EMSCRIPTEN_BINDINGS(kyty_web_guest) {
 	emscripten::function("holdGpuMemoryOp", &WebHle::HoldGpuMemoryOp);
 	emscripten::function("releaseGpuMemoryOps", &WebHle::ReleaseGpuMemoryOps);
 	emscripten::function("gpuMemoryOpData", &GpuMemoryOpData);
+	emscripten::function("fillGuestMemory", &FillGuestMemory);
 	emscripten::function("readShaderCode", &ReadShaderCode);
 	emscripten::function("setPad", &SetPad);
 	emscripten::function("addLazyFile", &AddLazyFile);

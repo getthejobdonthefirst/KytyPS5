@@ -187,6 +187,7 @@ add_executable(kyty_web
 	src/guest_loader.cpp
 	src/hle_kernel.cpp
 	src/draw_record.cpp
+	src/fast_clear_web.cpp
 	src/hle_system.cpp
 	src/hle_ampr.cpp
 	src/hle_audio.cpp
@@ -280,7 +281,7 @@ endforeach()
 
 # Small programs whose command buffers draw and dispatch, for run.html's GPU path.
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
-foreach(test draw compute raster audio storage indirect wave ngg prim narrow order state)
+foreach(test draw compute raster audio storage indirect wave ngg prim narrow order state clear)
 	add_custom_command(
 		OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${test}_test.elf
 		COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/guest/make_${test}_test.py ${CMAKE_CURRENT_BINARY_DIR}/${test}_test
@@ -288,7 +289,7 @@ foreach(test draw compute raster audio storage indirect wave ngg prim narrow ord
 		DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/guest/make_${test}_test.py ${CMAKE_CURRENT_SOURCE_DIR}/guest/make_draw_test.py
 		        ${CMAKE_CURRENT_SOURCE_DIR}/guest/make_compute_test.py ${CMAKE_CURRENT_SOURCE_DIR}/guest/make_wave_test.py
 		        ${CMAKE_CURRENT_SOURCE_DIR}/guest/make_ngg_test.py ${CMAKE_CURRENT_SOURCE_DIR}/guest/make_prim_test.py
-		        ${CMAKE_CURRENT_SOURCE_DIR}/guest/make_link_test.py
+		        ${CMAKE_CURRENT_SOURCE_DIR}/guest/make_link_test.py ${CMAKE_CURRENT_SOURCE_DIR}/guest/make_state_test.py
 		COMMENT "Building ${test}_test.elf")
 	add_custom_target(${test}_test_elf ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${test}_test.elf)
 endforeach()

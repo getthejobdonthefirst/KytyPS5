@@ -165,6 +165,7 @@ emscripten::val PrepareBindings(const IR::Program& program, const IR::ResourceSn
 		entry.set("address", static_cast<double>(start));
 		entry.set("start", static_cast<double>(address));
 		entry.set("size", static_cast<double>(size + offset));
+		entry.set("read", metadata.read);
 		entry.set("written", metadata.written);
 		buffers.call<void>("push", entry);
 	}
@@ -520,6 +521,64 @@ void ComputeInput(const DrawRecord& d, const ShaderProgram& program, uint32_t ho
 	}
 }
 
+// A dispatch whose shader only stores one DWORD all over a buffer, as the ones games clear memory
+// with do (ResolveComputeBufferFill in renderCompute.cpp): sets { address, size, value }. Or all over
+// a stencil plane (UniformFillKind::Image in TryConsumeComputeFill): { stencil (its address), width,
+// height, first, last (its slices), value }. DISPATCH_INITIATOR may only say how the shader is run:
+// COMPUTE_SHADER_EN and FORCE_START_AT_000, thread dimensions, 32-lane waves.
+bool ResolveComputeFill(const DrawRecord& d, const ShaderComputeInputInfo& input, const IR::ResourceSnapshot& resources,
+                        emscripten::val& out) {
+	const auto& fill    = resources.uniform_fill;
+	const auto& threads = input.threads_num;
+	const bool  counts_threads = input.dispatch_thread_dimensions;
+	if (fill.kind == IR::UniformFillKind::None || (d.initiator & ~0x8000u) != (counts_threads ? 0x61u : 0x41u)) return false;
+	const auto disjoint = [&](uint64_t address, uint64_t size, uint32_t except) {
+		for (uint32_t i = 0; i < resources.buffers.size(); ++i) {
+			ShaderBufferResource source {};
+			std::memcpy(&source, resources.buffers[i].dwords.data(), sizeof(source));
+			if (i != except && source.Base48() < address + size && address < source.Base48() + source.GetSize()) return false;
+		}
+		return true;
+	};
+	out = emscripten::val::object();
+	out.set("value", fill.value);
+	if (fill.kind == IR::UniformFillKind::Image) {
+		ShaderTextureResource t {};
+		if (resources.images.empty() || counts_threads || fill.value > 255) return false;
+		std::memcpy(&t, resources.images[0].dwords.data(), sizeof(t));
+		if (t.IsNull() || t.Format() != Prospero::BufferFormat::k8UInt || t.Type() != Prospero::ImageType::kColor2DArray || t.MetaCompress() ||
+		    t.WriteCompress() || t.BaseLevel() != 0 || t.BaseArray5() > t.Depth() || t.DstSelX() != 4)
+			return false;
+		const std::array<uint32_t, 3> extents {t.Width5() + 1u, t.Height5() + 1u, t.Depth() - t.BaseArray5() + 1u};
+		for (uint32_t i = 0; i < 3; ++i)
+			if (threads[i] != fill.group_stride[i] || d.groups[i] != (extents[i] + threads[i] - 1u) / threads[i]) return false;
+		if (!disjoint(t.Base40(), uint64_t {extents[0]} * extents[1] * (t.Depth() + 1u), UINT32_MAX)) return false;
+		out.set("stencil", static_cast<double>(t.Base40()));
+		out.set("width", extents[0]);
+		out.set("height", extents[1]);
+		out.set("first", t.BaseArray5());
+		out.set("last", t.Depth());
+		return true;
+	}
+	ShaderBufferResource b {};
+	std::memcpy(&b, resources.buffers[fill.resource].dwords.data(), sizeof(b));
+	constexpr std::array formats {Prospero::BufferFormat::k32UInt, Prospero::BufferFormat::k32_32UInt, Prospero::BufferFormat::k32_32_32UInt,
+	                              Prospero::BufferFormat::k32_32_32_32UInt};
+	if (b.Stride() != fill.words * 4u || b.Format() != formats[fill.words - 1] || b.SwizzleEnabled() || b.IndexStride() != 0 || b.AddTid() ||
+	    b.OutOfBounds() == 3 || b.Base48() == 0 || (b.Base48() & 3u) != 0)
+		return false;
+	if (threads[0] != fill.group_stride[0] || threads[1] != 1 || threads[2] != 1 || d.groups[0] == 0 || d.groups[1] != 1 || d.groups[2] != 1 ||
+	    (counts_threads && d.groups[0] % threads[0] != 0))
+		return false;
+	const uint64_t invocations = counts_threads ? d.groups[0] : uint64_t {d.groups[0]} * threads[0];
+	const uint64_t elements = b.NumRecords(), size = b.GetSize();
+	const bool     covered = fill.bounded_elements != 0 ? fill.bounded_elements == elements && invocations >= elements : invocations == elements;
+	if (!covered || size == 0 || size > UINT32_MAX || !disjoint(b.Base48(), size, fill.resource)) return false;
+	out.set("address", static_cast<double>(b.Base48()));
+	out.set("size", static_cast<double>(size));
+	return true;
+}
+
 // Every input a compiled shader depends on besides its code (BuildStageStaticKey in shader.cpp).
 void AddToKey(std::vector<uint32_t>& key, const ShaderVertexInputInfo& info) {
 	const auto& m = info.mesh;
@@ -721,7 +780,8 @@ bool ReadForSpecialization(void*, uint64_t address, std::span<uint32_t> values) 
 // takeDraws record it is for; without one, the registers above), groups (a dispatch's
 // workgroups, or threads, in place of the record's), hostSubgroupSize, shaderBase (the guest
 // address of code given as an array), spirvIfNew (leave out SPIR-V the caller has seen, by
-// variant, and what only tests look at) }.
+// variant, and what only tests look at) }. A dispatch that does no more than fill memory has `fill`
+// (ResolveComputeFill).
 emscripten::val CompileShader(const emscripten::val& code_js, int stage, bool want_ir,
                               const emscripten::val& options_js) {
 	auto result = emscripten::val::object();
@@ -907,6 +967,16 @@ emscripten::val CompileShader(const emscripten::val& code_js, int stage, bool wa
 		result.set("bindings", PrepareBindings(compiled.program, resources,
 		                                       compute.dispatch_thread_dimensions ? compute.dispatch_threads_num : nullptr));
 		if (options.stage == ShaderType::Mesh) result.set("mesh", MeshLayoutJs(compiled.program, vertex.mesh));
+		if (options.stage == ShaderType::Compute && indirect_args == 0 && resources.specialization_reads.empty()) {
+			// For a dispatch that may do no more than clear or fill something. clearsMetadata: its shader
+			// can (TryConsumeComputeMetaClear in renderCompute.cpp), if the page finds that the buffers it
+			// writes are metadata. A whole-surface clear needs no XOR-swizzled tile addresses.
+			const auto& info = compiled.program.info;
+			result.set("clearsMetadata", !info.has_bitwise_xor && !compiled.program.has_address_writes &&
+			                                 std::ranges::none_of(info.images, [](const auto& image) { return image.written; }));
+			auto fill = emscripten::val::undefined();
+			if (ResolveComputeFill(*d, compute, resources, fill)) result.set("fill", fill);
+		}
 		if (options.stage == ShaderType::Pixel && pixel.dual_source_blending) {
 			// 0: the shader's own second colour. Else the first one's alpha (1), with which factor for
 			// alpha (2: one, 3: zero).
@@ -934,13 +1004,14 @@ emscripten::val CompileShader(const emscripten::val& code_js, int stage, bool wa
 	return result;
 }
 
-// What a colour target (CB_COLORn_INFO) is drawn as: its WebGPU format ("" if there is none), and
-// for each of that format's channels the exported one it gets (mapping) and the guest's stored one
-// it is (storage), two bits each (ColorComponentMapping).
+// What a colour target (CB_COLORn_INFO) is drawn as: its WebGPU format ("" if there is none), the
+// guest's BufferFormat, and for each of the WebGPU format's channels the exported one it gets
+// (mapping) and the guest's stored one it is (storage), two bits each (ColorComponentMapping).
 emscripten::val ColorTargetFormatJs(uint32_t info) {
 	const auto format = KytyWeb::ColorTargetFormat(info);
 	auto       out    = emscripten::val::object();
 	out.set("format", std::string(format.name));
+	out.set("guest", static_cast<uint32_t>(format.guest));
 	out.set("mapping", static_cast<uint32_t>(format.mapping.packed));
 	out.set("storage", static_cast<uint32_t>(format.storage.packed));
 	return out;

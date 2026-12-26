@@ -91,9 +91,9 @@ def submit_and_flip():
     return a.build()
 
 
-def write_program(out, dcb, dcb_at, target, size, pieces):
-    """The program with its command buffer at dcb_at, a size x size target to flip to, and pieces of
-    data at their offsets."""
+def write_program(out, dcb, dcb_at, target, size, pieces, bss=0):
+    """The program with its command buffer at dcb_at, a size x size target to flip to, pieces of data
+    at their offsets, and bss bytes of zeros after them."""
     end = max([dcb_at + 4 * len(dcb)] + [at + len(raw) for at, raw in pieces])
     data = bytearray(end - DATA)
     for at, raw in [(PACKET, struct.pack("<QII", BASE + dcb_at, len(dcb), 0)), (dcb_at, struct.pack(f"<{len(dcb)}I", *dcb)),
@@ -103,7 +103,7 @@ def write_program(out, dcb, dcb_at, target, size, pieces):
               libs=[("IMPORT_LIB", i, name) for i, name in enumerate(LIBS)],
               modules=[("NEEDED_MODULE", i, name) for i, name in enumerate(LIBS)],
               symbols=[(f"{nid}#{'AB'[lib]}#{'AB'[lib]}", 0, 2) for nid, lib in IMPORTS],
-              jmprel=[(GOT[nid], i + 1) for i, (nid, _) in enumerate(IMPORTS)])
+              jmprel=[(GOT[nid], i + 1) for i, (nid, _) in enumerate(IMPORTS)], bss=bss)
 
 
 def main():

@@ -1,8 +1,8 @@
 // libkernel test for the KytyPS5 web proof of concept. It calls the web build's libkernel
 // functions by NID (through the test-only resolve() call in hle_abi.h) and checks what they do:
 // thread attributes, per-thread keys, threads taking turns while one polls with system calls or
-// spins with pause, read/write locks, semaphores, waiting on an address, _umtx_op, timer events, time zones, files
-// and directories, mmap and a few others.
+// spins with pause, read/write locks, semaphores, waiting on an address, _umtx_op, event queues and
+// timer events, time zones, files and directories, mmap and a few others.
 //
 // Every check prints a line only when it fails; the program ends with "N checks, F failed" and
 // "done". tests/kernel_test.mjs runs it with the translator and with the interpreter.
@@ -163,7 +163,12 @@ static Fn K(const char* nid) {
 #define UMTX_OP            "04AjkP0jO9U"
 #define USLEEP             "1jfXLRVzisc"
 #define CREATE_EQUEUE      "D0OdFMjp46I"
+#define DELETE_EQUEUE      "jpFjmgAC5AE"
 #define WAIT_EQUEUE        "fzyMKs9kim0"
+#define ADD_USER           "4R6-OvI2cEA"
+#define ADD_USER_EDGE      "WDszmSbWuDk"
+#define TRIGGER_USER       "F6e0kwo4cnk"
+#define DELETE_USER        "LJDwdSNTnDg"
 #define ADD_TIMER          "57ZK+ODEXWY"
 #define DELETE_TIMER       "YWQFUyXIVdU"
 #define ADD_HRTIMER        "R74tt43xP6k"
@@ -607,7 +612,59 @@ static void TestSyncOnAddress(void) {
 	EXPECT_EQ("word64 after wake", g_word64, 1);
 }
 
-// --- Timer events ---
+// --- Event queues and timer events ---
+
+struct Event { // KernelEvent
+	u64   ident;
+	short filter;
+	u16   flags;
+	u32   fflags;
+	u64   data, udata;
+};
+
+static u64   g_eq;
+static void* Trigger(void* data) {
+	C1(USLEEP, 1000);
+	return (void*)C3(TRIGGER_USER, g_eq, 3, data);
+}
+
+static void TestEventQueues(void) {
+	struct Event ev[4];
+	int          n   = -1;
+	u32          now = 0;
+	EXPECT_INT("CreateEqueue without a name", C2(CREATE_EQUEUE, &g_eq, 0), K_EINVAL);
+	EXPECT_INT("CreateEqueue", C2(CREATE_EQUEUE, &g_eq, "events"), 0);
+	EXPECT_INT("asking an empty queue", C5(WAIT_EQUEUE, g_eq, ev, 4, &n, &now), K_ETIMEDOUT);
+	EXPECT_INT("no events", n, 0);
+	EXPECT_INT("WaitEqueue for no events", C5(WAIT_EQUEUE, g_eq, ev, 0, &n, &now), K_EINVAL);
+	EXPECT_INT("WaitEqueue without a place for them", C5(WAIT_EQUEUE, g_eq, 0, 4, &n, &now), K_EFAULT);
+
+	// A user event stays triggered for every wait, one added for its edge only until the first.
+	EXPECT_INT("AddUserEvent", C2(ADD_USER, g_eq, 3), 0);
+	EXPECT_INT("AddUserEventEdge", C2(ADD_USER_EDGE, g_eq, 4), 0);
+	EXPECT_INT("asking before they are triggered", C5(WAIT_EQUEUE, g_eq, ev, 4, &n, &now), K_ETIMEDOUT);
+	const u64 t = Spawn(Trigger, 0x33, "trigger");
+	EXPECT_INT("waiting for another thread's event", C5(WAIT_EQUEUE, g_eq, ev, 4, &n, 0), 0);
+	EXPECT_INT("TriggerUserEvent", Join(t), 0);
+	EXPECT("the event", n == 1 && ev[0].ident == 3 && ev[0].filter == -11 && ev[0].data == 0x33 && ev[0].udata == 0x33);
+	EXPECT_INT("TriggerUserEvent (edge)", C3(TRIGGER_USER, g_eq, 4, 0x44), 0);
+	EXPECT_INT("asking for one event", C5(WAIT_EQUEUE, g_eq, ev, 1, &n, &now), 0);
+	EXPECT("only the first", n == 1 && ev[0].ident == 3);
+	EXPECT_INT("asking for both", C5(WAIT_EQUEUE, g_eq, ev, 4, &n, &now), 0);
+	EXPECT("both", n == 2 && ev[0].ident == 3 && ev[0].data == 0x33 && ev[1].ident == 4 && ev[1].data == 0x44);
+	EXPECT_INT("asking again", C5(WAIT_EQUEUE, g_eq, ev, 4, &n, &now), 0);
+	EXPECT("the one that stays", n == 1 && ev[0].ident == 3 && ev[0].data == 0x33);
+	EXPECT_INT("DeleteUserEvent", C2(DELETE_USER, g_eq, 3), 0);
+	EXPECT_INT("asking once it is deleted", C5(WAIT_EQUEUE, g_eq, ev, 4, &n, &now), K_ETIMEDOUT);
+	EXPECT_INT("DeleteUserEvent again", C2(DELETE_USER, g_eq, 3), K_ENOENT);
+	EXPECT_INT("TriggerUserEvent of a deleted event", C3(TRIGGER_USER, g_eq, 3, 0), K_ENOENT);
+
+	EXPECT_INT("DeleteEqueue", C1(DELETE_EQUEUE, g_eq), 0);
+	EXPECT_INT("DeleteEqueue again", C1(DELETE_EQUEUE, g_eq), K_EBADF);
+	EXPECT_INT("WaitEqueue of a deleted queue", C5(WAIT_EQUEUE, g_eq, ev, 4, &n, &now), K_EBADF);
+	EXPECT_INT("AddUserEvent to a deleted queue", C2(ADD_USER, g_eq, 3), K_EBADF);
+	EXPECT_INT("TriggerUserEvent on a deleted queue", C3(TRIGGER_USER, g_eq, 3, 0), K_EBADF);
+}
 
 static void TestTimers(void) {
 	u64 eq = 0;
@@ -1087,6 +1144,7 @@ static void RunAll(void) {
 	TestRwlock();
 	TestSemaphores();
 	TestSyncOnAddress();
+	TestEventQueues();
 	TestTimers();
 	TestMisc();
 	TestDirectMemory();

@@ -43,9 +43,10 @@ LOAD_SIZE = 0x3000
 
 
 def write_elf(path, e_type, entry, code, data, libs, modules, symbols, jmprel, init=0, tls=None,
-              std_tags=False, rela=()):
+              std_tags=False, rela=(), bss=0):
     """symbols: list of (name, value, type); jmprel: list of (got vaddr, symbol index); rela: other
-    relocations, as (vaddr, symbol index, type, addend). Data past LOAD_SIZE moves the tables after it."""
+    relocations, as (vaddr, symbol index, type, addend); bss: bytes of zeros after the data's last page.
+    Data past LOAD_SIZE moves the tables after it."""
     load_size = max(LOAD_SIZE, (DATA + len(data) + 0xfff) & ~0xfff)
     dynlib_at, dynamic_at = load_size, load_size + DYNAMIC - DYNLIB
     strtab = bytearray(b"\0")
@@ -110,7 +111,7 @@ def write_elf(path, e_type, entry, code, data, libs, modules, symbols, jmprel, i
     image[TABLES:TABLES + len(tables)] = tables
     image[dynamic_at:dynamic_at + len(dynamic)] = dynamic
 
-    phdrs = [(1, 7, 0, 0, 0, load_size, load_size, 0x1000),
+    phdrs = [(1, 7, 0, 0, 0, load_size, load_size + bss, 0x1000),
              (2, 4, dynamic_at, 0, 0, len(dynamic), len(dynamic), 8)]
     if not std_tags:
         phdrs.append((0x61000000, 4, dynlib_at, 0, 0, len(dynlib), len(dynlib), 16))

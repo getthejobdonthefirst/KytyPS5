@@ -2208,7 +2208,13 @@ void GpuMemoryOpBytes(const GpuMemoryOp& op, uint64_t offset, uint8_t* out, uint
 		std::memcpy(out, op.data.data() + offset, size);
 		return;
 	}
-	for (uint32_t i = 0; i < size; ++i) out[i] = op.data[(offset + i) % op.data.size()];
+	// The data once, then copies of what is there so far.
+	uint32_t done = std::min(size, static_cast<uint32_t>(op.data.size()));
+	for (uint32_t i = 0; i < done; ++i) out[i] = op.data[(offset + i) % op.data.size()];
+	for (uint32_t n = 0; done < size; done += n) {
+		n = std::min(done, size - done);
+		std::memcpy(out + done, out, n);
+	}
 }
 
 // Guest memory as the command processor finds it: with what the events before it (or the first
@@ -2255,9 +2261,10 @@ void WriteMemoryOp(const GpuMemoryOp& op) {
 		if (kyty_cpu_read(op.src, bytes.data(), op.size) == 0) kyty_cpu_write(op.dst, bytes.data(), op.size);
 		return;
 	}
+	const bool repeats = !op.clock && kChunk % op.data.size() == 0; // the same in every chunk
 	for (uint32_t at = 0; at < op.size; at += kChunk) {
 		const uint32_t n = std::min(kChunk, op.size - at);
-		GpuMemoryOpBytes(op, at, bytes.data(), n);
+		if (at == 0 || !repeats) GpuMemoryOpBytes(op, at, bytes.data(), n);
 		kyty_cpu_write(op.dst + at, bytes.data(), n);
 	}
 }
@@ -5713,6 +5720,22 @@ GpuMemoryOp* PendingMemoryOp(uint32_t number) {
 	const uint32_t i = number - g_gpu_events_gone;
 	return i < g_gpu_events.size() && g_gpu_events[i].kind == GpuEvent::kMemory ? &g_gpu_events[i].memory : nullptr;
 }
+
+bool HoldMemoryOp(GpuMemoryOp& op) {
+	std::vector<uint8_t> before(op.size), bytes;
+	if (kyty_cpu_read(op.dst, before.data(), op.size) != 0) return false;
+	if (op.src != 0 || op.clock) {
+		bytes.resize(op.size);
+		if (op.src == 0) GpuMemoryOpBytes(op, 0, bytes.data(), op.size);
+		else if (kyty_cpu_read(op.src, bytes.data(), op.size) != 0) return false;
+		op.src   = 0;
+		op.clock = false;
+		op.data  = std::move(bytes);
+	}
+	g_held_memory.emplace_back(op.dst, std::move(before));
+	WriteMemoryOp(op);
+	return true;
+}
 } // namespace
 
 void RunGpuMemoryOp(uint32_t number, const uint8_t* bytes, size_t size) {
@@ -5729,19 +5752,14 @@ void RunGpuMemoryOp(uint32_t number, const uint8_t* bytes, size_t size) {
 
 bool HoldGpuMemoryOp(uint32_t number) {
 	GpuMemoryOp* op = PendingMemoryOp(number);
-	if (op == nullptr) return false;
-	std::vector<uint8_t> before(op->size), bytes;
-	if (kyty_cpu_read(op->dst, before.data(), op->size) != 0) return false;
-	if (op->src != 0 || op->clock) {
-		bytes.resize(op->size);
-		if (op->src == 0) GpuMemoryOpBytes(*op, 0, bytes.data(), op->size);
-		else if (kyty_cpu_read(op->src, bytes.data(), op->size) != 0) return false;
-		op->src   = 0;
-		op->clock = false;
-		op->data  = std::move(bytes);
-	}
-	g_held_memory.emplace_back(op->dst, std::move(before));
-	WriteMemoryOp(*op);
+	return op != nullptr && HoldMemoryOp(*op);
+}
+
+bool FillGpuMemory(uint64_t address, uint32_t size, uint32_t value, bool hold, const char* by) {
+	GpuMemoryOp op {.dst = address, .size = size, .data = std::vector<uint8_t>(sizeof(value)), .by = by};
+	std::memcpy(op.data.data(), &value, sizeof(value));
+	if (hold) return HoldMemoryOp(op);
+	RunMemoryOp(op);
 	return true;
 }
 

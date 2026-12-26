@@ -28,7 +28,8 @@ from make_prim_test import write_program  # noqa: E402
 
 SUB_F, NEG_ONE, TWO = 4, 0xf3, 0xf4  # v_sub_f32; -1.0 and 2.0
 VS, PS_COLOR, PS_DEPTH, PS_DUAL, PS_TEXTURE, PS_PARAM = [DATA + 0x100 * i for i in range(1, 7)]
-INDICES, DCB = DATA + 0x700, DATA + 0x800
+INDICES, DCB = DATA + 0x700, DATA + 0xC00
+MEMORY = DATA + 0x100000  # for the GPU
 SIZE = 32  # of most targets
 
 VERTEX = [
@@ -65,7 +66,7 @@ DB_STENCIL_CLEAR, DB_DEPTH_CLEAR, DB_Z_INFO, DB_STENCIL_INFO, DB_Z_READ_BASE, DB
 CB_TARGET_MASK, CB_SHADER_MASK, VGT_RESET_INDX, CB_BLEND_RED, PA_CL_VPORT_XSCALE = 0x8E, 0x8F, 0x103, 0x105, 0x10F
 SPI_PS_INPUT_CNTL_0, SPI_PS_INPUT_ENA, SPI_PS_IN_CONTROL, SPI_SHADER_Z_FORMAT, SPI_SHADER_COL_FORMAT = 0x191, 0x1B3, 0x1B6, 0x1C4, 0x1C5
 CB_BLEND0_CONTROL, DB_DEPTH_CONTROL, CB_COLOR_CONTROL, DB_SHADER_CONTROL, PA_CL_CLIP_CNTL, PA_SU_SC_MODE_CNTL = 0x1E0, 0x200, 0x202, 0x203, 0x204, 0x205
-POLY_OFFSET_FMT, CB_COLOR0_BASE, CB_COLOR0_BASE_EXT, CB_COLOR0_ATTRIB2, CB_COLOR0_ATTRIB3 = 0x2DE, 0x318, 0x390, 0x3B0, 0x3B8
+DB_STENCILREFMASK, POLY_OFFSET_FMT, CB_COLOR0_BASE, CB_COLOR0_BASE_EXT, CB_COLOR0_ATTRIB2, CB_COLOR0_ATTRIB3 = 0x10C, 0x2DE, 0x318, 0x390, 0x3B0, 0x3B8
 # CB_COLORn_INFO: layout, type and channel order.
 RGBA8, BGRA8, R32F = 0xA << 2, 0xA << 2 | 1 << 11, 4 << 2 | 7 << 8
 CULL_FRONT, CULL_BACK, CW_FRONT, BIAS_FRONT, PROVOKING_LAST = 1, 2, 4, 1 << 11, 1 << 19
@@ -83,11 +84,12 @@ def target(address, size=SIZE, info=RGBA8, slot=0, levels=1, level=0, layer=0):
             CB_COLOR0_ATTRIB2 + slot: [(levels - 1) << 28 | (size - 1) << 14 | (size - 1)], CB_COLOR0_ATTRIB3 + slot: [27 << 14 | 1 << 24]}
 
 
-def depth(address, test=0, size=SIZE, slice_=0, last=0, clear=1.0, htile=0, write_to=None):
-    """A 32-bit float depth buffer's registers."""
+def depth(address, test=0, size=SIZE, slice_=0, last=0, clear=1.0, htile=0, write_to=None, stencil=0):
+    """A 32-bit float depth buffer's registers, maybe with a stencil plane."""
     lo = lambda a: (a >> 8) & 0xffffffff  # noqa: E731
     to = write_to or address
-    return {DB_Z_INFO: [3 | (1 << 29 if htile else 0), 0, lo(address), 0, lo(to), 0], 0x1A: [address >> 40, 0, to >> 40, 0],
+    return {DB_Z_INFO: [3 | (1 << 29 if htile else 0), 1 if stencil else 0, lo(address), lo(stencil), lo(to), lo(stencil)],
+            0x1A: [address >> 40, stencil >> 40, to >> 40, stencil >> 40],
             DB_HTILE_DATA_BASE: [lo(htile)], DB_HTILE_DATA_BASE_HI: [htile >> 40], DB_DEPTH_SIZE_XY: [(size - 1) << 16 | (size - 1)],
             DB_DEPTH_VIEW: [slice_ | last << 13], DB_DEPTH_CLEAR: [f32(clear)], DB_DEPTH_CONTROL: [test]}
 
@@ -98,16 +100,18 @@ def viewport(size=SIZE, x=1, y=-1, left=0, top=0):
     return {PA_CL_VPORT_XSCALE: [f32(v) for v in (x * h, left + h, y * h, top + h, 1, 0)]}
 
 
-def tsharp(address, size=SIZE, fmt=56, select=(4, 5, 6, 7), levels=1, level=0, layer=0, layers=1):
-    """A T# (format 56: 8_8_8_8 UNorm, 22: 32 float) and a clamping point S#."""
+def tsharp(address, size=SIZE, fmt=56, select=(4, 5, 6, 7), levels=1, level=0, layer=0, layers=1, dcc=0):
+    """A T# (format 56: 8_8_8_8 UNorm, 22: 32 float), of a texture compressed with the DCC there if
+    any, and a clamping point S#."""
     kind = 13 if layers > 1 else 9  # 2D array or 2D
     return [(address >> 8) & 0xffffffff, (address >> 40) | fmt << 20 | ((size - 1) & 3) << 30, (size - 1) >> 2 | (size - 1) << 14,
             sum(s << 3 * i for i, s in enumerate(select)) | level << 12 | level << 16 | 27 << 20 | kind << 28,
-            layers - 1 | layer << 16, (levels - 1) << 4, 0, 0, 2 | 2 << 3, 0, 0, 0]
+            layers - 1 | layer << 16, (levels - 1) << 4, (3 << 21 | (dcc >> 8 & 0xff) << 24) if dcc else 0, dcc >> 16, 2 | 2 << 3, 0, 0, 0]
 
 
 DEFAULTS = {
     DB_RENDER_CONTROL: [0], DB_RENDER_OVERRIDE: [0], DB_STENCIL_CLEAR: [0], CB_TARGET_MASK: [0xF, 0xF], VGT_RESET_INDX: [0xffff], CB_BLEND_RED: [0] * 4,
+    DB_STENCILREFMASK: [0, 0],
     SPI_PS_INPUT_CNTL_0: [0], SPI_PS_INPUT_ENA: [2, 2], SPI_PS_IN_CONTROL: [1], SPI_SHADER_Z_FORMAT: [0, 9], CB_BLEND0_CONTROL: [0],
     CB_COLOR_CONTROL: [0xCC0010, 0, 1 << 19, 0],  # normal; DB_SHADER_CONTROL; PA_CL_CLIP_CNTL: depths 0 to w; PA_SU_SC_MODE_CNTL
     POLY_OFFSET_FMT: [0x1E9, 0, 0, 0, 0, 0],
@@ -115,10 +119,17 @@ DEFAULTS = {
 
 
 class Commands:
+    """A command buffer of draws, and what they should leave in their targets."""
+
     def __init__(self):
         self.dcb = []
-        self.targets = 0
+        self.memory = 0
         self.expected = []
+        # The vertex shader's side (SPI_SHADER_PGM_LO_ES 0xC8, SPI_SHADER_PGM_RSRC2_GS 0x8B: 5 user SGPRs, no
+        # LDS), as make_prim_test.py sets it up.
+        vs = BASE + VS
+        self.dcb += pm4(0x76, [0xC8, (vs >> 8) & 0xffffffff, vs >> 40]) + pm4(0x76, [0x8A, 0, 5 << 1])
+        self.dcb += pm4(0x69, [0x1FF, 6]) + pm4(0x69, [0x29B, 2]) + pm4(0x69, [0x2D3, 1]) + pm4(0x69, [0x2D5, 1 << 13]) + pm4(0x79, [0x25B, 2 | 6 << 9])
 
     def draw(self, square, color, *states, ps=PS_COLOR, prim=TRI_STRIP, count=4, z=0.0, dx=0.0, user=None, indices=None, reset=0):
         """Draws `square` with the registers of `states` over the defaults."""
@@ -141,12 +152,26 @@ class Commands:
         self.dcb += pm4(0x50, [2 << 29, value, 0, *lo_hi(address), size])                           # DMA_DATA: a constant
 
     def new(self, size=0x10000):
-        """The address of memory that only the GPU uses."""
-        self.targets += size
-        return BASE + DATA + 0x100000 + self.targets - size
+        """The address of new memory for the GPU, all zeros."""
+        self.memory += size
+        return BASE + MEMORY + self.memory - size
 
     def expect(self, name, address, *pixels, fmt="rgba8unorm", needs=None):
         self.expected.append({"name": name, "address": address, "format": fmt, "pixels": [[x, y, list(value)] for (x, y), value in pixels], "needs": needs})
+
+    def write(self, out, shaders=()):
+        """Writes the program, which ends once a fence says that the GPU is done, and expected.json.
+        shaders: more of them than this file's, as (offset, code)."""
+        os.makedirs(out, exist_ok=True)
+        dcb = self.dcb + pm4(0x49, [0x14, 2 << 29, *lo_hi(BASE + LABEL), 1, 0, 0])                    # RELEASE_MEM label = 1
+        shaders = [(VS, VERTEX), *PIXELS.items(), *shaders]
+        for _, code in shaders:
+            assert 4 * len(code) <= 0x100, len(code)
+        write_program(out, dcb, DCB, self.expected[0]["address"], SIZE,
+                      [*[(at, struct.pack(f"<{len(code)}I", *code)) for at, code in shaders],
+                       *[(INDICES + 32 * i, struct.pack(f"<{len(strip)}H", *strip)) for i, strip in enumerate(STRIPS)]], bss=MEMORY + self.memory - DATA)
+        with open(os.path.join(out, "expected.json"), "w", encoding="utf-8") as f:
+            json.dump(self.expected, f)
 
 
 def rgba(color):
@@ -155,11 +180,6 @@ def rgba(color):
 
 def frame():
     c = Commands()
-    vs = BASE + VS
-    # The vertex shader's side (SPI_SHADER_PGM_LO_ES 0xC8, SPI_SHADER_PGM_RSRC2_GS 0x8B: 5 user SGPRs, no
-    # LDS), as make_prim_test.py sets it up.
-    c.dcb += pm4(0x76, [0xC8, (vs >> 8) & 0xffffffff, vs >> 40]) + pm4(0x76, [0x8A, 0, 5 << 1])
-    c.dcb += pm4(0x69, [0x1FF, 6]) + pm4(0x69, [0x29B, 2]) + pm4(0x69, [0x2D3, 1]) + pm4(0x69, [0x2D5, 1 << 13]) + pm4(0x79, [0x25B, 2 | 6 << 9])
     mode = lambda bits: {PA_SU_SC_MODE_CNTL: [bits]}  # noqa: E731
     control = lambda bits: {DB_RENDER_CONTROL: [bits]}  # noqa: E731
     color_mode = lambda m: {CB_COLOR_CONTROL: [0xCC0000 | m << 4]}  # noqa: E731
@@ -309,25 +329,8 @@ def frame():
     c.draw(EVERYWHERE, RED, target(t2))
     c.draw(TL, None, target(t2), blend(SRC1, 1), {CB_SHADER_MASK: [0xFF], SPI_SHADER_COL_FORMAT: [0x99]}, ps=PS_DUAL, user=[f32(v) for v in (*WHITE, *GREEN)])
     c.expect("blending with two colours", t2, (AT_TL, [255, 255, 0, 255]), (AT_TR, red), needs="dual-source-blending")
-
-    label = BASE + LABEL
-    c.dcb += pm4(0x49, [0x14, 2 << 29, *lo_hi(label), 1, 0, 0])                                     # RELEASE_MEM label = 1
     return c
 
 
-def main():
-    out = sys.argv[1]
-    os.makedirs(out, exist_ok=True)
-    c = frame()
-    words = lambda code: struct.pack(f"<{len(code)}I", *code)  # noqa: E731
-    for code in (VERTEX, *PIXELS.values()):
-        assert 4 * len(code) <= 0x100, len(code)
-    write_program(out, c.dcb, DCB, c.expected[0]["address"], SIZE,
-                  [(VS, words(VERTEX)), *[(at, words(code)) for at, code in PIXELS.items()],
-                   *[(INDICES + 32 * i, struct.pack(f"<{len(strip)}H", *strip)) for i, strip in enumerate(STRIPS)]])
-    with open(os.path.join(out, "expected.json"), "w", encoding="utf-8") as f:
-        json.dump(c.expected, f)
-
-
 if __name__ == "__main__":
-    main()
+    frame().write(sys.argv[1])
